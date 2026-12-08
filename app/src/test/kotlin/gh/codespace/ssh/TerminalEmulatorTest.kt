@@ -1,5 +1,6 @@
 package gh.codespace.ssh.ssh
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -29,5 +30,37 @@ class TerminalEmulatorTest {
         assertFalse("APC leaked into buffer: $text", text.contains("Ga=q"))
         assertFalse("PM leaked into buffer: $text", text.contains("PM_payload"))
         assertFalse("CSI query leaked into buffer: $text", text.contains(">4;2m") || text.contains("6 q"))
+    }
+
+    @Test
+    fun colonTruecolorSgrBceDeferredWrapMouseAndRepliesWorkForTuis() {
+        val emulator = TerminalEmulator(initialCols = 20, initialRows = 8)
+        val replies = mutableListOf<String>()
+        emulator.onReply = { bytes -> replies.add(String(bytes, Charsets.US_ASCII)) }
+
+        val payload = buildString {
+            append("\u001b[?1000;1006;2004h")       // SGR mouse + bracketed paste
+            append("\u001b[38:2::34:211:238m")      // colon truecolor #22D3EE
+            append("01234567890123456789")           // exact 20 chars -> deferred wrap, stays on row 0
+            append("\r\nSecond")                     // wraps once to row 1, NOT row 2
+            append("\u001b[44m\u001b[K")             // BCE blue background erase to end of line
+            append("\u001b[6n")                      // Cursor position report
+            append("\u001b]11;?\u0007")              // Dark background query
+        }.toByteArray(Charsets.UTF_8)
+
+        emulator.feed(payload, payload.size)
+        val snap = emulator.snapshot()
+
+        assertTrue(snap.mouseTrackingEnabled)
+        assertTrue(snap.mouseSgrMode)
+        assertTrue(snap.bracketedPasteMode)
+        assertEquals(0xFF22D3EE.toInt(), snap.screen[0].cells[0].fg)
+        assertEquals('S', snap.screen[1].cells[0].ch)
+        assertEquals(1, snap.cursorRow)
+        assertEquals(6, snap.cursorCol)
+        assertEquals(0xFF38BDF8.toInt(), snap.screen[1].cells[10].bg)
+
+        assertTrue("Expected CPR reply, got: $replies", replies.any { it == "\u001b[2;7R" })
+        assertTrue("Expected OSC 11 dark bg reply, got: $replies", replies.any { it.startsWith("\u001b]11;rgb:") })
     }
 }

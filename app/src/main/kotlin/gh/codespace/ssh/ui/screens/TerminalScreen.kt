@@ -1,11 +1,17 @@
 package gh.codespace.ssh.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -38,15 +44,19 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -62,6 +72,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -77,24 +88,30 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isAltPressed
 import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
@@ -109,6 +126,7 @@ import gh.codespace.ssh.ui.theme.EmeraldMint
 import gh.codespace.ssh.ui.theme.MonoFontFamily
 import gh.codespace.ssh.viewmodel.CodespaceUiState
 import gh.codespace.ssh.viewmodel.CodespaceViewModel
+import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -120,17 +138,20 @@ fun TerminalScreen(
     onOpenCodespaces: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var fontSizeSp by remember { mutableFloatStateOf(11.5f) }
+    var fontSizeSp by remember { mutableFloatStateOf(10.0f) }
     var ctrlActive by remember { mutableStateOf(false) }
     var altActive by remember { mutableStateOf(false) }
     var shiftActive by remember { mutableStateOf(false) }
     var showDrawer by remember { mutableStateOf(false) }
     var showSessionMenu by remember { mutableStateOf(false) }
-    var imeBuffer by remember { mutableStateOf(" ") }
+    var isSelectionMode by remember { mutableStateOf(false) }
+    var showZoomBadge by remember { mutableStateOf(false) }
+    var imeField by remember { mutableStateOf(TextFieldValue(" ", TextRange(1))) }
     var keyboardVisible by remember { mutableStateOf(false) }
 
     val focusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
+    val haptics = LocalHapticFeedback.current
     val listState = rememberLazyListState()
     val horizontalScrollState = rememberScrollState()
     val textMeasurer = rememberTextMeasurer()
@@ -149,11 +170,24 @@ fun TerminalScreen(
     }
     val screenStartIndex = if (snapshot.isAltScreen) 0 else snapshot.scrollback.size
 
-    LaunchedEffect(snapshot.revision) {
-        if (allLines.isNotEmpty()) {
+    LaunchedEffect(snapshot.revision, isSelectionMode) {
+        if (!isSelectionMode && allLines.isNotEmpty()) {
             val targetIdx = (screenStartIndex + snapshot.cursorRow).coerceIn(0, allLines.lastIndex)
             listState.scrollToItem(targetIdx)
         }
+    }
+
+    LaunchedEffect(fontSizeSp, showZoomBadge) {
+        if (showZoomBadge) {
+            delay(1300L)
+            showZoomBadge = false
+        }
+    }
+
+    fun clearModifiers() {
+        ctrlActive = false
+        altActive = false
+        shiftActive = false
     }
 
     fun sendKey(bytes: ByteArray) {
@@ -187,15 +221,75 @@ fun TerminalScreen(
                 }
             }
         }
-        ctrlActive = false
-        altActive = false
-        shiftActive = false
+        clearModifiers()
         sendKey(sb.toByteArray())
     }
 
-    fun arrowSeq(letter: Char): ByteArray {
-        val prefix = if (snapshot.applicationCursorKeys) "\u001bO" else "\u001b["
-        return "$prefix$letter".toByteArray(Charsets.US_ASCII)
+    fun modifierMask(extraShift: Boolean, extraAlt: Boolean, extraCtrl: Boolean): Int {
+        var mask = 1
+        if (extraShift || shiftActive) mask += 1
+        if (extraAlt || altActive) mask += 2
+        if (extraCtrl || ctrlActive) mask += 4
+        return mask
+    }
+
+    fun sendArrow(
+        letter: Char,
+        extraShift: Boolean = false,
+        extraAlt: Boolean = false,
+        extraCtrl: Boolean = false
+    ) {
+        val mod = modifierMask(extraShift, extraAlt, extraCtrl)
+        clearModifiers()
+        val seq = if (mod > 1) {
+            "\u001b[1;$mod$letter"
+        } else if (snapshot.applicationCursorKeys) {
+            "\u001bO$letter"
+        } else {
+            "\u001b[$letter"
+        }
+        sendKey(seq.toByteArray(Charsets.US_ASCII))
+    }
+
+    fun sendTildeOrCursorKey(
+        codeNum: Int?,
+        cursorLetter: Char,
+        extraShift: Boolean = false,
+        extraAlt: Boolean = false,
+        extraCtrl: Boolean = false
+    ) {
+        val mod = modifierMask(extraShift, extraAlt, extraCtrl)
+        clearModifiers()
+        val seq = if (codeNum != null) {
+            if (mod > 1) "\u001b[$codeNum;$mod~" else "\u001b[$codeNum~"
+        } else {
+            if (mod > 1) "\u001b[1;$mod$cursorLetter" else "\u001b[$cursorLetter"
+        }
+        sendKey(seq.toByteArray(Charsets.US_ASCII))
+    }
+
+    fun sendTab(extraShift: Boolean = false) {
+        val useShift = extraShift || shiftActive
+        clearModifiers()
+        if (useShift) {
+            sendKey("\u001b[Z".toByteArray(Charsets.US_ASCII))
+        } else {
+            sendKey(byteArrayOf(0x09))
+        }
+    }
+
+    fun sendSgrMouse(buttonCode: Int, col1Based: Int, row1Based: Int, release: Boolean = false) {
+        if (!snapshot.mouseTrackingEnabled || !isPtyRunning) return
+        val suffix = if (release) 'm' else 'M'
+        val seq = if (snapshot.mouseSgrMode) {
+            "\u001b[<$buttonCode;$col1Based;$row1Based$suffix"
+        } else {
+            val cb = (buttonCode + 32).coerceAtMost(255).toChar()
+            val cx = (col1Based + 32).coerceAtMost(255).toChar()
+            val cy = (row1Based + 32).coerceAtMost(255).toChar()
+            "\u001b[M$cb$cx$cy"
+        }
+        sendKey(seq.toByteArray(Charsets.ISO_8859_1))
     }
 
     if (showDrawer) {
@@ -207,14 +301,34 @@ fun TerminalScreen(
                 uiState = uiState,
                 isPtyRunning = isPtyRunning,
                 fontSizeSp = fontSizeSp,
-                onDecreaseFont = { fontSizeSp = (fontSizeSp - 0.5f).coerceAtLeast(8.5f) },
-                onIncreaseFont = { fontSizeSp = (fontSizeSp + 0.5f).coerceAtMost(18f) },
+                cols = snapshot.cols,
+                onDecreaseFont = {
+                    fontSizeSp = (fontSizeSp - 0.5f).coerceAtLeast(7.5f)
+                    showZoomBadge = true
+                },
+                onIncreaseFont = {
+                    fontSizeSp = (fontSizeSp + 0.5f).coerceAtMost(18.0f)
+                    showZoomBadge = true
+                },
+                onFitWideColumns = {
+                    val currentCols = snapshot.cols.coerceAtLeast(24)
+                    fontSizeSp = if (currentCols < 80) {
+                        (fontSizeSp * (currentCols / 84f)).coerceIn(7.5f, 14.0f)
+                    } else {
+                        10.0f
+                    }
+                    showZoomBadge = true
+                },
                 onSendCommand = { cmd ->
                     viewModel.sendPtyText("$cmd\r")
                     showDrawer = false
                 },
-                onRestartShell = {
-                    viewModel.startPtyShellForActive()
+                onEnterSelection = {
+                    showDrawer = false
+                    isSelectionMode = true
+                },
+                onPaste = {
+                    viewModel.pasteFromClipboard()
                     showDrawer = false
                 },
                 onCopyBuffer = {
@@ -223,6 +337,10 @@ fun TerminalScreen(
                 },
                 onClear = {
                     viewModel.clearPtyTerminal()
+                    showDrawer = false
+                },
+                onRestartShell = {
+                    viewModel.startPtyShellForActive()
                     showDrawer = false
                 },
                 onSwitchCodespaces = {
@@ -245,223 +363,302 @@ fun TerminalScreen(
             .windowInsetsPadding(topInsets)
             .windowInsetsPadding(bottomInsets)
     ) {
-        // Single Ultra-Compact Top Bar (38dp visual height)
-        Surface(
-            color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(38.dp)
-        ) {
-            Row(
+        // Single Ultra-Compact Top Bar (38dp visual height) OR Text Selection Action Bar
+        if (isSelectionMode) {
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .fillMaxWidth()
+                    .height(40.dp)
             ) {
-                Box(
-                    contentAlignment = Alignment.Center,
+                Row(
                     modifier = Modifier
-                        .sizeIn(minWidth = 44.dp, minHeight = 38.dp)
-                        .clickable(onClick = onBack)
-                        .testTag("terminal_back_button")
+                        .fillMaxSize()
+                        .padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "Back to Codespaces",
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(18.dp)
+                    Text(
+                        text = "SELECT & COPY",
+                        fontFamily = MonoFontFamily,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
                     )
-                }
-
-                // Compact Session Switcher Pill + Dropdown
-                Box(modifier = Modifier.weight(1f)) {
-                    Surface(
-                        onClick = {
-                            if (uiState.sessionTabs.isNotEmpty()) showSessionMenu = true
-                            else onOpenCodespaces()
-                        },
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        shape = RoundedCornerShape(6.dp),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                        modifier = Modifier
-                            .height(28.dp)
-                            .testTag("terminal_session_pill")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(
+                            onClick = {
+                                viewModel.copyPtyBuffer()
+                                isSelectionMode = false
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp),
+                            modifier = Modifier.height(32.dp)
                         ) {
-                            when {
-                                isConnecting -> CircularProgressIndicator(
-                                    strokeWidth = 1.5.dp,
-                                    modifier = Modifier.size(10.dp),
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                                else -> Box(
-                                    modifier = Modifier
-                                        .size(7.dp)
-                                        .background(
-                                            color = when {
-                                                isPtyRunning -> EmeraldMint
-                                                activeSession?.isConnected == true -> AmberGlow
-                                                else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                            },
-                                            shape = CircleShape
-                                        )
-                                )
-                            }
-                            Text(
-                                text = when {
-                                    activeSession != null && snapshot.windowTitle.isNotBlank() && isPtyRunning ->
-                                        "${activeSession.repoShortName} • ${snapshot.windowTitle}"
-                                    activeSession != null ->
-                                        "${activeSession.remoteUsername}@${activeSession.repoShortName}"
-                                    else -> "Select Codespace"
-                                },
-                                fontFamily = MonoFontFamily,
-                                fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false)
-                            )
-                            Icon(
-                                imageVector = Icons.Filled.KeyboardArrowDown,
-                                contentDescription = "Switch terminal session",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(14.dp)
-                            )
+                            Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Copy All", fontSize = 11.5.sp)
+                        }
+                        TextButton(
+                            onClick = {
+                                viewModel.pasteFromClipboard()
+                                isSelectionMode = false
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp),
+                            modifier = Modifier.height(32.dp)
+                        ) {
+                            Icon(Icons.Filled.ContentPaste, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Paste", fontSize = 11.5.sp)
+                        }
+                        TextButton(
+                            onClick = { isSelectionMode = false },
+                            contentPadding = PaddingValues(horizontal = 8.dp),
+                            modifier = Modifier.height(32.dp)
+                        ) {
+                            Text("Done", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
                         }
                     }
-
-                    DropdownMenu(
-                        expanded = showSessionMenu,
-                        onDismissRequest = { showSessionMenu = false }
+                }
+            }
+        } else {
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(38.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .sizeIn(minWidth = 42.dp, minHeight = 38.dp)
+                            .clickable(onClick = onBack)
+                            .testTag("terminal_back_button")
                     ) {
-                        uiState.sessionTabs.forEach { tab ->
-                            val selected = tab.codespaceName == uiState.activeSessionName
-                            DropdownMenuItem(
-                                text = {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(8.dp)
-                                                .background(
-                                                    color = if (tab.isPtyRunning) EmeraldMint else AmberGlow,
-                                                    shape = CircleShape
-                                                )
-                                        )
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = tab.repoShortName,
-                                                fontFamily = MonoFontFamily,
-                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back to Codespaces",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+
+                    // Compact Session Switcher Pill + Dropdown
+                    Box(modifier = Modifier.weight(1f)) {
+                        Surface(
+                            onClick = {
+                                if (uiState.sessionTabs.isNotEmpty()) showSessionMenu = true
+                                else onOpenCodespaces()
+                            },
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shape = RoundedCornerShape(6.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            modifier = Modifier
+                                .height(28.dp)
+                                .testTag("terminal_session_pill")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                when {
+                                    isConnecting -> CircularProgressIndicator(
+                                        strokeWidth = 1.5.dp,
+                                        modifier = Modifier.size(10.dp),
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    else -> Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .background(
+                                                color = when {
+                                                    isPtyRunning -> EmeraldMint
+                                                    activeSession?.isConnected == true -> AmberGlow
+                                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                                },
+                                                shape = CircleShape
                                             )
-                                            Text(
-                                                text = "${tab.remoteUsername} • ${tab.statusDetail}",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1
+                                    )
+                                }
+                                Text(
+                                    text = when {
+                                        activeSession != null && snapshot.windowTitle.isNotBlank() && isPtyRunning ->
+                                            "${activeSession.repoShortName} • ${snapshot.windowTitle}"
+                                        activeSession != null ->
+                                            "${activeSession.remoteUsername}@${activeSession.repoShortName}"
+                                        else -> "Select Codespace"
+                                    },
+                                    fontFamily = MonoFontFamily,
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                Icon(
+                                    imageVector = Icons.Filled.KeyboardArrowDown,
+                                    contentDescription = "Switch terminal session",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                        }
+
+                        DropdownMenu(
+                            expanded = showSessionMenu,
+                            onDismissRequest = { showSessionMenu = false }
+                        ) {
+                            uiState.sessionTabs.forEach { tab ->
+                                val selected = tab.codespaceName == uiState.activeSessionName
+                                DropdownMenuItem(
+                                    text = {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(8.dp)
+                                                    .background(
+                                                        color = if (tab.isPtyRunning) EmeraldMint else AmberGlow,
+                                                        shape = CircleShape
+                                                    )
+                                            )
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = tab.repoShortName,
+                                                    fontFamily = MonoFontFamily,
+                                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = "${tab.remoteUsername} • ${tab.statusDetail}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                        }
+                                    },
+                                    trailingIcon = {
+                                        IconButton(
+                                            onClick = {
+                                                viewModel.disconnectSession(tab.codespaceName)
+                                                if (uiState.sessionTabs.size <= 1) showSessionMenu = false
+                                            },
+                                            modifier = Modifier.size(28.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Filled.Close,
+                                                contentDescription = "Disconnect ${tab.repoShortName}",
+                                                modifier = Modifier.size(14.dp)
                                             )
                                         }
+                                    },
+                                    onClick = {
+                                        viewModel.switchActiveSession(tab.codespaceName)
+                                        showSessionMenu = false
                                     }
-                                },
-                                trailingIcon = {
-                                    IconButton(
-                                        onClick = {
-                                            viewModel.disconnectSession(tab.codespaceName)
-                                            if (uiState.sessionTabs.size <= 1) showSessionMenu = false
-                                        },
-                                        modifier = Modifier.size(28.dp)
-                                    ) {
-                                        Icon(
-                                            Icons.Filled.Close,
-                                            contentDescription = "Disconnect ${tab.repoShortName}",
-                                            modifier = Modifier.size(14.dp)
-                                        )
-                                    }
-                                },
+                                )
+                            }
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = { Text("Manage Codespaces...") },
+                                leadingIcon = { Icon(Icons.Filled.Terminal, contentDescription = null, modifier = Modifier.size(18.dp)) },
                                 onClick = {
-                                    viewModel.switchActiveSession(tab.codespaceName)
                                     showSessionMenu = false
+                                    onOpenCodespaces()
                                 }
                             )
                         }
-                        HorizontalDivider()
-                        DropdownMenuItem(
-                            text = { Text("Manage Codespaces...") },
-                            leadingIcon = { Icon(Icons.Filled.Terminal, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                            onClick = {
-                                showSessionMenu = false
-                                onOpenCodespaces()
-                            }
-                        )
                     }
-                }
 
-                Spacer(Modifier.width(6.dp))
+                    Spacer(Modifier.width(4.dp))
 
-                Text(
-                    text = "${snapshot.cols}x${snapshot.rows}",
-                    fontFamily = MonoFontFamily,
-                    fontSize = 10.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 4.dp)
-                )
+                    Text(
+                        text = "${snapshot.cols}x${snapshot.rows}",
+                        fontFamily = MonoFontFamily,
+                        fontSize = 10.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 3.dp)
+                    )
 
-                if (activeSession != null && !isPtyRunning && !isConnecting && activeSession.isConnected) {
+                    if (activeSession != null && !isPtyRunning && !isConnecting && activeSession.isConnected) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .sizeIn(minWidth = 34.dp, minHeight = 38.dp)
+                                .clickable { viewModel.startPtyShellForActive() }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.PlayArrow,
+                                contentDescription = "Start shell",
+                                tint = EmeraldMint,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .sizeIn(minWidth = 36.dp, minHeight = 38.dp)
-                            .clickable { viewModel.startPtyShellForActive() }
+                            .clickable(enabled = isPtyRunning) { viewModel.pasteFromClipboard() }
+                            .testTag("terminal_paste_button")
                     ) {
                         Icon(
-                            imageVector = Icons.Filled.PlayArrow,
-                            contentDescription = "Start shell",
-                            tint = EmeraldMint,
+                            imageVector = Icons.Filled.ContentPaste,
+                            contentDescription = "Paste clipboard to terminal",
+                            tint = if (isPtyRunning) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .sizeIn(minWidth = 38.dp, minHeight = 38.dp)
+                            .clickable { showDrawer = true }
+                            .testTag("terminal_drawer_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.MoreVert,
+                            contentDescription = "Terminal menu",
+                            tint = MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier.size(18.dp)
                         )
                     }
                 }
-
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .sizeIn(minWidth = 42.dp, minHeight = 38.dp)
-                        .clickable { showDrawer = true }
-                        .testTag("terminal_drawer_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.MoreVert,
-                        contentDescription = "Terminal menu",
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
             }
         }
 
-        // Hidden IME input catcher so Android soft & hardware keyboards feed raw bytes to PTY
+        // Hidden IME input catcher so Android soft & hardware keyboards feed raw bytes cleanly to PTY
         BasicTextField(
-            value = imeBuffer,
+            value = imeField,
             onValueChange = { updated ->
-                if (updated.isEmpty()) {
+                val text = updated.text
+                if (text.isEmpty()) {
                     sendKey(byteArrayOf(0x7F))
-                } else if (updated.length > 1) {
-                    val typed = updated.removePrefix(" ")
+                } else if (text != " ") {
+                    val typed = when {
+                        text.startsWith(" ") -> text.drop(1)
+                        text.endsWith(" ") -> text.dropLast(1)
+                        else -> text
+                    }
                     if (typed.isNotEmpty()) {
                         sendPrintable(typed)
                     }
                 }
-                imeBuffer = " "
+                imeField = TextFieldValue(" ", TextRange(1))
             },
             keyboardOptions = KeyboardOptions(
                 keyboardType = KeyboardType.Ascii,
@@ -481,8 +678,9 @@ fun TerminalScreen(
                     if (event.type == KeyEventType.KeyDown) {
                         when (event.key) {
                             Key.Enter, Key.NumPadEnter -> {
-                                sendKey(if (event.isAltPressed || altActive) byteArrayOf(0x1B, 0x0D) else byteArrayOf(0x0D))
-                                altActive = false
+                                val useAlt = event.isAltPressed || altActive
+                                clearModifiers()
+                                sendKey(if (useAlt) byteArrayOf(0x1B, 0x0D) else byteArrayOf(0x0D))
                                 true
                             }
                             Key.Backspace -> {
@@ -490,52 +688,58 @@ fun TerminalScreen(
                                 true
                             }
                             Key.Tab -> {
-                                sendKey(byteArrayOf(0x09))
+                                sendTab(extraShift = event.isShiftPressed)
                                 true
                             }
                             Key.Escape -> {
+                                clearModifiers()
                                 sendKey(byteArrayOf(0x1B))
                                 true
                             }
                             Key.DirectionUp -> {
-                                sendKey(arrowSeq('A'))
+                                sendArrow('A', event.isShiftPressed, event.isAltPressed, event.isCtrlPressed)
                                 true
                             }
                             Key.DirectionDown -> {
-                                sendKey(arrowSeq('B'))
+                                sendArrow('B', event.isShiftPressed, event.isAltPressed, event.isCtrlPressed)
                                 true
                             }
                             Key.DirectionRight -> {
-                                sendKey(arrowSeq('C'))
+                                sendArrow('C', event.isShiftPressed, event.isAltPressed, event.isCtrlPressed)
                                 true
                             }
                             Key.DirectionLeft -> {
-                                sendKey(arrowSeq('D'))
+                                sendArrow('D', event.isShiftPressed, event.isAltPressed, event.isCtrlPressed)
                                 true
                             }
                             Key.MoveHome -> {
-                                sendKey("\u001b[H".toByteArray())
+                                sendTildeOrCursorKey(null, 'H', event.isShiftPressed, event.isAltPressed, event.isCtrlPressed)
                                 true
                             }
                             Key.MoveEnd -> {
-                                sendKey("\u001b[F".toByteArray())
+                                sendTildeOrCursorKey(null, 'F', event.isShiftPressed, event.isAltPressed, event.isCtrlPressed)
                                 true
                             }
                             Key.PageUp -> {
-                                sendKey("\u001b[5~".toByteArray())
+                                sendTildeOrCursorKey(5, ' ', event.isShiftPressed, event.isAltPressed, event.isCtrlPressed)
                                 true
                             }
                             Key.PageDown -> {
-                                sendKey("\u001b[6~".toByteArray())
+                                sendTildeOrCursorKey(6, ' ', event.isShiftPressed, event.isAltPressed, event.isCtrlPressed)
                                 true
                             }
                             else -> {
                                 val u = event.nativeKeyEvent.unicodeChar
+                                if ((event.isCtrlPressed || ctrlActive) && event.isShiftPressed && event.key == Key.V) {
+                                    clearModifiers()
+                                    viewModel.pasteFromClipboard()
+                                    return@onPreviewKeyEvent true
+                                }
                                 if (u > 0 && (event.isCtrlPressed || ctrlActive)) {
                                     val ch = u.toChar().uppercaseChar()
                                     if (ch in '@'..'_' || ch in 'A'..'Z') {
+                                        clearModifiers()
                                         sendKey(byteArrayOf((ch.code and 0x1F).toByte()))
-                                        ctrlActive = false
                                         return@onPreviewKeyEvent true
                                     }
                                 }
@@ -548,7 +752,7 @@ fun TerminalScreen(
                 }
         )
 
-        // Full-Screen ANSI/VT100 Terminal Viewport
+        // Full-Screen ANSI/VT100 Terminal Viewport with Pinch-Zoom, SGR Mouse Tap/Drag, and Termux Selection Mode
         val termBg = MaterialTheme.colorScheme.background
         val cursorColor = MaterialTheme.colorScheme.primary
 
@@ -557,20 +761,12 @@ fun TerminalScreen(
                 .weight(1f)
                 .fillMaxWidth()
                 .background(termBg)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null
-                ) {
-                    focusRequester.requestFocus()
-                    keyboardController?.show()
-                    keyboardVisible = true
-                }
         ) {
             val cellStyle = remember(fontSizeSp) {
                 TextStyle(
                     fontFamily = MonoFontFamily,
                     fontSize = fontSizeSp.sp,
-                    lineHeight = (fontSizeSp * 1.24f).sp
+                    lineHeight = (fontSizeSp * 1.18f).sp
                 )
             }
             val measured = remember(fontSizeSp) {
@@ -578,14 +774,22 @@ fun TerminalScreen(
             }
             val charWidthPx = (measured.size.width / 10f).coerceAtLeast(1f)
             val charHeightPx = measured.size.height.toFloat().coerceAtLeast(1f)
-            val availWidthPx = with(density) { (maxWidth - 8.dp).toPx() }.coerceAtLeast(charWidthPx * 24)
-            val availHeightPx = with(density) { (maxHeight - 6.dp).toPx() }.coerceAtLeast(charHeightPx * 10)
+            val padHorizPx = with(density) { 4.dp.toPx() }
+            val padVertPx = with(density) { 4.dp.toPx() }
+            val availWidthPx = with(density) { maxWidth.toPx() - padHorizPx }.coerceAtLeast(charWidthPx * 24)
+            val availHeightPx = with(density) { maxHeight.toPx() - padVertPx }.coerceAtLeast(charHeightPx * 8)
 
-            val targetCols = (availWidthPx / charWidthPx).toInt().coerceIn(32, 220)
-            val targetRows = (availHeightPx / charHeightPx).toInt().coerceIn(12, 120)
+            val targetCols = (availWidthPx / charWidthPx).toInt().coerceIn(32, 240)
+            val targetRows = (availHeightPx / charHeightPx).toInt().coerceIn(10, 120)
 
-            LaunchedEffect(targetCols, targetRows, uiState.activeSessionName) {
-                viewModel.resizePty(targetCols, targetRows)
+            LaunchedEffect(targetCols, targetRows, uiState.activeSessionName, isPtyRunning) {
+                viewModel.resizePty(
+                    cols = targetCols,
+                    rows = targetRows,
+                    widthPx = availWidthPx.toInt(),
+                    heightPx = availHeightPx.toInt(),
+                    forceSync = isPtyRunning
+                )
             }
 
             if (activeSession == null || (isConnecting && !isPtyRunning && allLines.all { it.cells.all { c -> c.ch == ' ' } })) {
@@ -622,32 +826,165 @@ fun TerminalScreen(
                         }
                     }
                 }
-            } else {
-                LazyColumn(
-                    state = listState,
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 3.dp),
+            } else if (isSelectionMode) {
+                val selectionText = remember(snapshot.revision, snapshot.isAltScreen) {
+                    buildAnnotatedString {
+                        allLines.forEachIndexed { idx, line ->
+                            append(
+                                buildTerminalAnnotatedLine(
+                                    line = line,
+                                    cursorCol = -1,
+                                    defaultBg = termBg,
+                                    cursorBg = cursorColor
+                                )
+                            )
+                            if (idx < allLines.lastIndex) append('\n')
+                        }
+                    }
+                }
+                val selVerticalScroll = rememberScrollState()
+                val selHorizontalScroll = rememberScrollState()
+                LaunchedEffect(Unit) {
+                    selVerticalScroll.scrollTo(selVerticalScroll.maxValue)
+                }
+
+                SelectionContainer(
                     modifier = Modifier
                         .fillMaxSize()
-                        .horizontalScroll(horizontalScrollState)
-                        .testTag("pty_terminal_viewport")
+                        .padding(horizontal = 2.dp, vertical = 2.dp)
                 ) {
-                    itemsIndexed(allLines) { lineIndex, line ->
-                        val screenRow = lineIndex - screenStartIndex
-                        val isCursorRow = snapshot.cursorVisible && screenRow == snapshot.cursorRow
-                        val annotated = remember(line, isCursorRow, snapshot.cursorCol, snapshot.revision) {
-                            buildTerminalAnnotatedLine(
-                                line = line,
-                                cursorCol = if (isCursorRow) snapshot.cursorCol else -1,
-                                defaultBg = termBg,
-                                cursorBg = cursorColor
+                    Text(
+                        text = selectionText,
+                        style = cellStyle,
+                        softWrap = false,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(selVerticalScroll)
+                            .horizontalScroll(selHorizontalScroll)
+                            .testTag("terminal_selection_view")
+                    )
+                }
+            } else {
+                val tapAndZoomModifier = Modifier
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            do {
+                                val event = awaitPointerEvent()
+                                if (event.changes.count { it.pressed } >= 2) {
+                                    val zoom = event.calculateZoom()
+                                    if (zoom != 1f) {
+                                        fontSizeSp = (fontSizeSp * zoom).coerceIn(7.5f, 18.0f)
+                                        showZoomBadge = true
+                                        event.changes.forEach { it.consume() }
+                                    }
+                                }
+                            } while (event.changes.any { it.pressed })
+                        }
+                    }
+                    .pointerInput(snapshot.mouseTrackingEnabled, isPtyRunning, charWidthPx, charHeightPx, snapshot.cols, snapshot.rows) {
+                        detectTapGestures(
+                            onTap = { offset ->
+                                focusRequester.requestFocus()
+                                if (snapshot.mouseTrackingEnabled && isPtyRunning) {
+                                    val col = ((offset.x - padHorizPx / 2f) / charWidthPx).toInt().coerceIn(0, snapshot.cols - 1) + 1
+                                    val row = ((offset.y - padVertPx / 2f) / charHeightPx).toInt().coerceIn(0, snapshot.rows - 1) + 1
+                                    sendSgrMouse(buttonCode = 0, col1Based = col, row1Based = row, release = false)
+                                    sendSgrMouse(buttonCode = 0, col1Based = col, row1Based = row, release = true)
+                                } else {
+                                    keyboardController?.show()
+                                    keyboardVisible = true
+                                }
+                            },
+                            onLongPress = {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                keyboardController?.hide()
+                                keyboardVisible = false
+                                isSelectionMode = true
+                            }
+                        )
+                    }
+                    .then(
+                        if (snapshot.mouseTrackingEnabled && snapshot.isAltScreen && isPtyRunning) {
+                            Modifier.pointerInput(charWidthPx, charHeightPx, snapshot.cols, snapshot.rows) {
+                                var accumDy = 0f
+                                val stepPx = (charHeightPx * 1.4f).coerceAtLeast(12f)
+                                detectVerticalDragGestures(
+                                    onDragStart = { accumDy = 0f },
+                                    onVerticalDrag = { change, dragAmount ->
+                                        change.consume()
+                                        accumDy += dragAmount
+                                        val col = ((change.position.x - padHorizPx / 2f) / charWidthPx).toInt().coerceIn(0, snapshot.cols - 1) + 1
+                                        val row = ((change.position.y - padVertPx / 2f) / charHeightPx).toInt().coerceIn(0, snapshot.rows - 1) + 1
+                                        while (accumDy >= stepPx) {
+                                            // Drag down -> wheel up (64)
+                                            sendSgrMouse(buttonCode = 64, col1Based = col, row1Based = row, release = false)
+                                            accumDy -= stepPx
+                                        }
+                                        while (accumDy <= -stepPx) {
+                                            // Drag up -> wheel down (65)
+                                            sendSgrMouse(buttonCode = 65, col1Based = col, row1Based = row, release = false)
+                                            accumDy += stepPx
+                                        }
+                                    }
+                                )
+                            }
+                        } else {
+                            Modifier
+                        }
+                    )
+
+                Box(modifier = Modifier.fillMaxSize().then(tapAndZoomModifier)) {
+                    LazyColumn(
+                        state = listState,
+                        userScrollEnabled = !(snapshot.mouseTrackingEnabled && snapshot.isAltScreen),
+                        contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .horizontalScroll(horizontalScrollState)
+                            .testTag("pty_terminal_viewport")
+                    ) {
+                        itemsIndexed(allLines) { lineIndex, line ->
+                            val screenRow = lineIndex - screenStartIndex
+                            val isCursorRow = snapshot.cursorVisible && screenRow == snapshot.cursorRow
+                            val annotated = remember(line, isCursorRow, snapshot.cursorCol, snapshot.revision) {
+                                buildTerminalAnnotatedLine(
+                                    line = line,
+                                    cursorCol = if (isCursorRow) snapshot.cursorCol else -1,
+                                    defaultBg = termBg,
+                                    cursorBg = cursorColor
+                                )
+                            }
+                            Text(
+                                text = annotated,
+                                style = cellStyle,
+                                softWrap = false,
+                                maxLines = 1
                             )
                         }
-                        Text(
-                            text = annotated,
-                            style = cellStyle,
-                            softWrap = false,
-                            maxLines = 1
-                        )
+                    }
+
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = showZoomBadge,
+                        enter = fadeIn(),
+                        exit = fadeOut(),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(8.dp)
+                    ) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
+                        ) {
+                            Text(
+                                text = "${String.format("%.1f", fontSizeSp)}sp • ${snapshot.cols}x${snapshot.rows}",
+                                fontFamily = MonoFontFamily,
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -658,11 +995,14 @@ fun TerminalScreen(
             ctrlActive = ctrlActive,
             altActive = altActive,
             shiftActive = shiftActive,
-            onEsc = { sendKey(byteArrayOf(0x1B)) },
-            onDrawer = { showDrawer = true },
-            onTab = { sendKey(byteArrayOf(0x09)) },
-            onHome = { sendKey("\u001b[H".toByteArray()) },
-            onPgUp = { sendKey("\u001b[5~".toByteArray()) },
+            onEsc = {
+                clearModifiers()
+                sendKey(byteArrayOf(0x1B))
+            },
+            onTab = { sendTab(extraShift = false) },
+            onShiftTab = { sendTab(extraShift = true) },
+            onHome = { sendTildeOrCursorKey(null, 'H') },
+            onPgUp = { sendTildeOrCursorKey(5, ' ') },
             onKeyboard = {
                 if (keyboardVisible) {
                     keyboardController?.hide()
@@ -673,17 +1013,21 @@ fun TerminalScreen(
                     keyboardVisible = true
                 }
             },
-            onUp = { sendKey(arrowSeq('A')) },
-            onClearEof = { sendKey(byteArrayOf(0x04, 0x04)) },
-            onAltEnter = { sendKey(byteArrayOf(0x1B, 0x0D)) },
+            onUp = { sendArrow('A') },
+            onDrawer = { showDrawer = true },
+            onEnter = {
+                val useAlt = altActive
+                clearModifiers()
+                sendKey(if (useAlt) byteArrayOf(0x1B, 0x0D) else byteArrayOf(0x0D))
+            },
             onToggleCtrl = { ctrlActive = !ctrlActive },
             onToggleAlt = { altActive = !altActive },
             onToggleShift = { shiftActive = !shiftActive },
-            onEnd = { sendKey("\u001b[F".toByteArray()) },
-            onPgDn = { sendKey("\u001b[6~".toByteArray()) },
-            onLeft = { sendKey(arrowSeq('D')) },
-            onDown = { sendKey(arrowSeq('B')) },
-            onRight = { sendKey(arrowSeq('C')) },
+            onEnd = { sendTildeOrCursorKey(null, 'F') },
+            onPgDn = { sendTildeOrCursorKey(6, ' ') },
+            onLeft = { sendArrow('D') },
+            onDown = { sendArrow('B') },
+            onRight = { sendArrow('C') },
             onSlash = { sendPrintable("/") }
         )
     }
@@ -695,14 +1039,14 @@ private fun TermuxExtraKeysBar(
     altActive: Boolean,
     shiftActive: Boolean,
     onEsc: () -> Unit,
-    onDrawer: () -> Unit,
     onTab: () -> Unit,
+    onShiftTab: () -> Unit,
     onHome: () -> Unit,
     onPgUp: () -> Unit,
     onKeyboard: () -> Unit,
     onUp: () -> Unit,
-    onClearEof: () -> Unit,
-    onAltEnter: () -> Unit,
+    onDrawer: () -> Unit,
+    onEnter: () -> Unit,
     onToggleCtrl: () -> Unit,
     onToggleAlt: () -> Unit,
     onToggleShift: () -> Unit,
@@ -729,14 +1073,14 @@ private fun TermuxExtraKeysBar(
                 horizontalArrangement = Arrangement.spacedBy(3.dp)
             ) {
                 ExtraKeyButton("ESC", onClick = onEsc, modifier = Modifier.weight(1f))
-                ExtraKeyButton("DRW", onClick = onDrawer, modifier = Modifier.weight(1f))
                 ExtraKeyButton("TAB", onClick = onTab, modifier = Modifier.weight(1f))
+                ExtraKeyButton("S-TB", onClick = onShiftTab, modifier = Modifier.weight(1f))
                 ExtraKeyButton("⇱H", onClick = onHome, modifier = Modifier.weight(1f))
                 ExtraKeyButton("Pg▲", onClick = onPgUp, modifier = Modifier.weight(1f))
                 ExtraKeyButton("KBD", onClick = onKeyboard, modifier = Modifier.weight(1f))
                 ExtraKeyButton("▲", onClick = onUp, modifier = Modifier.weight(1f))
-                ExtraKeyButton("🗑", onClick = onClearEof, modifier = Modifier.weight(1f))
-                ExtraKeyButton("↵", onClick = onAltEnter, modifier = Modifier.weight(1f))
+                ExtraKeyButton("DRW", onClick = onDrawer, modifier = Modifier.weight(1f))
+                ExtraKeyButton("↵", onClick = onEnter, modifier = Modifier.weight(1f))
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -777,7 +1121,7 @@ private fun ExtraKeyButton(
             Text(
                 text = label,
                 fontFamily = MonoFontFamily,
-                fontSize = 10.5.sp,
+                fontSize = 10.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
                 maxLines = 1
@@ -791,19 +1135,23 @@ private fun TerminalDrawerContent(
     uiState: CodespaceUiState,
     isPtyRunning: Boolean,
     fontSizeSp: Float,
+    cols: Int,
     onDecreaseFont: () -> Unit,
     onIncreaseFont: () -> Unit,
+    onFitWideColumns: () -> Unit,
     onSendCommand: (String) -> Unit,
-    onRestartShell: () -> Unit,
+    onEnterSelection: () -> Unit,
+    onPaste: () -> Unit,
     onCopyBuffer: () -> Unit,
     onClear: () -> Unit,
+    onRestartShell: () -> Unit,
     onSwitchCodespaces: () -> Unit
 ) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 20.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Text("Terminal & Agents", style = MaterialTheme.typography.titleLarge)
 
@@ -812,17 +1160,51 @@ private fun TerminalDrawerContent(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = "Font Size (${String.format("%.1f", fontSizeSp)} sp)",
-                style = MaterialTheme.typography.bodyLarge
-            )
+            Column {
+                Text(
+                    text = "Font ${String.format("%.1f", fontSizeSp)}sp ($cols cols)",
+                    style = MaterialTheme.typography.bodyLarge
+                )
+                Text(
+                    text = "Pinch terminal with 2 fingers to zoom",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = onFitWideColumns) {
+                    Text(if (cols < 80) "Fit 84c" else "Reset")
+                }
                 IconButton(onClick = onDecreaseFont) {
                     Icon(Icons.Filled.Remove, contentDescription = "Decrease font")
                 }
                 IconButton(onClick = onIncreaseFont) {
                     Icon(Icons.Filled.Add, contentDescription = "Increase font")
                 }
+            }
+        }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = onEnterSelection, modifier = Modifier.weight(1f)) {
+                Icon(Icons.Filled.SelectAll, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Select Text")
+            }
+            OutlinedButton(onClick = onPaste, enabled = isPtyRunning, modifier = Modifier.weight(1f)) {
+                Icon(Icons.Filled.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Paste")
+            }
+        }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = onCopyBuffer, modifier = Modifier.weight(1f)) {
+                Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Copy All")
+            }
+            OutlinedButton(onClick = onClear, enabled = isPtyRunning, modifier = Modifier.weight(1f)) {
+                Text("Clear (Ctrl+L)")
             }
         }
 
@@ -866,17 +1248,6 @@ private fun TerminalDrawerContent(
             modifier = Modifier.fillMaxWidth()
         ) {
             Text("Install CLI Agents Inside Codespace")
-        }
-
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = onCopyBuffer, modifier = Modifier.weight(1f)) {
-                Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Copy Output")
-            }
-            OutlinedButton(onClick = onClear, enabled = isPtyRunning, modifier = Modifier.weight(1f)) {
-                Text("Clear (Ctrl+L)")
-            }
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

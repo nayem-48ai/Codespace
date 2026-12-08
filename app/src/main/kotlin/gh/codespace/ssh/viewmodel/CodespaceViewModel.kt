@@ -763,6 +763,13 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private suspend fun startPtyForSession(session: ManagedSession) {
+        session.emulator.onReply = { reply ->
+            if (session.isPtyRunning) {
+                viewModelScope.launch {
+                    session.sshBridge.writeToShell(reply)
+                }
+            }
+        }
         val currentSnap = session.emulator.snapshot()
         val res = session.sshBridge.startPtyShell(
             cols = currentSnap.cols,
@@ -811,16 +818,22 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         sendPtyBytes(text.toByteArray(Charsets.UTF_8))
     }
 
-    fun resizePty(cols: Int, rows: Int) {
+    fun resizePty(
+        cols: Int,
+        rows: Int,
+        widthPx: Int = 0,
+        heightPx: Int = 0,
+        forceSync: Boolean = false
+    ) {
         val name = _uiState.value.activeSessionName ?: return
         val session = sessions[name] ?: return
         val changed = session.emulator.resize(cols, rows)
         if (changed) {
             _terminalSnapshot.value = session.emulator.snapshot()
-            if (session.isPtyRunning) {
-                viewModelScope.launch {
-                    session.sshBridge.resizeShell(cols, rows)
-                }
+        }
+        if ((changed || forceSync) && session.isPtyRunning) {
+            viewModelScope.launch {
+                session.sshBridge.resizeShell(cols, rows, widthPx, heightPx)
             }
         }
     }
@@ -833,10 +846,39 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         val name = _uiState.value.activeSessionName ?: return
         val session = sessions[name] ?: return
         val snap = session.emulator.snapshot()
-        val text = (snap.scrollback + snap.screen).joinToString("\n") { row ->
+        val lines = if (snap.isAltScreen) snap.screen else (snap.scrollback + snap.screen)
+        val text = lines.joinToString("\n") { row ->
             buildString { row.cells.forEach { append(it.ch) } }.trimEnd()
         }.trim()
         copyToClipboard("Terminal Output", text)
+    }
+
+    fun pasteFromClipboard() {
+        val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val clip = clipboard.primaryClip
+        val text = clip?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)
+            ?.coerceToText(appContext)
+            ?.toString()
+        if (text.isNullOrEmpty()) {
+            _uiState.update { it.copy(statusBanner = "Clipboard is empty") }
+            return
+        }
+        pasteToPty(text)
+    }
+
+    fun pasteToPty(rawText: String) {
+        val name = _uiState.value.activeSessionName ?: return
+        val session = sessions[name] ?: return
+        if (!session.isPtyRunning || rawText.isEmpty()) return
+        val snap = session.emulator.snapshot()
+        val normalized = rawText.replace("\r\n", "\n")
+        val payload = if (snap.bracketedPasteMode) {
+            "\u001b[200~$normalized\u001b[201~"
+        } else {
+            normalized.replace("\n", "\r")
+        }
+        sendPtyBytes(payload.toByteArray(Charsets.UTF_8))
     }
 
     // -------------------------------------------------------------------------

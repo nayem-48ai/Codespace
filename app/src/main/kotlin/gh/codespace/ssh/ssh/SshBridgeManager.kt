@@ -171,11 +171,21 @@ class SshBridgeManager {
         }
     }
 
-    suspend fun resizeShell(cols: Int, rows: Int) = withContext(Dispatchers.IO) {
+    suspend fun resizeShell(
+        cols: Int,
+        rows: Int,
+        widthPx: Int = 0,
+        heightPx: Int = 0
+    ) = withContext(Dispatchers.IO) {
         val ch = shellChannel ?: return@withContext
         if (ch.isConnected) {
             runCatching {
-                ch.setPtySize(cols.coerceAtLeast(20), rows.coerceAtLeast(8), 0, 0)
+                ch.setPtySize(
+                    cols.coerceAtLeast(20),
+                    rows.coerceAtLeast(8),
+                    widthPx.coerceAtLeast(0),
+                    heightPx.coerceAtLeast(0)
+                )
             }
         }
     }

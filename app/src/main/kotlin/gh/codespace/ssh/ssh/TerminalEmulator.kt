@@ -34,6 +34,9 @@ data class TerminalSnapshot(
     val cursorVisible: Boolean,
     val applicationCursorKeys: Boolean,
     val isAltScreen: Boolean,
+    val bracketedPasteMode: Boolean,
+    val mouseTrackingEnabled: Boolean,
+    val mouseSgrMode: Boolean,
     val windowTitle: String,
     val scrollback: List<TerminalLineSnapshot>,
     val screen: List<TerminalLineSnapshot>,
@@ -55,6 +58,7 @@ class TerminalEmulator(
 
     private var cursorRow = 0
     private var cursorCol = 0
+    private var pendingWrap = false
     private var savedCursorRow = 0
     private var savedCursorCol = 0
     private var savedAltCursorRow = 0
@@ -62,6 +66,9 @@ class TerminalEmulator(
     private var cursorVisible = true
     private var applicationCursorKeys = false
     private var isAltScreen = false
+    private var bracketedPasteMode = false
+    private var mouseTrackingMask = 0 // bit 0=1000, bit 1=1002, bit 2=1003
+    private var mouseSgrMode = false
     private var windowTitle = "codespace"
 
     private var scrollTop = 0
@@ -74,6 +81,9 @@ class TerminalEmulator(
     private var curItalic = false
     private var curUnderline = false
     private var curInverse = false
+
+    @Volatile
+    var onReply: ((ByteArray) -> Unit)? = null
 
     private enum class ParseState {
         NORMAL,
@@ -98,6 +108,7 @@ class TerminalEmulator(
     private var pendingBytes = ByteArray(0)
 
     fun feed(bytes: ByteArray, length: Int = bytes.size) {
+        val replies = mutableListOf<ByteArray>()
         synchronized(lock) {
             val combined = if (pendingBytes.isEmpty()) {
                 bytes.copyOf(length)
@@ -114,9 +125,13 @@ class TerminalEmulator(
                 ByteArray(0)
             }
             while (cb.hasRemaining()) {
-                processChar(cb.get())
+                processChar(cb.get(), replies)
             }
             revision++
+        }
+        val listener = onReply
+        if (listener != null && replies.isNotEmpty()) {
+            replies.forEach { listener(it) }
         }
     }
 
@@ -145,6 +160,7 @@ class TerminalEmulator(
             scrollBottom = rows - 1
             cursorRow = cursorRow.coerceIn(0, rows - 1)
             cursorCol = cursorCol.coerceIn(0, cols - 1)
+            pendingWrap = false
             revision++
             return true
         }
@@ -156,6 +172,7 @@ class TerminalEmulator(
             scrollback.clear()
             cursorRow = 0
             cursorCol = 0
+            pendingWrap = false
             revision++
         }
     }
@@ -169,6 +186,9 @@ class TerminalEmulator(
             cursorVisible = cursorVisible,
             applicationCursorKeys = applicationCursorKeys,
             isAltScreen = isAltScreen,
+            bracketedPasteMode = bracketedPasteMode,
+            mouseTrackingEnabled = mouseTrackingMask != 0,
+            mouseSgrMode = mouseSgrMode,
             windowTitle = windowTitle,
             scrollback = scrollback.toList(),
             screen = grid.map { row -> TerminalLineSnapshot(row.toList()) },
@@ -187,12 +207,11 @@ class TerminalEmulator(
         sb.toString().trimEnd()
     }
 
-    private fun processChar(ch: Char) {
+    private fun processChar(ch: Char, replies: MutableList<ByteArray>) {
         when (parseState) {
             ParseState.NORMAL -> when (ch) {
                 '\u001b' -> parseState = ParseState.ESC
                 '\u0090', '\u0098', '\u009e', '\u009f' -> {
-                    // 8-bit C1 DCS / SOS / PM / APC control string introducers
                     stringTermLength = 0
                     parseState = ParseState.STRING_CONSUME
                 }
@@ -204,10 +223,23 @@ class TerminalEmulator(
                     oscBuffer.clear()
                     parseState = ParseState.OSC
                 }
-                '\r' -> cursorCol = 0
-                '\n', '\u000b', '\u000c' -> lineFeed()
-                '\b' -> if (cursorCol > 0) cursorCol--
+                '\r' -> {
+                    cursorCol = 0
+                    pendingWrap = false
+                }
+                '\n', '\u000b', '\u000c' -> {
+                    pendingWrap = false
+                    lineFeed()
+                }
+                '\b' -> {
+                    if (pendingWrap) {
+                        pendingWrap = false
+                    } else if (cursorCol > 0) {
+                        cursorCol--
+                    }
+                }
                 '\t' -> {
+                    pendingWrap = false
                     val nextTab = ((cursorCol / 8) + 1) * 8
                     cursorCol = nextTab.coerceAtMost(cols - 1)
                 }
@@ -229,7 +261,6 @@ class TerminalEmulator(
                     parseState = ParseState.OSC
                 }
                 'P', '_', '^', 'X' -> {
-                    // Consume DCS (XTGETTCAP), APC (Kitty graphics), PM, SOS cleanly until ST (ESC \)
                     stringTermLength = 0
                     parseState = ParseState.STRING_CONSUME
                 }
@@ -242,18 +273,22 @@ class TerminalEmulator(
                 '8' -> {
                     cursorRow = savedCursorRow.coerceIn(0, rows - 1)
                     cursorCol = savedCursorCol.coerceIn(0, cols - 1)
+                    pendingWrap = false
                     parseState = ParseState.NORMAL
                 }
                 'D' -> {
+                    pendingWrap = false
                     lineFeed()
                     parseState = ParseState.NORMAL
                 }
                 'E' -> {
                     cursorCol = 0
+                    pendingWrap = false
                     lineFeed()
                     parseState = ParseState.NORMAL
                 }
                 'M' -> {
+                    pendingWrap = false
                     reverseIndex()
                     parseState = ParseState.NORMAL
                 }
@@ -269,7 +304,7 @@ class TerminalEmulator(
 
             ParseState.OSC -> when (ch) {
                 '\u0007' -> {
-                    handleOsc(oscBuffer.toString())
+                    handleOsc(oscBuffer.toString(), "\u0007", replies)
                     parseState = ParseState.NORMAL
                 }
                 '\u001b' -> parseState = ParseState.OSC_ESC
@@ -279,7 +314,7 @@ class TerminalEmulator(
 
             ParseState.OSC_ESC -> {
                 if (ch == '\\') {
-                    handleOsc(oscBuffer.toString())
+                    handleOsc(oscBuffer.toString(), "\u001b\\", replies)
                 }
                 parseState = ParseState.NORMAL
             }
@@ -304,7 +339,7 @@ class TerminalEmulator(
                     ch == '\u0018' || ch == '\u001a' -> parseState = ParseState.NORMAL
                     ch == '\u001b' -> parseState = ParseState.ESC
                     ch.code in 0x40..0x7E -> {
-                        handleCsi(csiBuffer.toString(), ch)
+                        handleCsi(csiBuffer.toString(), ch, replies)
                         parseState = ParseState.NORMAL
                     }
                     else -> if (csiBuffer.length < 256) csiBuffer.append(ch)
@@ -314,11 +349,12 @@ class TerminalEmulator(
     }
 
     private fun putChar(ch: Char) {
-        if (cursorCol >= cols) {
+        if (pendingWrap) {
             cursorCol = 0
+            pendingWrap = false
             lineFeed()
         }
-        grid[cursorRow][cursorCol] = TermCell(
+        val cell = TermCell(
             ch = ch,
             fg = curFg,
             bg = curBg,
@@ -328,7 +364,12 @@ class TerminalEmulator(
             underline = curUnderline,
             inverse = curInverse
         )
-        cursorCol++
+        grid[cursorRow][cursorCol] = cell
+        if (cursorCol >= cols - 1) {
+            pendingWrap = true
+        } else {
+            cursorCol++
+        }
     }
 
     private fun lineFeed() {
@@ -359,7 +400,7 @@ class TerminalEmulator(
             grid[r] = grid[r + n]
         }
         for (r in bottom - n + 1..bottom) {
-            grid[r] = Array(cols) { TermCell.EMPTY }
+            grid[r] = Array(cols) { blankCellWithBce() }
         }
     }
 
@@ -369,40 +410,59 @@ class TerminalEmulator(
             grid[r] = grid[r - n]
         }
         for (r in top until top + n) {
-            grid[r] = Array(cols) { TermCell.EMPTY }
+            grid[r] = Array(cols) { blankCellWithBce() }
         }
     }
 
-    private fun handleOsc(payload: String) {
+    private fun handleOsc(payload: String, terminator: String, replies: MutableList<ByteArray>) {
         val semi = payload.indexOf(';')
         if (semi <= 0) return
         val code = payload.substring(0, semi).toIntOrNull() ?: return
-        if (code == 0 || code == 2) {
-            val title = payload.substring(semi + 1).trim()
-            if (title.isNotEmpty()) {
-                windowTitle = title
+        val arg = payload.substring(semi + 1).trim()
+        when (code) {
+            0, 2 -> if (arg.isNotEmpty()) windowTitle = arg
+            10 -> if (arg == "?") {
+                // Report default foreground (#F1F5F9) for dark-mode TUI detection
+                replies.add("\u001b]10;rgb:f1f1/f5f5/f9f9$terminator".toByteArray(Charsets.US_ASCII))
+            }
+            11 -> if (arg == "?") {
+                // Report OLED dark background (#0A0E14) so OpenCode/BubbleTea immediately uses dark theme
+                replies.add("\u001b]11;rgb:0a0a/0e0e/1414$terminator".toByteArray(Charsets.US_ASCII))
             }
         }
     }
 
-    private fun handleCsi(rawParams: String, cmd: Char) {
-        if (rawParams.startsWith(">") || rawParams.startsWith("=") || rawParams.startsWith("<")) {
-            // Silently ignore DA2/DA3/Kitty keyboard protocol queries & mode pushes
+    private fun handleCsi(rawParams: String, cmd: Char, replies: MutableList<ByteArray>) {
+        if (rawParams.startsWith(">")) {
+            val clean = rawParams.drop(1)
+            when (cmd) {
+                'c' -> replies.add("\u001b[>0;10;1c".toByteArray(Charsets.US_ASCII))
+                'q' -> if (clean.isEmpty() || clean == "0") {
+                    replies.add("\u001bP>|CodespaceTerm(1.0)\u001b\\".toByteArray(Charsets.US_ASCII))
+                }
+            }
             return
         }
+        if (rawParams.startsWith("=") || rawParams.startsWith("<")) {
+            return
+        }
+
         val isPrivate = rawParams.startsWith("?")
         val clean = if (isPrivate) rawParams.drop(1) else rawParams
-        val params = if (clean.isEmpty()) emptyList() else clean.split(";").map { it.toIntOrNull() ?: 0 }
-        fun p(idx: Int, default: Int = 1): Int = params.getOrNull(idx)?.takeIf { it > 0 } ?: default
-        fun pZero(idx: Int, default: Int = 0): Int = params.getOrNull(idx) ?: default
 
         if (isPrivate) {
+            val params = parseSemicolonInts(clean)
             when (cmd) {
                 'h' -> params.forEach { mode ->
                     when (mode) {
                         1 -> applicationCursorKeys = true
                         25 -> cursorVisible = true
                         47, 1047, 1049 -> enterAltScreen()
+                        1000 -> mouseTrackingMask = mouseTrackingMask or 1
+                        1002 -> mouseTrackingMask = mouseTrackingMask or 2
+                        1003 -> mouseTrackingMask = mouseTrackingMask or 4
+                        1006 -> mouseSgrMode = true
+                        2004 -> bracketedPasteMode = true
                     }
                 }
                 'l' -> params.forEach { mode ->
@@ -410,71 +470,138 @@ class TerminalEmulator(
                         1 -> applicationCursorKeys = false
                         25 -> cursorVisible = false
                         47, 1047, 1049 -> exitAltScreen()
+                        1000 -> mouseTrackingMask = mouseTrackingMask and 1.inv()
+                        1002 -> mouseTrackingMask = mouseTrackingMask and 2.inv()
+                        1003 -> mouseTrackingMask = mouseTrackingMask and 4.inv()
+                        1006 -> mouseSgrMode = false
+                        2004 -> bracketedPasteMode = false
                     }
                 }
             }
             return
         }
 
-        // Ignore intermediate modifier CSIs like DECSCUSR ("2 q") so they don't collide with other ops
+        // Ignore intermediate modifier CSIs like DECSCUSR ("2 q")
         if (clean.endsWith(" ")) return
 
+        if (cmd == 'm') {
+            handleSgr(clean)
+            return
+        }
+
+        val params = parseSemicolonInts(clean)
+        fun p(idx: Int, default: Int = 1): Int = params.getOrNull(idx)?.takeIf { it > 0 } ?: default
+        fun pZero(idx: Int, default: Int = 0): Int = params.getOrNull(idx) ?: default
+
         when (cmd) {
-            'A' -> cursorRow = (cursorRow - p(0)).coerceAtLeast(scrollTop)
-            'B' -> cursorRow = (cursorRow + p(0)).coerceAtMost(scrollBottom)
-            'C' -> cursorCol = (cursorCol + p(0)).coerceAtMost(cols - 1)
-            'D' -> cursorCol = (cursorCol - p(0)).coerceAtLeast(0)
+            'c' -> if (pZero(0) == 0) {
+                // Primary Device Attributes: VT220 with ANSI color
+                replies.add("\u001b[?62;22c".toByteArray(Charsets.US_ASCII))
+            }
+            'n' -> when (pZero(0)) {
+                5 -> replies.add("\u001b[0n".toByteArray(Charsets.US_ASCII))
+                6 -> replies.add("\u001b[${cursorRow + 1};${cursorCol + 1}R".toByteArray(Charsets.US_ASCII))
+            }
+            'A' -> {
+                pendingWrap = false
+                cursorRow = (cursorRow - p(0)).coerceAtLeast(scrollTop)
+            }
+            'B' -> {
+                pendingWrap = false
+                cursorRow = (cursorRow + p(0)).coerceAtMost(scrollBottom)
+            }
+            'C' -> {
+                pendingWrap = false
+                cursorCol = (cursorCol + p(0)).coerceAtMost(cols - 1)
+            }
+            'D' -> {
+                pendingWrap = false
+                cursorCol = (cursorCol - p(0)).coerceAtLeast(0)
+            }
             'E' -> {
+                pendingWrap = false
                 cursorRow = (cursorRow + p(0)).coerceAtMost(scrollBottom)
                 cursorCol = 0
             }
             'F' -> {
+                pendingWrap = false
                 cursorRow = (cursorRow - p(0)).coerceAtLeast(scrollTop)
                 cursorCol = 0
             }
-            'G' -> cursorCol = (p(0) - 1).coerceIn(0, cols - 1)
+            'G', '`' -> {
+                pendingWrap = false
+                cursorCol = (p(0) - 1).coerceIn(0, cols - 1)
+            }
             'H', 'f' -> {
+                pendingWrap = false
                 cursorRow = (p(0) - 1).coerceIn(0, rows - 1)
                 cursorCol = (p(1) - 1).coerceIn(0, cols - 1)
             }
-            'd' -> cursorRow = (p(0) - 1).coerceIn(0, rows - 1)
-            'J' -> when (pZero(0)) {
-                0 -> {
-                    clearRowRange(cursorRow, cursorCol, cols)
-                    for (r in cursorRow + 1 until rows) clearRowRange(r, 0, cols)
-                }
-                1 -> {
-                    for (r in 0 until cursorRow) clearRowRange(r, 0, cols)
-                    clearRowRange(cursorRow, 0, (cursorCol + 1).coerceAtMost(cols))
-                }
-                2, 3 -> {
-                    if (pZero(0) == 3) scrollback.clear()
-                    for (r in 0 until rows) clearRowRange(r, 0, cols)
+            'd' -> {
+                pendingWrap = false
+                cursorRow = (p(0) - 1).coerceIn(0, rows - 1)
+            }
+            'J' -> {
+                pendingWrap = false
+                when (pZero(0)) {
+                    0 -> {
+                        clearRowRange(cursorRow, cursorCol, cols)
+                        for (r in cursorRow + 1 until rows) clearRowRange(r, 0, cols)
+                    }
+                    1 -> {
+                        for (r in 0 until cursorRow) clearRowRange(r, 0, cols)
+                        clearRowRange(cursorRow, 0, (cursorCol + 1).coerceAtMost(cols))
+                    }
+                    2, 3 -> {
+                        if (pZero(0) == 3) scrollback.clear()
+                        for (r in 0 until rows) clearRowRange(r, 0, cols)
+                    }
                 }
             }
-            'K' -> when (pZero(0)) {
-                0 -> clearRowRange(cursorRow, cursorCol.coerceAtMost(cols), cols)
-                1 -> clearRowRange(cursorRow, 0, (cursorCol + 1).coerceAtMost(cols))
-                2 -> clearRowRange(cursorRow, 0, cols)
+            'K' -> {
+                pendingWrap = false
+                when (pZero(0)) {
+                    0 -> clearRowRange(cursorRow, cursorCol.coerceAtMost(cols), cols)
+                    1 -> clearRowRange(cursorRow, 0, (cursorCol + 1).coerceAtMost(cols))
+                    2 -> clearRowRange(cursorRow, 0, cols)
+                }
             }
-            'L' -> scrollDownRegion(cursorRow, scrollBottom, p(0))
-            'M' -> scrollUpRegion(cursorRow, scrollBottom, p(0), pushScrollback = false)
+            'L' -> {
+                pendingWrap = false
+                scrollDownRegion(cursorRow, scrollBottom, p(0))
+            }
+            'M' -> {
+                pendingWrap = false
+                scrollUpRegion(cursorRow, scrollBottom, p(0), pushScrollback = false)
+            }
             'P' -> {
+                pendingWrap = false
                 val n = p(0).coerceAtMost(cols - cursorCol)
                 val row = grid[cursorRow]
                 for (c in cursorCol until cols - n) row[c] = row[c + n]
-                for (c in cols - n until cols) row[c] = TermCell.EMPTY
+                for (c in cols - n until cols) row[c] = blankCellWithBce()
             }
             '@' -> {
+                pendingWrap = false
                 val n = p(0).coerceAtMost(cols - cursorCol)
                 val row = grid[cursorRow]
                 for (c in cols - 1 downTo cursorCol + n) row[c] = row[c - n]
-                for (c in cursorCol until cursorCol + n) row[c] = TermCell.EMPTY
+                for (c in cursorCol until cursorCol + n) row[c] = blankCellWithBce()
             }
-            'X' -> clearRowRange(cursorRow, cursorCol, (cursorCol + p(0)).coerceAtMost(cols))
-            'S' -> scrollUpRegion(scrollTop, scrollBottom, p(0), pushScrollback = !isAltScreen && scrollTop == 0)
-            'T' -> scrollDownRegion(scrollTop, scrollBottom, p(0))
+            'X' -> {
+                pendingWrap = false
+                clearRowRange(cursorRow, cursorCol, (cursorCol + p(0)).coerceAtMost(cols))
+            }
+            'S' -> {
+                pendingWrap = false
+                scrollUpRegion(scrollTop, scrollBottom, p(0), pushScrollback = !isAltScreen && scrollTop == 0)
+            }
+            'T' -> {
+                pendingWrap = false
+                scrollDownRegion(scrollTop, scrollBottom, p(0))
+            }
             'r' -> {
+                pendingWrap = false
                 val top = (p(0, 1) - 1).coerceIn(0, rows - 1)
                 val bottom = (p(1, rows) - 1).coerceIn(top, rows - 1)
                 scrollTop = top
@@ -487,26 +614,34 @@ class TerminalEmulator(
                 savedCursorCol = cursorCol
             }
             'u' -> {
+                pendingWrap = false
                 cursorRow = savedCursorRow.coerceIn(0, rows - 1)
                 cursorCol = savedCursorCol.coerceIn(0, cols - 1)
             }
-            'm' -> handleSgr(if (params.isEmpty()) listOf(0) else params)
         }
     }
 
-    private fun handleSgr(params: List<Int>) {
+    private fun parseSemicolonInts(clean: String): List<Int> {
+        if (clean.isEmpty()) return emptyList()
+        return clean.split(";").map { it.toIntOrNull() ?: 0 }
+    }
+
+    private fun handleSgr(clean: String) {
+        if (clean.isEmpty()) {
+            resetSgrAttributes()
+            return
+        }
+        val tokens = clean.split(";")
         var i = 0
-        while (i < params.size) {
-            when (val code = params[i]) {
-                0 -> {
-                    curFg = TermCell.DEFAULT_FG
-                    curBg = TermCell.DEFAULT_BG
-                    curBold = false
-                    curDim = false
-                    curItalic = false
-                    curUnderline = false
-                    curInverse = false
-                }
+        while (i < tokens.size) {
+            val token = tokens[i]
+            if (token.contains(':')) {
+                handleColonSgrToken(token)
+                i++
+                continue
+            }
+            when (val code = token.toIntOrNull() ?: 0) {
+                0 -> resetSgrAttributes()
                 1 -> curBold = true
                 2 -> curDim = true
                 3 -> curItalic = true
@@ -527,16 +662,16 @@ class TerminalEmulator(
                 49 -> curBg = TermCell.DEFAULT_BG
                 38, 48 -> {
                     val isFg = code == 38
-                    val mode = params.getOrNull(i + 1)
+                    val mode = tokens.getOrNull(i + 1)?.toIntOrNull()
                     if (mode == 5) {
-                        val idx = (params.getOrNull(i + 2) ?: 0).coerceIn(0, 255)
+                        val idx = (tokens.getOrNull(i + 2)?.toIntOrNull() ?: 0).coerceIn(0, 255)
                         val color = xterm256Color(idx)
                         if (isFg) curFg = color else curBg = color
                         i += 2
                     } else if (mode == 2) {
-                        val r = (params.getOrNull(i + 2) ?: 0).coerceIn(0, 255)
-                        val g = (params.getOrNull(i + 3) ?: 0).coerceIn(0, 255)
-                        val b = (params.getOrNull(i + 4) ?: 0).coerceIn(0, 255)
+                        val r = (tokens.getOrNull(i + 2)?.toIntOrNull() ?: 0).coerceIn(0, 255)
+                        val g = (tokens.getOrNull(i + 3)?.toIntOrNull() ?: 0).coerceIn(0, 255)
+                        val b = (tokens.getOrNull(i + 4)?.toIntOrNull() ?: 0).coerceIn(0, 255)
                         val color = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
                         if (isFg) curFg = color else curBg = color
                         i += 4
@@ -547,14 +682,56 @@ class TerminalEmulator(
         }
     }
 
+    private fun handleColonSgrToken(token: String) {
+        val parts = token.split(":")
+        val main = parts.getOrNull(0)?.toIntOrNull() ?: return
+        when (main) {
+            4 -> {
+                val sub = parts.getOrNull(1)?.toIntOrNull() ?: 1
+                curUnderline = sub != 0
+            }
+            38, 48 -> {
+                val isFg = main == 38
+                val mode = parts.getOrNull(1)?.toIntOrNull()
+                if (mode == 5) {
+                    val idx = (parts.getOrNull(2)?.toIntOrNull() ?: 0).coerceIn(0, 255)
+                    val color = xterm256Color(idx)
+                    if (isFg) curFg = color else curBg = color
+                } else if (mode == 2) {
+                    // Format can be 38:2:r:g:b or 38:2:colorspace:r:g:b (e.g. 38:2::r:g:b)
+                    val hasColorSpace = parts.size >= 6
+                    val offset = if (hasColorSpace) 3 else 2
+                    val r = (parts.getOrNull(offset)?.toIntOrNull() ?: 0).coerceIn(0, 255)
+                    val g = (parts.getOrNull(offset + 1)?.toIntOrNull() ?: 0).coerceIn(0, 255)
+                    val b = (parts.getOrNull(offset + 2)?.toIntOrNull() ?: 0).coerceIn(0, 255)
+                    val color = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                    if (isFg) curFg = color else curBg = color
+                }
+            }
+        }
+    }
+
+    private fun resetSgrAttributes() {
+        curFg = TermCell.DEFAULT_FG
+        curBg = TermCell.DEFAULT_BG
+        curBold = false
+        curDim = false
+        curItalic = false
+        curUnderline = false
+        curInverse = false
+    }
+
     private fun enterAltScreen() {
         if (isAltScreen) return
         savedGrid = grid
         savedAltCursorRow = cursorRow
         savedAltCursorCol = cursorCol
         grid = createGrid(rows, cols)
+        scrollTop = 0
+        scrollBottom = rows - 1
         cursorRow = 0
         cursorCol = 0
+        pendingWrap = false
         isAltScreen = true
     }
 
@@ -562,8 +739,11 @@ class TerminalEmulator(
         if (!isAltScreen) return
         grid = savedGrid ?: createGrid(rows, cols)
         savedGrid = null
+        scrollTop = 0
+        scrollBottom = rows - 1
         cursorRow = savedAltCursorRow.coerceIn(0, rows - 1)
         cursorCol = savedAltCursorCol.coerceIn(0, cols - 1)
+        pendingWrap = false
         isAltScreen = false
     }
 
@@ -573,24 +753,26 @@ class TerminalEmulator(
         scrollBottom = rows - 1
         cursorRow = 0
         cursorCol = 0
-        curFg = TermCell.DEFAULT_FG
-        curBg = TermCell.DEFAULT_BG
-        curBold = false
-        curDim = false
-        curItalic = false
-        curUnderline = false
-        curInverse = false
+        pendingWrap = false
+        resetSgrAttributes()
         isAltScreen = false
+        bracketedPasteMode = false
+        mouseTrackingMask = 0
+        mouseSgrMode = false
         savedGrid = null
     }
+
+    private fun blankCellWithBce(): TermCell =
+        if (curBg == TermCell.DEFAULT_BG) TermCell.EMPTY else TermCell(ch = ' ', fg = curFg, bg = curBg)
 
     private fun clearRowRange(row: Int, startCol: Int, endCol: Int) {
         if (row !in 0 until rows) return
         val s = startCol.coerceIn(0, cols)
         val e = endCol.coerceIn(s, cols)
         val line = grid[row]
+        val blank = blankCellWithBce()
         for (c in s until e) {
-            line[c] = TermCell.EMPTY
+            line[c] = blank
         }
     }
 
