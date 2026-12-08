@@ -20,10 +20,10 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Login
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.Login
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
@@ -57,7 +57,6 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import gh.codespace.ssh.R
-import gh.codespace.ssh.ui.theme.CodeSurface
 import gh.codespace.ssh.ui.theme.MonoFontFamily
 import gh.codespace.ssh.viewmodel.AuthUiState
 import gh.codespace.ssh.viewmodel.CodespaceViewModel
@@ -171,14 +170,14 @@ fun LoginScreen(
                                 Spacer(Modifier.width(10.dp))
                                 Text("Preparing Login Code...")
                             } else {
-                                Icon(Icons.Filled.Login, contentDescription = null, modifier = Modifier.size(20.dp))
+                                Icon(Icons.AutoMirrored.Filled.Login, contentDescription = null, modifier = Modifier.size(20.dp))
                                 Spacer(Modifier.width(10.dp))
                                 Text("Sign in with GitHub")
                             }
                         }
                     } else {
                         Surface(
-                            color = CodeSurface,
+                            color = MaterialTheme.colorScheme.background,
                             shape = MaterialTheme.shapes.medium,
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
                             modifier = Modifier.fillMaxWidth()

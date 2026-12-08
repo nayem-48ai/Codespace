@@ -6,21 +6,34 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.FolderCopy
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.FolderCopy
 import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -32,14 +45,18 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import gh.codespace.ssh.ui.screens.BootstrapScreen
@@ -48,6 +65,7 @@ import gh.codespace.ssh.ui.screens.FileBridgeScreen
 import gh.codespace.ssh.ui.screens.LoginScreen
 import gh.codespace.ssh.ui.screens.TerminalScreen
 import gh.codespace.ssh.ui.theme.CodespaceTheme
+import gh.codespace.ssh.ui.theme.MonoFontFamily
 import gh.codespace.ssh.viewmodel.CodespaceViewModel
 
 class MainActivity : ComponentActivity() {
@@ -64,6 +82,8 @@ class MainActivity : ComponentActivity() {
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
                 val termSnapshot by viewModel.terminalSnapshot.collectAsStateWithLifecycle()
                 var currentTab by rememberSaveable { mutableIntStateOf(0) }
+                var showCreateDialog by rememberSaveable { mutableStateOf(false) }
+                var showAccountSheet by rememberSaveable { mutableStateOf(false) }
                 val snackbarHostState = remember { SnackbarHostState() }
 
                 LaunchedEffect(uiState.statusBanner, uiState.errorBanner) {
@@ -108,6 +128,7 @@ class MainActivity : ComponentActivity() {
                             currentTab = 0
                         }
 
+                        val isTerminalFullScreen = currentTab == 1
                         val tabs = remember {
                             listOf(
                                 Triple("Codespaces", Icons.Filled.Cloud, Icons.Outlined.Cloud),
@@ -120,30 +141,92 @@ class MainActivity : ComponentActivity() {
                             val useRail = maxWidth >= 600.dp
 
                             Scaffold(
-                                contentWindowInsets = WindowInsets.safeDrawing,
+                                contentWindowInsets = if (isTerminalFullScreen) {
+                                    WindowInsets(0, 0, 0, 0)
+                                } else {
+                                    WindowInsets.safeDrawing
+                                },
                                 containerColor = MaterialTheme.colorScheme.background,
                                 snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                                 topBar = {
-                                    TopAppBar(
-                                        title = {
-                                            val activeRepo = uiState.activeSession?.repoShortName
-                                            Text(
-                                                text = when (currentTab) {
-                                                    0 -> "Codespaces"
-                                                    1 -> if (activeRepo != null) "Terminal • $activeRepo" else "Terminal"
-                                                    else -> if (activeRepo != null) "Files • $activeRepo" else "Files (SFTP)"
+                                    if (!isTerminalFullScreen) {
+                                        TopAppBar(
+                                            title = {
+                                                val activeRepo = uiState.activeSession?.repoShortName
+                                                val handle = uiState.auth.user?.login
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    Text(
+                                                        text = when (currentTab) {
+                                                            0 -> "Codespaces"
+                                                            else -> if (activeRepo != null) "Files • $activeRepo" else "Files (SFTP)"
+                                                        },
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                    if (currentTab == 0 && !handle.isNullOrBlank()) {
+                                                        Text(
+                                                            text = "@$handle",
+                                                            fontFamily = MonoFontFamily,
+                                                            style = MaterialTheme.typography.labelMedium,
+                                                            color = MaterialTheme.colorScheme.primary,
+                                                            maxLines = 1
+                                                        )
+                                                    }
                                                 }
+                                            },
+                                            actions = {
+                                                if (currentTab == 0) {
+                                                    IconButton(
+                                                        onClick = { viewModel.refreshCodespaces() },
+                                                        enabled = !uiState.isLoadingCodespaces,
+                                                        modifier = Modifier
+                                                            .minimumInteractiveComponentSize()
+                                                            .testTag("refresh_codespaces_button")
+                                                    ) {
+                                                        if (uiState.isLoadingCodespaces) {
+                                                            CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                                                        } else {
+                                                            Icon(Icons.Filled.Refresh, contentDescription = "Refresh codespaces")
+                                                        }
+                                                    }
+                                                    IconButton(
+                                                        onClick = {
+                                                            viewModel.loadRepositoriesForCreation()
+                                                            showCreateDialog = true
+                                                        },
+                                                        modifier = Modifier
+                                                            .minimumInteractiveComponentSize()
+                                                            .testTag("create_codespace_button")
+                                                    ) {
+                                                        Icon(Icons.Filled.Add, contentDescription = "Create new codespace")
+                                                    }
+                                                    IconButton(
+                                                        onClick = { showAccountSheet = true },
+                                                        modifier = Modifier
+                                                            .minimumInteractiveComponentSize()
+                                                            .testTag("account_info_button")
+                                                    ) {
+                                                        Icon(Icons.Filled.Info, contentDescription = "Account and runtime status")
+                                                    }
+                                                }
+                                            },
+                                            colors = TopAppBarDefaults.topAppBarColors(
+                                                containerColor = MaterialTheme.colorScheme.surface,
+                                                titleContentColor = MaterialTheme.colorScheme.onSurface
                                             )
-                                        },
-                                        colors = TopAppBarDefaults.topAppBarColors(
-                                            containerColor = MaterialTheme.colorScheme.background,
-                                            titleContentColor = MaterialTheme.colorScheme.onBackground
                                         )
-                                    )
+                                    }
                                 },
                                 bottomBar = {
-                                    if (!useRail) {
-                                        NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                                    if (!useRail && !isTerminalFullScreen) {
+                                        NavigationBar(
+                                            containerColor = MaterialTheme.colorScheme.surface,
+                                            tonalElevation = 0.dp,
+                                            modifier = Modifier.height(68.dp)
+                                        ) {
                                             tabs.forEachIndexed { index, (label, selectedIcon, unselectedIcon) ->
                                                 NavigationBarItem(
                                                     selected = currentTab == index,
@@ -167,7 +250,7 @@ class MainActivity : ComponentActivity() {
                                         .fillMaxSize()
                                         .padding(innerPadding)
                                 ) {
-                                    if (useRail) {
+                                    if (useRail && !isTerminalFullScreen) {
                                         NavigationRail(containerColor = MaterialTheme.colorScheme.surface) {
                                             tabs.forEachIndexed { index, (label, selectedIcon, unselectedIcon) ->
                                                 NavigationRailItem(
@@ -186,24 +269,42 @@ class MainActivity : ComponentActivity() {
                                         }
                                     }
 
-                                    when (currentTab) {
-                                        0 -> CodespacesScreen(
-                                            uiState = uiState,
-                                            viewModel = viewModel,
-                                            onOpenTerminal = { currentTab = 1 },
-                                            onOpenFiles = { currentTab = 2 }
-                                        )
-                                        1 -> TerminalScreen(
-                                            uiState = uiState,
-                                            snapshot = termSnapshot,
-                                            viewModel = viewModel,
-                                            onOpenCodespaces = { currentTab = 0 }
-                                        )
-                                        else -> FileBridgeScreen(
-                                            uiState = uiState,
-                                            viewModel = viewModel,
-                                            onOpenCodespaces = { currentTab = 0 }
-                                        )
+                                    AnimatedContent(
+                                        targetState = currentTab,
+                                        transitionSpec = {
+                                            fadeIn(animationSpec = tween(180)) togetherWith fadeOut(animationSpec = tween(140))
+                                        },
+                                        label = "main_tab_transition",
+                                        modifier = Modifier.weight(1f)
+                                    ) { tab ->
+                                        when (tab) {
+                                            0 -> CodespacesScreen(
+                                                uiState = uiState,
+                                                viewModel = viewModel,
+                                                showCreateDialog = showCreateDialog,
+                                                onDismissCreateDialog = { showCreateDialog = false },
+                                                onOpenCreateDialog = {
+                                                    viewModel.loadRepositoriesForCreation()
+                                                    showCreateDialog = true
+                                                },
+                                                showAccountSheet = showAccountSheet,
+                                                onDismissAccountSheet = { showAccountSheet = false },
+                                                onOpenTerminal = { currentTab = 1 },
+                                                onOpenFiles = { currentTab = 2 }
+                                            )
+                                            1 -> TerminalScreen(
+                                                uiState = uiState,
+                                                snapshot = termSnapshot,
+                                                viewModel = viewModel,
+                                                onBack = { currentTab = 0 },
+                                                onOpenCodespaces = { currentTab = 0 }
+                                            )
+                                            else -> FileBridgeScreen(
+                                                uiState = uiState,
+                                                viewModel = viewModel,
+                                                onOpenCodespaces = { currentTab = 0 }
+                                            )
+                                        }
                                     }
                                 }
                             }

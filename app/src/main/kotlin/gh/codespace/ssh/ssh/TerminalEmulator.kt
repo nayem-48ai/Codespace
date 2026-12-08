@@ -16,7 +16,7 @@ data class TermCell(
     val inverse: Boolean = false
 ) {
     companion object {
-        const val DEFAULT_FG = 0xFFF0F6FC.toInt()
+        const val DEFAULT_FG = 0xFFF1F5F9.toInt()
         const val DEFAULT_BG = 0x00000000
         val EMPTY = TermCell()
     }
@@ -41,8 +41,8 @@ data class TerminalSnapshot(
 )
 
 class TerminalEmulator(
-    initialCols: Int = 80,
-    initialRows: Int = 24
+    initialCols: Int = 84,
+    initialRows: Int = 34
 ) {
     private val lock = Any()
     private var cols = initialCols.coerceAtLeast(20)
@@ -51,7 +51,7 @@ class TerminalEmulator(
     private var grid = createGrid(rows, cols)
     private var savedGrid: Array<Array<TermCell>>? = null
     private val scrollback = ArrayDeque<TerminalLineSnapshot>()
-    private val maxScrollback = 2000
+    private val maxScrollback = 2500
 
     private var cursorRow = 0
     private var cursorCol = 0
@@ -62,7 +62,7 @@ class TerminalEmulator(
     private var cursorVisible = true
     private var applicationCursorKeys = false
     private var isAltScreen = false
-    private var windowTitle = "Tnayem48@cs"
+    private var windowTitle = "codespace"
 
     private var scrollTop = 0
     private var scrollBottom = rows - 1
@@ -76,12 +76,20 @@ class TerminalEmulator(
     private var curInverse = false
 
     private enum class ParseState {
-        NORMAL, ESC, CSI, OSC, OSC_ESC, CHARSET
+        NORMAL,
+        ESC,
+        CSI,
+        OSC,
+        OSC_ESC,
+        CHARSET,
+        STRING_CONSUME, // DCS (ESC P), APC / Kitty (ESC _), PM (ESC ^), SOS (ESC X)
+        STRING_ESC
     }
 
     private var parseState = ParseState.NORMAL
     private val csiBuffer = StringBuilder()
     private val oscBuffer = StringBuilder()
+    private var stringTermLength = 0
     private var revision = 0L
 
     private val utf8Decoder = Charsets.UTF_8.newDecoder()
@@ -118,8 +126,8 @@ class TerminalEmulator(
     }
 
     fun resize(newCols: Int, newRows: Int): Boolean {
-        val targetCols = newCols.coerceIn(20, 220)
-        val targetRows = newRows.coerceIn(8, 120)
+        val targetCols = newCols.coerceIn(20, 260)
+        val targetRows = newRows.coerceIn(8, 140)
         synchronized(lock) {
             if (targetCols == cols && targetRows == rows) return false
             val newGrid = createGrid(targetRows, targetCols)
@@ -183,6 +191,19 @@ class TerminalEmulator(
         when (parseState) {
             ParseState.NORMAL -> when (ch) {
                 '\u001b' -> parseState = ParseState.ESC
+                '\u0090', '\u0098', '\u009e', '\u009f' -> {
+                    // 8-bit C1 DCS / SOS / PM / APC control string introducers
+                    stringTermLength = 0
+                    parseState = ParseState.STRING_CONSUME
+                }
+                '\u009b' -> {
+                    csiBuffer.clear()
+                    parseState = ParseState.CSI
+                }
+                '\u009d' -> {
+                    oscBuffer.clear()
+                    parseState = ParseState.OSC
+                }
                 '\r' -> cursorCol = 0
                 '\n', '\u000b', '\u000c' -> lineFeed()
                 '\b' -> if (cursorCol > 0) cursorCol--
@@ -190,7 +211,7 @@ class TerminalEmulator(
                     val nextTab = ((cursorCol / 8) + 1) * 8
                     cursorCol = nextTab.coerceAtMost(cols - 1)
                 }
-                '\u0007', '\u0000', '\u000e', '\u000f' -> Unit
+                '\u0007', '\u0000', '\u000e', '\u000f', '\u0018', '\u001a' -> Unit
                 else -> {
                     if (ch >= ' ') {
                         putChar(ch)
@@ -207,6 +228,11 @@ class TerminalEmulator(
                     oscBuffer.clear()
                     parseState = ParseState.OSC
                 }
+                'P', '_', '^', 'X' -> {
+                    // Consume DCS (XTGETTCAP), APC (Kitty graphics), PM, SOS cleanly until ST (ESC \)
+                    stringTermLength = 0
+                    parseState = ParseState.STRING_CONSUME
+                }
                 '(', ')', '*', '+' -> parseState = ParseState.CHARSET
                 '7' -> {
                     savedCursorRow = cursorRow
@@ -218,6 +244,15 @@ class TerminalEmulator(
                     cursorCol = savedCursorCol.coerceIn(0, cols - 1)
                     parseState = ParseState.NORMAL
                 }
+                'D' -> {
+                    lineFeed()
+                    parseState = ParseState.NORMAL
+                }
+                'E' -> {
+                    cursorCol = 0
+                    lineFeed()
+                    parseState = ParseState.NORMAL
+                }
                 'M' -> {
                     reverseIndex()
                     parseState = ParseState.NORMAL
@@ -226,6 +261,7 @@ class TerminalEmulator(
                     resetTerminal()
                     parseState = ParseState.NORMAL
                 }
+                '=', '>', '\\' -> parseState = ParseState.NORMAL
                 else -> parseState = ParseState.NORMAL
             }
 
@@ -237,7 +273,8 @@ class TerminalEmulator(
                     parseState = ParseState.NORMAL
                 }
                 '\u001b' -> parseState = ParseState.OSC_ESC
-                else -> oscBuffer.append(ch)
+                '\u0018', '\u001a' -> parseState = ParseState.NORMAL
+                else -> if (oscBuffer.length < 2048) oscBuffer.append(ch)
             }
 
             ParseState.OSC_ESC -> {
@@ -247,12 +284,30 @@ class TerminalEmulator(
                 parseState = ParseState.NORMAL
             }
 
+            ParseState.STRING_CONSUME -> when (ch) {
+                '\u001b' -> parseState = ParseState.STRING_ESC
+                '\u0007', '\u009c', '\u0018', '\u001a' -> parseState = ParseState.NORMAL
+                else -> {
+                    stringTermLength++
+                    if (stringTermLength > 262_144) {
+                        parseState = ParseState.NORMAL
+                    }
+                }
+            }
+
+            ParseState.STRING_ESC -> {
+                parseState = if (ch == '\\') ParseState.NORMAL else ParseState.STRING_CONSUME
+            }
+
             ParseState.CSI -> {
-                if (ch.code in 0x40..0x7E) {
-                    handleCsi(csiBuffer.toString(), ch)
-                    parseState = ParseState.NORMAL
-                } else {
-                    csiBuffer.append(ch)
+                when {
+                    ch == '\u0018' || ch == '\u001a' -> parseState = ParseState.NORMAL
+                    ch == '\u001b' -> parseState = ParseState.ESC
+                    ch.code in 0x40..0x7E -> {
+                        handleCsi(csiBuffer.toString(), ch)
+                        parseState = ParseState.NORMAL
+                    }
+                    else -> if (csiBuffer.length < 256) csiBuffer.append(ch)
                 }
             }
         }
@@ -331,6 +386,10 @@ class TerminalEmulator(
     }
 
     private fun handleCsi(rawParams: String, cmd: Char) {
+        if (rawParams.startsWith(">") || rawParams.startsWith("=") || rawParams.startsWith("<")) {
+            // Silently ignore DA2/DA3/Kitty keyboard protocol queries & mode pushes
+            return
+        }
         val isPrivate = rawParams.startsWith("?")
         val clean = if (isPrivate) rawParams.drop(1) else rawParams
         val params = if (clean.isEmpty()) emptyList() else clean.split(";").map { it.toIntOrNull() ?: 0 }
@@ -356,6 +415,9 @@ class TerminalEmulator(
             }
             return
         }
+
+        // Ignore intermediate modifier CSIs like DECSCUSR ("2 q") so they don't collide with other ops
+        if (clean.endsWith(" ")) return
 
         when (cmd) {
             'A' -> cursorRow = (cursorRow - p(0)).coerceAtLeast(scrollTop)
@@ -537,20 +599,20 @@ class TerminalEmulator(
 
     companion object {
         private val ANSI_16 = intArrayOf(
-            0xFF161B22.toInt(), // 0 Black
+            0xFF121821.toInt(), // 0 Black
             0xFFF87171.toInt(), // 1 Red
-            0xFF34D399.toInt(), // 2 Green
-            0xFFFBBF24.toInt(), // 3 Yellow
+            0xFF10B981.toInt(), // 2 Green
+            0xFFF59E0B.toInt(), // 3 Yellow
             0xFF38BDF8.toInt(), // 4 Blue
-            0xFFC084FC.toInt(), // 5 Magenta
+            0xFFA78BFA.toInt(), // 5 Magenta
             0xFF22D3EE.toInt(), // 6 Cyan
             0xFFE2E8F0.toInt(), // 7 White
-            0xFF6E7681.toInt(), // 8 Bright Black
+            0xFF64748B.toInt(), // 8 Bright Black
             0xFFFCA5A5.toInt(), // 9 Bright Red
-            0xFF6EE7B7.toInt(), // 10 Bright Green
-            0xFFFDE68A.toInt(), // 11 Bright Yellow
+            0xFF34D399.toInt(), // 10 Bright Green
+            0xFFFCD34D.toInt(), // 11 Bright Yellow
             0xFF7DD3FC.toInt(), // 12 Bright Blue
-            0xFFD8B4FE.toInt(), // 13 Bright Magenta
+            0xFFC4B5FD.toInt(), // 13 Bright Magenta
             0xFF67E8F9.toInt(), // 14 Bright Cyan
             0xFFFFFFFF.toInt()  // 15 Bright White
         )

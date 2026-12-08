@@ -1,8 +1,10 @@
 package gh.codespace.ssh.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -11,36 +13,48 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -91,7 +105,6 @@ import gh.codespace.ssh.ssh.TerminalEmulator
 import gh.codespace.ssh.ssh.TerminalLineSnapshot
 import gh.codespace.ssh.ssh.TerminalSnapshot
 import gh.codespace.ssh.ui.theme.AmberGlow
-import gh.codespace.ssh.ui.theme.CodeSurface
 import gh.codespace.ssh.ui.theme.EmeraldMint
 import gh.codespace.ssh.ui.theme.MonoFontFamily
 import gh.codespace.ssh.viewmodel.CodespaceUiState
@@ -103,20 +116,23 @@ fun TerminalScreen(
     uiState: CodespaceUiState,
     snapshot: TerminalSnapshot,
     viewModel: CodespaceViewModel,
+    onBack: () -> Unit,
     onOpenCodespaces: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var fontSizeSp by remember { mutableFloatStateOf(13f) }
+    var fontSizeSp by remember { mutableFloatStateOf(11.5f) }
     var ctrlActive by remember { mutableStateOf(false) }
     var altActive by remember { mutableStateOf(false) }
     var shiftActive by remember { mutableStateOf(false) }
     var showDrawer by remember { mutableStateOf(false) }
+    var showSessionMenu by remember { mutableStateOf(false) }
     var imeBuffer by remember { mutableStateOf(" ") }
     var keyboardVisible by remember { mutableStateOf(false) }
 
     val focusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
     val listState = rememberLazyListState()
+    val horizontalScrollState = rememberScrollState()
     val textMeasurer = rememberTextMeasurer()
     val density = LocalDensity.current
 
@@ -183,13 +199,16 @@ fun TerminalScreen(
     }
 
     if (showDrawer) {
-        ModalBottomSheet(onDismissRequest = { showDrawer = false }) {
+        ModalBottomSheet(
+            onDismissRequest = { showDrawer = false },
+            containerColor = MaterialTheme.colorScheme.surface
+        ) {
             TerminalDrawerContent(
                 uiState = uiState,
                 isPtyRunning = isPtyRunning,
                 fontSizeSp = fontSizeSp,
-                onDecreaseFont = { fontSizeSp = (fontSizeSp - 1f).coerceAtLeast(10f) },
-                onIncreaseFont = { fontSizeSp = (fontSizeSp + 1f).coerceAtMost(20f) },
+                onDecreaseFont = { fontSizeSp = (fontSizeSp - 0.5f).coerceAtLeast(8.5f) },
+                onIncreaseFont = { fontSizeSp = (fontSizeSp + 0.5f).coerceAtMost(18f) },
                 onSendCommand = { cmd ->
                     viewModel.sendPtyText("$cmd\r")
                     showDrawer = false
@@ -214,146 +233,218 @@ fun TerminalScreen(
         }
     }
 
+    val topInsets = WindowInsets.statusBars.union(WindowInsets.displayCutout)
+        .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+    val bottomInsets = WindowInsets.ime.union(WindowInsets.navigationBars)
+        .only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
+
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(CodeSurface)
-            .imePadding()
+            .background(MaterialTheme.colorScheme.background)
+            .windowInsetsPadding(topInsets)
+            .windowInsetsPadding(bottomInsets)
     ) {
-        // Multi-Codespace Session Switcher Bar
-        if (uiState.sessionTabs.isNotEmpty()) {
-            Surface(
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                modifier = Modifier.fillMaxWidth()
+        // Single Ultra-Compact Top Bar (38dp visual height)
+        Surface(
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(38.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .sizeIn(minWidth = 44.dp, minHeight = 38.dp)
+                        .clickable(onClick = onBack)
+                        .testTag("terminal_back_button")
                 ) {
-                    items(uiState.sessionTabs, key = { it.codespaceName }) { tab ->
-                        val selected = tab.codespaceName == uiState.activeSessionName
-                        FilterChip(
-                            selected = selected,
-                            onClick = { viewModel.switchActiveSession(tab.codespaceName) },
-                            leadingIcon = {
-                                if (tab.isConnecting) {
-                                    CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(12.dp))
-                                } else {
-                                    Surface(
-                                        color = if (tab.isPtyRunning) EmeraldMint else AmberGlow,
-                                        shape = CircleShape,
-                                        modifier = Modifier.size(8.dp)
-                                    ) {}
-                                }
-                            },
-                            label = {
-                                Text(
-                                    text = tab.repoShortName,
-                                    fontFamily = MonoFontFamily,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Back to Codespaces",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                // Compact Session Switcher Pill + Dropdown
+                Box(modifier = Modifier.weight(1f)) {
+                    Surface(
+                        onClick = {
+                            if (uiState.sessionTabs.isNotEmpty()) showSessionMenu = true
+                            else onOpenCodespaces()
+                        },
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(6.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier
+                            .height(28.dp)
+                            .testTag("terminal_session_pill")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            when {
+                                isConnecting -> CircularProgressIndicator(
+                                    strokeWidth = 1.5.dp,
+                                    modifier = Modifier.size(10.dp),
+                                    color = MaterialTheme.colorScheme.primary
                                 )
-                            },
-                            trailingIcon = {
-                                Icon(
-                                    imageVector = Icons.Filled.Close,
-                                    contentDescription = "Close session ${tab.repoShortName}",
+                                else -> Box(
                                     modifier = Modifier
-                                        .size(16.dp)
-                                        .clickable { viewModel.disconnectSession(tab.codespaceName) }
+                                        .size(7.dp)
+                                        .background(
+                                            color = when {
+                                                isPtyRunning -> EmeraldMint
+                                                activeSession?.isConnected == true -> AmberGlow
+                                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            shape = CircleShape
+                                        )
                                 )
+                            }
+                            Text(
+                                text = when {
+                                    activeSession != null && snapshot.windowTitle.isNotBlank() && isPtyRunning ->
+                                        "${activeSession.repoShortName} • ${snapshot.windowTitle}"
+                                    activeSession != null ->
+                                        "${activeSession.remoteUsername}@${activeSession.repoShortName}"
+                                    else -> "Select Codespace"
+                                },
+                                fontFamily = MonoFontFamily,
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            Icon(
+                                imageVector = Icons.Filled.KeyboardArrowDown,
+                                contentDescription = "Switch terminal session",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    }
+
+                    DropdownMenu(
+                        expanded = showSessionMenu,
+                        onDismissRequest = { showSessionMenu = false }
+                    ) {
+                        uiState.sessionTabs.forEach { tab ->
+                            val selected = tab.codespaceName == uiState.activeSessionName
+                            DropdownMenuItem(
+                                text = {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(8.dp)
+                                                .background(
+                                                    color = if (tab.isPtyRunning) EmeraldMint else AmberGlow,
+                                                    shape = CircleShape
+                                                )
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = tab.repoShortName,
+                                                fontFamily = MonoFontFamily,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = "${tab.remoteUsername} • ${tab.statusDetail}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                },
+                                trailingIcon = {
+                                    IconButton(
+                                        onClick = {
+                                            viewModel.disconnectSession(tab.codespaceName)
+                                            if (uiState.sessionTabs.size <= 1) showSessionMenu = false
+                                        },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Filled.Close,
+                                            contentDescription = "Disconnect ${tab.repoShortName}",
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                },
+                                onClick = {
+                                    viewModel.switchActiveSession(tab.codespaceName)
+                                    showSessionMenu = false
+                                }
+                            )
+                        }
+                        HorizontalDivider()
+                        DropdownMenuItem(
+                            text = { Text("Manage Codespaces...") },
+                            leadingIcon = { Icon(Icons.Filled.Terminal, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                            onClick = {
+                                showSessionMenu = false
+                                onOpenCodespaces()
                             }
                         )
                     }
                 }
-            }
-        }
 
-        // Terminal Status Header
-        Surface(
-            color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = when {
-                            isPtyRunning -> snapshot.windowTitle.ifBlank {
-                                "${activeSession?.remoteUsername}@${activeSession?.repoShortName}"
-                            }
-                            activeSession != null -> "${activeSession.repoShortName} • ${activeSession.statusDetail}"
-                            else -> "No Codespace Session Selected"
-                        },
-                        fontFamily = MonoFontFamily,
-                        style = MaterialTheme.typography.labelLarge,
-                        color = if (isPtyRunning) EmeraldMint else MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "${snapshot.cols}x${snapshot.rows} • xterm-256color • ${
-                            when {
-                                isPtyRunning -> "Live Tunnel"
-                                isConnecting -> activeSession?.statusDetail ?: "Connecting..."
-                                activeSession != null -> activeSession.statusDetail
-                                else -> "Tap Codespaces to connect"
-                            }
-                        }",
-                        fontFamily = MonoFontFamily,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+                Spacer(Modifier.width(6.dp))
 
-                if (activeSession == null) {
-                    FilledTonalButton(
-                        onClick = onOpenCodespaces,
+                Text(
+                    text = "${snapshot.cols}x${snapshot.rows}",
+                    fontFamily = MonoFontFamily,
+                    fontSize = 10.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 4.dp)
+                )
+
+                if (activeSession != null && !isPtyRunning && !isConnecting && activeSession.isConnected) {
+                    Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("terminal_pick_codespace_button")
+                            .sizeIn(minWidth = 36.dp, minHeight = 38.dp)
+                            .clickable { viewModel.startPtyShellForActive() }
                     ) {
-                        Text("Codespaces")
-                    }
-                } else if (isConnecting) {
-                    CircularProgressIndicator(
-                        strokeWidth = 2.dp,
-                        modifier = Modifier
-                            .padding(horizontal = 12.dp)
-                            .size(20.dp)
-                    )
-                } else if (!isPtyRunning && activeSession.isConnected) {
-                    IconButton(
-                        onClick = { viewModel.startPtyShellForActive() },
-                        modifier = Modifier.minimumInteractiveComponentSize()
-                    ) {
-                        Icon(Icons.Filled.PlayArrow, contentDescription = "Start shell")
-                    }
-                } else {
-                    IconButton(
-                        onClick = { viewModel.startPtyShellForActive() },
-                        modifier = Modifier.minimumInteractiveComponentSize()
-                    ) {
-                        Icon(Icons.Filled.Refresh, contentDescription = "Restart shell")
+                        Icon(
+                            imageVector = Icons.Filled.PlayArrow,
+                            contentDescription = "Start shell",
+                            tint = EmeraldMint,
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
                 }
 
-                IconButton(
-                    onClick = { showDrawer = true },
+                Box(
+                    contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .minimumInteractiveComponentSize()
+                        .sizeIn(minWidth = 42.dp, minHeight = 38.dp)
+                        .clickable { showDrawer = true }
                         .testTag("terminal_drawer_button")
                 ) {
-                    Icon(Icons.Filled.Menu, contentDescription = "Terminal drawer")
+                    Icon(
+                        imageVector = Icons.Filled.MoreVert,
+                        contentDescription = "Terminal menu",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(18.dp)
+                    )
                 }
             }
         }
@@ -457,11 +548,15 @@ fun TerminalScreen(
                 }
         )
 
-        // Full ANSI/VT100 Terminal Viewport
+        // Full-Screen ANSI/VT100 Terminal Viewport
+        val termBg = MaterialTheme.colorScheme.background
+        val cursorColor = MaterialTheme.colorScheme.primary
+
         BoxWithConstraints(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
+                .background(termBg)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null
@@ -475,19 +570,19 @@ fun TerminalScreen(
                 TextStyle(
                     fontFamily = MonoFontFamily,
                     fontSize = fontSizeSp.sp,
-                    lineHeight = (fontSizeSp * 1.32f).sp
+                    lineHeight = (fontSizeSp * 1.24f).sp
                 )
             }
             val measured = remember(fontSizeSp) {
-                textMeasurer.measure(AnnotatedString("W"), style = cellStyle)
+                textMeasurer.measure(AnnotatedString("MMMMMMMMMM"), style = cellStyle)
             }
-            val charWidthPx = measured.size.width.toFloat().coerceAtLeast(1f)
+            val charWidthPx = (measured.size.width / 10f).coerceAtLeast(1f)
             val charHeightPx = measured.size.height.toFloat().coerceAtLeast(1f)
-            val availWidthPx = with(density) { (maxWidth - 16.dp).toPx() }.coerceAtLeast(charWidthPx * 20)
-            val availHeightPx = with(density) { (maxHeight - 12.dp).toPx() }.coerceAtLeast(charHeightPx * 8)
+            val availWidthPx = with(density) { (maxWidth - 8.dp).toPx() }.coerceAtLeast(charWidthPx * 24)
+            val availHeightPx = with(density) { (maxHeight - 6.dp).toPx() }.coerceAtLeast(charHeightPx * 10)
 
-            val targetCols = (availWidthPx / charWidthPx).toInt().coerceIn(24, 200)
-            val targetRows = (availHeightPx / charHeightPx).toInt().coerceIn(10, 100)
+            val targetCols = (availWidthPx / charWidthPx).toInt().coerceIn(32, 220)
+            val targetRows = (availHeightPx / charHeightPx).toInt().coerceIn(12, 120)
 
             LaunchedEffect(targetCols, targetRows, uiState.activeSessionName) {
                 viewModel.resizePty(targetCols, targetRows)
@@ -495,7 +590,9 @@ fun TerminalScreen(
 
             if (activeSession == null || (isConnecting && !isPtyRunning && allLines.all { it.cells.all { c -> c.ch == ' ' } })) {
                 Box(
-                    modifier = Modifier.fillMaxSize().padding(24.dp),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Column(
@@ -503,21 +600,24 @@ fun TerminalScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         if (isConnecting) {
-                            CircularProgressIndicator()
+                            CircularProgressIndicator(color = cursorColor)
                             Text(
                                 text = activeSession?.statusDetail ?: "Connecting to Codespace...",
                                 fontFamily = MonoFontFamily,
                                 style = MaterialTheme.typography.titleMedium
                             )
                             Text(
-                                text = "Waking container and opening encrypted SSH tunnel automatically...",
+                                text = "Waking container and opening encrypted SSH tunnel...",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         } else {
-                            Text("Select a Codespace to launch its shell", style = MaterialTheme.typography.titleMedium)
-                            Button(onClick = onOpenCodespaces, modifier = Modifier.minimumInteractiveComponentSize()) {
-                                Text("Browse Codespaces")
+                            Text("No Codespace Connected", style = MaterialTheme.typography.titleMedium)
+                            Button(
+                                onClick = onOpenCodespaces,
+                                modifier = Modifier.minimumInteractiveComponentSize()
+                            ) {
+                                Text("Select Codespace")
                             }
                         }
                     }
@@ -525,9 +625,10 @@ fun TerminalScreen(
             } else {
                 LazyColumn(
                     state = listState,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 3.dp),
                     modifier = Modifier
                         .fillMaxSize()
+                        .horizontalScroll(horizontalScrollState)
                         .testTag("pty_terminal_viewport")
                 ) {
                     itemsIndexed(allLines) { lineIndex, line ->
@@ -536,7 +637,9 @@ fun TerminalScreen(
                         val annotated = remember(line, isCursorRow, snapshot.cursorCol, snapshot.revision) {
                             buildTerminalAnnotatedLine(
                                 line = line,
-                                cursorCol = if (isCursorRow) snapshot.cursorCol else -1
+                                cursorCol = if (isCursorRow) snapshot.cursorCol else -1,
+                                defaultBg = termBg,
+                                cursorBg = cursorColor
                             )
                         }
                         Text(
@@ -550,7 +653,7 @@ fun TerminalScreen(
             }
         }
 
-        // Exact 2-Row Extra-Keys Bar
+        // Exact 2-Row Compact Termux Extra-Keys Bar
         TermuxExtraKeysBar(
             ctrlActive = ctrlActive,
             altActive = altActive,
@@ -618,13 +721,12 @@ private fun TermuxExtraKeysBar(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 4.dp, vertical = 4.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+                .padding(horizontal = 3.dp, vertical = 3.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
-            // Row 1: ['ESC', 'DRAWER', 'TAB', '⇱H', 'Pg▲', 'KEYBOARD', 'UP', '🗑', '↵']
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
             ) {
                 ExtraKeyButton("ESC", onClick = onEsc, modifier = Modifier.weight(1f))
                 ExtraKeyButton("DRW", onClick = onDrawer, modifier = Modifier.weight(1f))
@@ -636,10 +738,9 @@ private fun TermuxExtraKeysBar(
                 ExtraKeyButton("🗑", onClick = onClearEof, modifier = Modifier.weight(1f))
                 ExtraKeyButton("↵", onClick = onAltEnter, modifier = Modifier.weight(1f))
             }
-            // Row 2: ['CTRL', 'ALT', 'SHIFT', 'E⇲', 'Pg▼', 'LEFT', 'DOWN', 'RIGHT', '/']
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
             ) {
                 ExtraKeyButton("CTRL", active = ctrlActive, onClick = onToggleCtrl, modifier = Modifier.weight(1f))
                 ExtraKeyButton("ALT", active = altActive, onClick = onToggleAlt, modifier = Modifier.weight(1f))
@@ -664,19 +765,19 @@ private fun ExtraKeyButton(
 ) {
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(6.dp),
+        shape = RoundedCornerShape(5.dp),
         color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
         border = BorderStroke(
             1.dp,
             if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
         ),
-        modifier = modifier.height(36.dp)
+        modifier = modifier.height(32.dp)
     ) {
         Box(contentAlignment = Alignment.Center) {
             Text(
                 text = label,
                 fontFamily = MonoFontFamily,
-                fontSize = 11.sp,
+                fontSize = 10.5.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
                 maxLines = 1
@@ -704,14 +805,17 @@ private fun TerminalDrawerContent(
             .padding(horizontal = 20.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("Terminal & Codespace Agents", style = MaterialTheme.typography.titleLarge)
+        Text("Terminal & Agents", style = MaterialTheme.typography.titleLarge)
 
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("Font Size (${fontSizeSp.toInt()} sp)", style = MaterialTheme.typography.bodyLarge)
+            Text(
+                text = "Font Size (${String.format("%.1f", fontSizeSp)} sp)",
+                style = MaterialTheme.typography.bodyLarge
+            )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onDecreaseFont) {
                     Icon(Icons.Filled.Remove, contentDescription = "Decrease font")
@@ -776,7 +880,11 @@ private fun TerminalDrawerContent(
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = onRestartShell, enabled = uiState.activeSession?.isConnected == true, modifier = Modifier.weight(1f)) {
+            Button(
+                onClick = onRestartShell,
+                enabled = uiState.activeSession?.isConnected == true,
+                modifier = Modifier.weight(1f)
+            ) {
                 Text("Restart Shell")
             }
             FilledTonalButton(onClick = onSwitchCodespaces, modifier = Modifier.weight(1f)) {
@@ -789,7 +897,9 @@ private fun TerminalDrawerContent(
 
 private fun buildTerminalAnnotatedLine(
     line: TerminalLineSnapshot,
-    cursorCol: Int
+    cursorCol: Int,
+    defaultBg: Color,
+    cursorBg: Color
 ): AnnotatedString {
     val cells = line.cells
     var lastNonBlank = -1
@@ -807,13 +917,13 @@ private fun buildTerminalAnnotatedLine(
             val cell = cells[i]
             val isCursor = i == cursorCol
             val fgColor = when {
-                isCursor -> Color(0xFF0D1117)
-                cell.inverse -> if (cell.bg == TermCell.DEFAULT_BG) Color(0xFF0D1117) else TerminalEmulator.resolveComposeColor(cell.bg)
+                isCursor -> defaultBg
+                cell.inverse -> if (cell.bg == TermCell.DEFAULT_BG) defaultBg else TerminalEmulator.resolveComposeColor(cell.bg)
                 cell.dim -> TerminalEmulator.resolveComposeColor(cell.fg).copy(alpha = 0.65f)
                 else -> TerminalEmulator.resolveComposeColor(cell.fg)
             }
             val bgColor = when {
-                isCursor -> Color(0xFF38BDF8)
+                isCursor -> cursorBg
                 cell.inverse -> TerminalEmulator.resolveComposeColor(cell.fg)
                 cell.bg != TermCell.DEFAULT_BG -> TerminalEmulator.resolveComposeColor(cell.bg)
                 else -> Color.Unspecified

@@ -7,6 +7,8 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -103,7 +105,7 @@ data class CodespaceUiState(
 private class ManagedSession(
     var codespace: CodespaceInfo,
     val sshBridge: SshBridgeManager = SshBridgeManager(),
-    val emulator: TerminalEmulator = TerminalEmulator(initialCols = 80, initialRows = 28)
+    val emulator: TerminalEmulator = TerminalEmulator(initialCols = 84, initialRows = 34)
 ) {
     var remoteUsername: String = "codespace"
     var remoteHomePath: String = "/home/codespace"
@@ -127,7 +129,7 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
     private val sessionOrder = mutableListOf<String>()
     private var devicePollJob: Job? = null
 
-    private val emptySnapshot = TerminalEmulator(initialCols = 80, initialRows = 28).snapshot()
+    private val emptySnapshot = TerminalEmulator(initialCols = 84, initialRows = 34).snapshot()
     private val _terminalSnapshot = MutableStateFlow(emptySnapshot)
     val terminalSnapshot: StateFlow<TerminalSnapshot> = _terminalSnapshot.asStateFlow()
 
@@ -929,6 +931,76 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun deleteMultipleRemoteEntries(entries: List<RemoteEntry>) {
+        if (entries.isEmpty()) return
+        val name = _uiState.value.activeSessionName ?: return
+        val session = sessions[name] ?: return
+        viewModelScope.launch {
+            var failures = 0
+            var lastErr = ""
+            entries.forEach { entry ->
+                session.sshBridge.deleteEntry(entry.fullPath, entry.isDirectory).onFailure { err ->
+                    failures++
+                    lastErr = err.message ?: "Delete failed"
+                }
+            }
+            if (failures == 0) {
+                _uiState.update { it.copy(statusBanner = "Deleted ${entries.size} item(s)") }
+            } else {
+                _uiState.update { it.copy(errorBanner = "$failures item(s) failed to delete: $lastErr") }
+            }
+            loadRemoteDirectoryForSession(session, session.currentRemotePath, fallbackToHome = false)
+        }
+    }
+
+    fun renameRemoteEntry(entry: RemoteEntry, newName: String) {
+        val name = _uiState.value.activeSessionName ?: return
+        val session = sessions[name] ?: return
+        val cleaned = newName.trim()
+        if (cleaned.isEmpty() || cleaned == entry.name) return
+        viewModelScope.launch {
+            session.sshBridge.renameEntry(entry.fullPath, cleaned).onSuccess {
+                _uiState.update { it.copy(statusBanner = "Renamed to $cleaned") }
+                loadRemoteDirectoryForSession(session, session.currentRemotePath, fallbackToHome = false)
+            }.onFailure { err ->
+                _uiState.update { it.copy(errorBanner = err.message ?: "Rename failed") }
+            }
+        }
+    }
+
+    fun compressRemoteEntries(entries: List<RemoteEntry>, archiveBaseName: String) {
+        if (entries.isEmpty()) return
+        val name = _uiState.value.activeSessionName ?: return
+        val session = sessions[name] ?: return
+        val dir = session.currentRemotePath
+        viewModelScope.launch {
+            session.sshBridge.compressEntries(dir, entries.map { it.name }, archiveBaseName)
+                .onSuccess { createdArchive ->
+                    _uiState.update { it.copy(statusBanner = "Created $createdArchive") }
+                    loadRemoteDirectoryForSession(session, dir, fallbackToHome = false)
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(errorBanner = err.message ?: "Compress failed") }
+                }
+        }
+    }
+
+    fun extractRemoteArchive(entry: RemoteEntry) {
+        val name = _uiState.value.activeSessionName ?: return
+        val session = sessions[name] ?: return
+        val dir = session.currentRemotePath
+        viewModelScope.launch {
+            session.sshBridge.extractArchive(dir, entry)
+                .onSuccess {
+                    _uiState.update { it.copy(statusBanner = "Extracted ${entry.name}") }
+                    loadRemoteDirectoryForSession(session, dir, fallbackToHome = false)
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(errorBanner = err.message ?: "Extract failed") }
+                }
+        }
+    }
+
     fun setLocalFolderUri(treeUri: Uri) {
         runCatching {
             val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
@@ -1073,6 +1145,121 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
             }.onFailure { err ->
                 failTransfer(transferId, err.message ?: "Download failed")
             }
+        }
+    }
+
+    fun uploadLocalItems(items: List<LocalDocumentItem>) {
+        items.forEach { item ->
+            if (item.isDirectory) uploadFolderUri(item.uri)
+            else uploadUriToRemote(item.uri)
+        }
+    }
+
+    fun downloadRemoteEntriesToLocalFolder(entries: List<RemoteEntry>) {
+        val uriStr = _uiState.value.localFolderUri
+        if (uriStr.isBlank()) {
+            _uiState.update { it.copy(errorBanner = "Choose an Android folder first") }
+            return
+        }
+        downloadMultipleToTreeUri(entries, Uri.parse(uriStr))
+    }
+
+    fun downloadMultipleToTreeUri(entries: List<RemoteEntry>, treeUri: Uri) {
+        val name = _uiState.value.activeSessionName ?: return
+        val session = sessions[name] ?: return
+        val fileEntries = entries.filter { !it.isDirectory }
+        if (fileEntries.isEmpty()) {
+            _uiState.update { it.copy(errorBanner = "Select one or more files to download") }
+            return
+        }
+        viewModelScope.launch {
+            val tree = withContext(Dispatchers.IO) { DocumentFile.fromTreeUri(appContext, treeUri) }
+            if (tree == null || !tree.exists()) {
+                _uiState.update { it.copy(errorBanner = "Cannot access selected Android folder") }
+                return@launch
+            }
+            for (entry in fileEntries) {
+                val transferId = UUID.randomUUID().toString()
+                upsertTransfer(
+                    TransferRecord(
+                        id = transferId,
+                        fileName = entry.name,
+                        remotePath = entry.fullPath,
+                        direction = TransferDirection.DOWNLOAD,
+                        bytesTransferred = 0L,
+                        totalBytes = entry.sizeBytes,
+                        status = TransferStatus.IN_PROGRESS
+                    )
+                )
+                val destDoc = withContext(Dispatchers.IO) {
+                    tree.findFile(entry.name)?.delete()
+                    tree.createFile(guessMimeType(entry.name), entry.name)
+                }
+                if (destDoc == null) {
+                    failTransfer(transferId, "Cannot create ${entry.name} in Android folder")
+                    continue
+                }
+                session.sshBridge.downloadToUri(appContext, entry.fullPath, destDoc.uri) { transferred ->
+                    updateTransferProgress(transferId, transferred)
+                }.onSuccess { total ->
+                    completeTransfer(transferId, total, "Saved ${entry.name}")
+                }.onFailure { err ->
+                    failTransfer(transferId, err.message ?: "Download failed")
+                }
+            }
+            if (treeUri.toString() == _uiState.value.localFolderUri) {
+                loadLocalFolder(treeUri)
+            }
+        }
+    }
+
+    fun openRemoteFileWithPreview(
+        entry: RemoteEntry,
+        onReadyToOpen: (Uri, String) -> Unit
+    ) {
+        if (entry.isDirectory) return
+        val name = _uiState.value.activeSessionName ?: return
+        val session = sessions[name] ?: return
+        val transferId = UUID.randomUUID().toString()
+        upsertTransfer(
+            TransferRecord(
+                id = transferId,
+                fileName = entry.name,
+                remotePath = entry.fullPath,
+                direction = TransferDirection.DOWNLOAD,
+                bytesTransferred = 0L,
+                totalBytes = entry.sizeBytes,
+                status = TransferStatus.IN_PROGRESS
+            )
+        )
+        viewModelScope.launch {
+            val previewDir = java.io.File(appContext.cacheDir, "preview").apply { mkdirs() }
+            val safeName = entry.name.replace(Regex("[^A-Za-z0-9._-]"), "_")
+            val destFile = java.io.File(previewDir, safeName)
+            session.sshBridge.downloadToCacheFile(entry.fullPath, destFile) { transferred ->
+                updateTransferProgress(transferId, transferred)
+            }.onSuccess { file ->
+                completeTransfer(transferId, file.length(), "Opened ${entry.name}")
+                val contentUri = FileProvider.getUriForFile(
+                    appContext,
+                    "${appContext.packageName}.fileprovider",
+                    file
+                )
+                onReadyToOpen(contentUri, guessMimeType(entry.name))
+            }.onFailure { err ->
+                failTransfer(transferId, err.message ?: "Failed to open ${entry.name}")
+            }
+        }
+    }
+
+    private fun guessMimeType(fileName: String): String {
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        if (ext == "apk") return "application/vnd.android.package-archive"
+        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+        if (!mime.isNullOrBlank()) return mime
+        return when (ext) {
+            "kt", "kts", "java", "py", "js", "ts", "tsx", "jsx", "json", "md", "yml", "yaml", "toml", "sh", "xml", "txt", "log", "conf", "ini", "gradle" -> "text/plain"
+            else -> "*/*"
         }
     }
 

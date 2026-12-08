@@ -343,6 +343,36 @@ class SshBridgeManager {
         }
     }
 
+    suspend fun downloadToCacheFile(
+        remoteFilePath: String,
+        destFile: java.io.File,
+        onProgress: (bytesTransferred: Long) -> Unit
+    ): Result<java.io.File> = withContext(Dispatchers.IO) {
+        runCatching {
+            val activeSession = requireSession()
+            val sftp = activeSession.openChannel("sftp") as ChannelSftp
+            try {
+                sftp.connect(10_000)
+                destFile.parentFile?.mkdirs()
+                var total = 0L
+                destFile.outputStream().use { out ->
+                    sftp.get(remoteFilePath, out, object : SftpProgressMonitor {
+                        override fun init(op: Int, src: String?, dest: String?, max: Long) {}
+                        override fun count(count: Long): Boolean {
+                            total += count
+                            onProgress(total)
+                            return true
+                        }
+                        override fun end() {}
+                    })
+                }
+                destFile
+            } finally {
+                sftp.disconnect()
+            }
+        }
+    }
+
     suspend fun makeDirectory(remotePath: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val activeSession = requireSession()
@@ -350,6 +380,27 @@ class SshBridgeManager {
             try {
                 sftp.connect(10_000)
                 sftp.mkdir(normalizePath(remotePath))
+            } finally {
+                sftp.disconnect()
+            }
+        }
+    }
+
+    suspend fun renameEntry(oldFullPath: String, newName: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanedName = newName.trim()
+            require(cleanedName.isNotEmpty() && !cleanedName.contains('/')) {
+                "Invalid file or folder name"
+            }
+            val normalizedOld = normalizePath(oldFullPath)
+            val parent = normalizedOld.substringBeforeLast('/', "")
+            val newFullPath = if (parent.isEmpty()) "/$cleanedName" else "$parent/$cleanedName"
+            val activeSession = requireSession()
+            val sftp = activeSession.openChannel("sftp") as ChannelSftp
+            try {
+                sftp.connect(10_000)
+                sftp.rename(normalizedOld, newFullPath)
+                newFullPath
             } finally {
                 sftp.disconnect()
             }
@@ -364,7 +415,7 @@ class SshBridgeManager {
                 sftp.connect(10_000)
                 val target = normalizePath(remotePath)
                 if (isDirectory) {
-                    sftp.rmdir(target)
+                    deleteDirectoryRecursive(sftp, target)
                 } else {
                     sftp.rm(target)
                 }
@@ -373,6 +424,83 @@ class SshBridgeManager {
             }
         }
     }
+
+    private fun deleteDirectoryRecursive(sftp: ChannelSftp, dirPath: String) {
+        @Suppress("UNCHECKED_CAST")
+        val children = sftp.ls(dirPath) as Vector<ChannelSftp.LsEntry>
+        for (item in children) {
+            val name = item.filename
+            if (name == "." || name == "..") continue
+            val childPath = if (dirPath == "/") "/$name" else "$dirPath/$name"
+            if (item.attrs.isDir) {
+                deleteDirectoryRecursive(sftp, childPath)
+            } else {
+                sftp.rm(childPath)
+            }
+        }
+        sftp.rmdir(dirPath)
+    }
+
+    suspend fun compressEntries(
+        remoteDir: String,
+        entryNames: List<String>,
+        archiveBaseName: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(entryNames.isNotEmpty()) { "Select at least one item to compress" }
+            val cleanBase = archiveBaseName.trim()
+                .removeSuffix(".zip")
+                .removeSuffix(".tar.gz")
+                .ifBlank { "archive" }
+            val zipName = "$cleanBase.zip"
+            val tarName = "$cleanBase.tar.gz"
+            val quotedDir = shellQuote(normalizePath(remoteDir))
+            val quotedItems = entryNames.joinToString(" ") { shellQuote(it) }
+            val cmd = "cd $quotedDir && if command -v zip >/dev/null 2>&1; then zip -r ${shellQuote(zipName)} $quotedItems >/dev/null && echo __CREATED__:$zipName; else tar -czf ${shellQuote(tarName)} $quotedItems && echo __CREATED__:$tarName; fi"
+            val outLines = mutableListOf<String>()
+            val errLines = mutableListOf<String>()
+            val exitCode = executeCommand(cmd) { line, isErr ->
+                if (isErr) errLines.add(line) else outLines.add(line)
+            }.getOrThrow()
+            if (exitCode != 0) {
+                error(errLines.lastOrNull() ?: "Compression failed with exit code $exitCode")
+            }
+            outLines.firstOrNull { it.startsWith("__CREATED__:") }
+                ?.removePrefix("__CREATED__:")
+                ?: zipName
+        }
+    }
+
+    suspend fun extractArchive(remoteDir: String, archiveEntry: RemoteEntry): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val lower = archiveEntry.name.lowercase()
+            val quotedDir = shellQuote(normalizePath(remoteDir))
+            val quotedFile = shellQuote(archiveEntry.name)
+            val extractCmd = when {
+                lower.endsWith(".zip") || lower.endsWith(".apks") ->
+                    "unzip -o $quotedFile >/dev/null"
+                lower.endsWith(".tar.gz") || lower.endsWith(".tgz") ->
+                    "tar -xzf $quotedFile"
+                lower.endsWith(".tar.bz2") || lower.endsWith(".tbz2") ->
+                    "tar -xjf $quotedFile"
+                lower.endsWith(".tar.xz") || lower.endsWith(".txz") ->
+                    "tar -xJf $quotedFile"
+                lower.endsWith(".tar") ->
+                    "tar -xf $quotedFile"
+                else -> error("Unsupported archive format: ${archiveEntry.name}")
+            }
+            val errLines = mutableListOf<String>()
+            val exitCode = executeCommand("cd $quotedDir && $extractCmd") { line, isErr ->
+                if (isErr) errLines.add(line)
+            }.getOrThrow()
+            if (exitCode != 0) {
+                error(errLines.lastOrNull() ?: "Extraction failed with exit code $exitCode")
+            }
+            archiveEntry.name
+        }
+    }
+
+    private fun shellQuote(arg: String): String = "'" + arg.replace("'", "'\"'\"'") + "'"
 
     suspend fun executeCommand(
         command: String,
