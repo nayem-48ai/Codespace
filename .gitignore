@@ -1,0 +1,27 @@
+# Signing keys
+*.jks
+*.keystore
+
+# Local build configuration
+local.properties
+gradle-local.properties
+
+# Environment files
+.env
+.env.*
+
+# OAuth tokens and account data
+antigravity-oauth-token
+jetski-standalone-oauth-token
+accounts_store.json
+.antigravity_endpoint
+jetski_state.pbtxt
+antigravity_state.pbtxt
+installation_id
+.gemini/
+
+# Secrets and private keys
+*secret*.json
+*.key
+*.pem
+*private*.pem
