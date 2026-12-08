@@ -2,6 +2,8 @@ package gh.codespace.ssh.ui.screens
 
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.provider.DocumentsContract
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -138,6 +140,7 @@ fun FileBridgeScreen(
     var compressTargets by remember { mutableStateOf<List<RemoteEntry>>(emptyList()) }
     var compressNameInput by remember { mutableStateOf("") }
     var deleteConfirmTargets by remember { mutableStateOf<List<RemoteEntry>>(emptyList()) }
+    var showFolderAccessHelper by remember { mutableStateOf(false) }
 
     val activeSession = uiState.activeSession
     val isSshConnected = activeSession?.isConnected == true
@@ -158,10 +161,20 @@ fun FileBridgeScreen(
         if (uris.isNotEmpty()) viewModel.uploadMultipleUris(uris)
     }
 
+    val stageFilesPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) viewModel.stagePickedFilesToLocalPane(uris)
+    }
+
     val folderUploadPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { treeUri: Uri? ->
-        treeUri?.let { viewModel.uploadFolderUri(it) }
+        if (treeUri != null) {
+            viewModel.uploadFolderUri(treeUri)
+        } else {
+            showFolderAccessHelper = true
+        }
     }
 
     val downloadCreator = rememberLauncherForActivityResult(
@@ -182,13 +195,25 @@ fun FileBridgeScreen(
         if (treeUri != null && batch.isNotEmpty()) {
             viewModel.downloadMultipleToTreeUri(batch, treeUri)
             selectedRemotePaths = emptySet()
+        } else if (batch.isNotEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            viewModel.downloadRemoteEntriesToDownloadsPublic(batch)
+            selectedRemotePaths = emptySet()
         }
     }
 
     val localFolderPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { treeUri: Uri? ->
-        treeUri?.let { viewModel.setLocalFolderUri(it) }
+        if (treeUri != null) {
+            val ok = viewModel.setLocalFolderUri(treeUri)
+            if (!ok) showFolderAccessHelper = true
+        } else {
+            showFolderAccessHelper = true
+        }
+    }
+
+    fun launchSmartFolderPicker() {
+        localFolderPicker.launch(downloadsInitialTreeUri())
     }
 
     fun openContentUri(uri: Uri, mimeType: String) {
@@ -205,15 +230,18 @@ fun FileBridgeScreen(
     fun triggerSmartDownload(entries: List<RemoteEntry>) {
         val files = entries.filter { !it.isDirectory }
         if (files.isEmpty()) return
-        if (uiState.localFolderUri.isNotBlank()) {
+        if (uiState.localFolderUri.isNotBlank() && uiState.localFolderWritable) {
             viewModel.downloadRemoteEntriesToLocalFolder(files)
             selectedRemotePaths = emptySet()
         } else if (files.size == 1) {
             pendingDownloadEntry = files.first()
             downloadCreator.launch(files.first().name)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            viewModel.downloadRemoteEntriesToDownloadsPublic(files)
+            selectedRemotePaths = emptySet()
         } else {
             pendingDownloadBatch = files
-            batchDownloadTreePicker.launch(null)
+            batchDownloadTreePicker.launch(downloadsInitialTreeUri())
         }
     }
 
@@ -327,6 +355,39 @@ fun FileBridgeScreen(
         )
     }
 
+    if (showFolderAccessHelper) {
+        AlertDialog(
+            onDismissRequest = { showFolderAccessHelper = false },
+            title = { Text("Restricted Android Folder") },
+            text = {
+                Text(
+                    "Android blocks apps from selecting the root Downloads or Documents folder directly. " +
+                        "To browse a folder, create or open a subfolder (e.g. Downloads/Codespace) in the system picker, " +
+                        "or pick files directly from Downloads without choosing a folder."
+                )
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(
+                        onClick = {
+                            showFolderAccessHelper = false
+                            stageFilesPicker.launch(arrayOf("*/*"))
+                        }
+                    ) { Text("Pick Files") }
+                    Button(
+                        onClick = {
+                            showFolderAccessHelper = false
+                            launchSmartFolderPicker()
+                        }
+                    ) { Text("Pick Subfolder") }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showFolderAccessHelper = false }) { Text("Close") }
+            }
+        )
+    }
+
     activeActionEntry?.let { entry ->
         ModalBottomSheet(
             onDismissRequest = { activeActionEntry = null },
@@ -334,7 +395,7 @@ fun FileBridgeScreen(
         ) {
             RemoteEntryActionSheet(
                 entry = entry,
-                hasLocalFolder = uiState.localFolderUri.isNotBlank(),
+                hasLocalFolder = uiState.localFolderUri.isNotBlank() && uiState.localFolderWritable && !uiState.localPickedOnlyMode,
                 localFolderName = uiState.localFolderName,
                 onDownloadToPane = {
                     activeActionEntry = null
@@ -488,7 +549,7 @@ fun FileBridgeScreen(
                 }
 
                 IconButton(
-                    onClick = { folderUploadPicker.launch(null) },
+                    onClick = { folderUploadPicker.launch(downloadsInitialTreeUri()) },
                     enabled = isSshConnected,
                     modifier = Modifier.size(40.dp)
                 ) {
@@ -572,7 +633,8 @@ fun FileBridgeScreen(
                             },
                             onClearSelection = { selectedLocalUris = emptySet() },
                             viewModel = viewModel,
-                            onPickFolder = { localFolderPicker.launch(null) },
+                            onPickFolder = { launchSmartFolderPicker() },
+                            onPickFiles = { stageFilesPicker.launch(arrayOf("*/*")) },
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight()
@@ -624,7 +686,8 @@ fun FileBridgeScreen(
                             },
                             onClearSelection = { selectedLocalUris = emptySet() },
                             viewModel = viewModel,
-                            onPickFolder = { localFolderPicker.launch(null) },
+                            onPickFolder = { launchSmartFolderPicker() },
+                            onPickFiles = { stageFilesPicker.launch(arrayOf("*/*")) },
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxWidth()
@@ -696,7 +759,8 @@ fun FileBridgeScreen(
                             },
                             onClearSelection = { selectedLocalUris = emptySet() },
                             viewModel = viewModel,
-                            onPickFolder = { localFolderPicker.launch(null) },
+                            onPickFolder = { launchSmartFolderPicker() },
+                            onPickFiles = { stageFilesPicker.launch(arrayOf("*/*")) },
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxWidth()
@@ -1059,6 +1123,7 @@ private fun LocalAndroidPane(
     onClearSelection: () -> Unit,
     viewModel: CodespaceViewModel,
     onPickFolder: () -> Unit,
+    onPickFiles: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val selectedItems = remember(uiState.localItems, selectedUris) {
@@ -1096,7 +1161,13 @@ private fun LocalAndroidPane(
                     modifier = Modifier.weight(1f)
                 )
                 QuickJumpChip(
-                    label = "Pick Folder",
+                    label = "Files",
+                    enabled = true,
+                    modifier = Modifier.testTag("pick_local_files_button"),
+                    onClick = onPickFiles
+                )
+                QuickJumpChip(
+                    label = "Folder",
                     enabled = true,
                     modifier = Modifier.testTag("pick_local_folder_button"),
                     onClick = onPickFolder
@@ -1105,12 +1176,14 @@ private fun LocalAndroidPane(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .sizeIn(minWidth = 34.dp, minHeight = 36.dp)
-                        .clickable(enabled = uiState.localFolderUri.isNotBlank()) { viewModel.refreshLocalFolder() }
+                        .clickable(enabled = uiState.localFolderUri.isNotBlank() && !uiState.localPickedOnlyMode) {
+                            viewModel.refreshLocalFolder()
+                        }
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Refresh,
                         contentDescription = "Refresh local folder",
-                        tint = if (uiState.localFolderUri.isNotBlank()) MaterialTheme.colorScheme.onSurfaceVariant
+                        tint = if (uiState.localFolderUri.isNotBlank() && !uiState.localPickedOnlyMode) MaterialTheme.colorScheme.onSurfaceVariant
                         else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
                         modifier = Modifier.size(17.dp)
                     )
@@ -1132,14 +1205,22 @@ private fun LocalAndroidPane(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = if (uiState.localFolderUri.isBlank()) "Select an Android folder (e.g. Downloads) for split-pane push/pull"
-                            else "Selected Android folder is empty",
+                            text = if (uiState.localFolderUri.isBlank() && !uiState.localPickedOnlyMode) {
+                                "Choose a subfolder (e.g. Downloads/Codespace) or pick files directly from Downloads/Documents"
+                            } else {
+                                "Selected Android folder is empty"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        if (uiState.localFolderUri.isBlank()) {
-                            Button(onClick = onPickFolder, modifier = Modifier.minimumInteractiveComponentSize()) {
-                                Text("Choose Android Folder")
+                        if (uiState.localFolderUri.isBlank() && !uiState.localPickedOnlyMode) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(onClick = onPickFiles, modifier = Modifier.minimumInteractiveComponentSize()) {
+                                    Text("Pick Files")
+                                }
+                                Button(onClick = onPickFolder, modifier = Modifier.minimumInteractiveComponentSize()) {
+                                    Text("Pick Subfolder")
+                                }
                             }
                         }
                     }
@@ -1469,3 +1550,10 @@ private fun formatShortDate(epochSec: Long): String {
     val fmt = SimpleDateFormat("MMM d HH:mm", Locale.US)
     return fmt.format(Date(epochSec * 1000L))
 }
+
+private fun downloadsInitialTreeUri(): Uri? = runCatching {
+    DocumentsContract.buildDocumentUri(
+        "com.android.externalstorage.documents",
+        "primary:Download"
+    )
+}.getOrNull()

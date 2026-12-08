@@ -270,10 +270,21 @@ object GitHubCodespacesClient {
         if (!ref.isNullOrBlank()) {
             bodyObj.put("ref", ref.trim())
         }
-        when (val res = request("POST", "/repos/${parts[0]}/${parts[1]}/codespaces", token, bodyObj.toString())) {
-            is ApiResult.Error -> res
-            is ApiResult.Success -> ApiResult.Success(parseCodespace(JSONObject(res.data)))
+        val payload = bodyObj.toString()
+        var lastError: ApiResult.Error? = null
+        repeat(3) { attempt ->
+            when (val res = request("POST", "/repos/${parts[0]}/${parts[1]}/codespaces", token, payload)) {
+                is ApiResult.Success -> return@withContext ApiResult.Success(parseCodespace(JSONObject(res.data)))
+                is ApiResult.Error -> {
+                    lastError = res
+                    if (res.code !in listOf(409, 422, 502, 503) || attempt == 2) {
+                        return@withContext res
+                    }
+                    delay(1_200L)
+                }
+            }
         }
+        lastError ?: ApiResult.Error("Unable to create Codespace")
     }
 
     suspend fun getRepository(token: String, repoFullName: String): ApiResult<RepoSummary> =
@@ -630,13 +641,14 @@ object GitHubCodespacesClient {
         val memoryBytes = machineObj?.optLong("memory_in_bytes", 0L) ?: 0L
         val storageBytes = machineObj?.optLong("storage_in_bytes", 0L) ?: 0L
 
+        val rawStateStr = obj.optString("state", "").ifBlank { "Unknown" }
         return CodespaceInfo(
             id = obj.optLong("id", 0L),
             name = obj.optString("name", ""),
             displayName = obj.optString("display_name").ifBlank { obj.optString("name", "") },
             repoFullName = repoObj?.optString("full_name", "") ?: "",
             branch = gitObj?.optString("ref", "main") ?: "main",
-            state = CodespaceState.fromApi(obj.optString("state")),
+            state = CodespaceState.fromApi(rawStateStr),
             machineName = machineObj?.optString("display_name", "Standard") ?: "Standard",
             cpus = machineObj?.optInt("cpus", 2) ?: 2,
             memoryGb = (memoryBytes / (1024L * 1024L * 1024L)).toInt().coerceAtLeast(1),
@@ -644,7 +656,8 @@ object GitHubCodespacesClient {
             webUrl = obj.optString("web_url", ""),
             idleTimeoutMinutes = obj.optInt("idle_timeout_minutes", 30),
             lastUsedAt = obj.optString("last_used_at", ""),
-            repoPrivate = repoObj?.optBoolean("private", true) ?: true
+            repoPrivate = repoObj?.optBoolean("private", true) ?: true,
+            rawState = rawStateStr
         )
     }
 

@@ -3,15 +3,20 @@ package gh.codespace.ssh.viewmodel
 import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import gh.codespace.ssh.bootstrap.BootstrapManager
 import gh.codespace.ssh.data.CodespaceInfo
 import gh.codespace.ssh.data.CodespaceState
@@ -76,7 +81,9 @@ data class SessionTabSummary(
     val isConnected: Boolean,
     val isConnecting: Boolean,
     val isPtyRunning: Boolean,
-    val statusDetail: String
+    val statusDetail: String,
+    val rawState: String = "",
+    val connectElapsedSec: Int = 0
 )
 
 data class CodespaceUiState(
@@ -98,6 +105,8 @@ data class CodespaceUiState(
     val isLoadingRemoteFiles: Boolean = false,
     val localFolderUri: String = "",
     val localFolderName: String = "No Android folder selected",
+    val localFolderWritable: Boolean = true,
+    val localPickedOnlyMode: Boolean = false,
     val localItems: List<LocalDocumentItem> = emptyList(),
     val transfers: List<TransferRecord> = emptyList(),
     val diagnostics: List<String> = emptyList(),
@@ -125,6 +134,8 @@ private class ManagedSession(
     var isConnecting: Boolean = false
     var isPtyRunning: Boolean = false
     var statusDetail: String = "Idle"
+    var connectElapsedSec: Int = 0
+    var connectJob: Job? = null
 }
 
 class CodespaceViewModel(application: Application) : AndroidViewModel(application) {
@@ -701,7 +712,8 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                     val branchReady = GitHubCodespacesClient.waitForBranchCommitReady(
                         token = token,
                         repoFullName = repo.fullName,
-                        branch = repo.defaultBranch
+                        branch = repo.defaultBranch,
+                        maxAttempts = 20
                     )
                     if (branchReady is ApiResult.Error) {
                         appendDiag("Initial commit wait warning for ${repo.fullName}: ${branchReady.message}")
@@ -755,6 +767,7 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
     fun connectToCodespace(
         codespace: CodespaceInfo,
         forceReconnect: Boolean = false,
+        skipStateWait: Boolean = false,
         onReadyForTerminal: () -> Unit = {}
     ) {
         val token = _uiState.value.auth.token
@@ -776,6 +789,8 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
             }
         }
 
+        session.connectJob?.cancel()
+
         if (forceReconnect) {
             session.isPtyRunning = false
             session.isConnected = false
@@ -784,53 +799,18 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
 
         session.codespace = codespace
         session.isConnecting = true
-        session.statusDetail = "Checking status..."
+        session.connectElapsedSec = 0
+        session.statusDetail = if (skipStateWait) "Probing SSH tunnel..." else "Checking container state..."
         switchActiveSession(codespace.name)
         onReadyForTerminal()
 
-        viewModelScope.launch {
+        session.connectJob = viewModelScope.launch {
             try {
                 if (forceReconnect) {
                     session.sshBridge.disconnect()
                 }
-                // 1. Ensure Codespace is Available (wake automatically if stopped, wait up to 180s for Starting containers)
-                var current = when (val getRes = GitHubCodespacesClient.getCodespace(token, codespace.name)) {
-                    is ApiResult.Success -> getRes.data
-                    is ApiResult.Error -> codespace
-                }
-                session.codespace = current
 
-                if (current.state == CodespaceState.SHUTDOWN || current.state == CodespaceState.STOPPING) {
-                    updateSessionStatus(session, "Starting Codespace...")
-                    GitHubCodespacesClient.startCodespace(token, codespace.name)
-                }
-
-                val pollStartMs = System.currentTimeMillis()
-                val maxWaitMs = 180_000L
-                while (current.state != CodespaceState.AVAILABLE) {
-                    val elapsedMs = System.currentTimeMillis() - pollStartMs
-                    if (elapsedMs >= maxWaitMs) break
-                    val elapsedSec = (elapsedMs / 1000L).toInt()
-                    val statusMsg = when (current.state) {
-                        CodespaceState.STARTING -> "Starting container... (${elapsedSec}s)"
-                        CodespaceState.REBUILDING -> "Rebuilding container... (${elapsedSec}s)"
-                        else -> "Waking (${current.state.label})... (${elapsedSec}s)"
-                    }
-                    updateSessionStatus(session, statusMsg)
-                    delay(if (elapsedMs < 30_000L) 2_500L else 4_000L)
-                    val poll = GitHubCodespacesClient.getCodespace(token, codespace.name)
-                    if (poll is ApiResult.Success) {
-                        current = poll.data
-                        session.codespace = current
-                    }
-                }
-
-                if (current.state != CodespaceState.AVAILABLE) {
-                    error("Codespace did not become Available within 180s (${current.state.label})")
-                }
-                refreshCodespaces()
-
-                // 2. Ensure public key is registered on GitHub before opening SSH tunnel
+                // Register SSH public key early so sshd trusts it immediately on boot
                 val pubKey = bootstrapManager.readPublicKey()
                 if (pubKey.isNotBlank()) {
                     GitHubCodespacesClient.ensurePublicKeyRegistered(
@@ -840,81 +820,317 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                     )
                 }
 
-                // 3. Resolve SSH username & auto-open gh stdio tunnel (retrying briefly if sshd is still finishing boot)
-                var user = "codespace"
-                var lastConnectError: Throwable? = null
-                val maxTunnelAttempts = 4
-                for (attempt in 1..maxTunnelAttempts) {
-                    updateSessionStatus(
-                        session,
-                        if (attempt == 1) "Resolving SSH identity..."
-                        else "Waiting for SSH daemon... ($attempt/$maxTunnelAttempts)"
-                    )
-                    user = tunnelManager.resolveRemoteUser(current.name, token)
-                    session.remoteUsername = user
-                    session.remoteHomePath = if (user == "root") "/root" else "/home/$user"
-                    session.remoteWorkspacePath = "/workspaces/${current.repoShortName}"
-                    session.currentRemotePath = session.remoteWorkspacePath
-                    appendDiag("Tunnel attempt $attempt user for ${current.name}: $user")
+                var current = when (val getRes = GitHubCodespacesClient.getCodespace(token, codespace.name)) {
+                    is ApiResult.Success -> getRes.data
+                    is ApiResult.Error -> codespace
+                }
+                session.codespace = current
 
-                    updateSessionStatus(
-                        session,
-                        if (attempt == 1) "Opening secure tunnel..."
-                        else "Retrying SSH tunnel ($attempt/$maxTunnelAttempts)..."
-                    )
-                    val proxy = tunnelManager.createStdioProxy(current.name, token) { errLine ->
-                        appendDiag("[${current.repoShortName}] $errLine")
+                var connectedEarlyByProbe = false
+                if (!skipStateWait) {
+                    if (current.state == CodespaceState.SHUTDOWN) {
+                        updateSessionStatus(session, "Waking Codespace...")
+                        when (val wake = GitHubCodespacesClient.startCodespace(token, codespace.name)) {
+                            is ApiResult.Success -> {
+                                current = wake.data
+                                session.codespace = current
+                            }
+                            is ApiResult.Error -> {
+                                appendDiag("Start notice for ${codespace.name}: ${wake.message}")
+                            }
+                        }
                     }
 
-                    val connectRes = session.sshBridge.connectViaGhStdio(
-                        username = user,
-                        codespaceName = current.name,
-                        privateKeyPem = bootstrapManager.readPrivateKey(),
-                        stdioProxy = proxy
-                    )
-                    if (connectRes.isSuccess) {
-                        lastConnectError = null
-                        break
-                    } else {
-                        lastConnectError = connectRes.exceptionOrNull()
-                        session.sshBridge.disconnect()
-                        if (attempt < maxTunnelAttempts) {
-                            delay(3_500L)
+                    val pollStartMs = System.currentTimeMillis()
+                    var lastStartTriggerMs = if (current.state == CodespaceState.SHUTDOWN) pollStartMs else 0L
+                    var lastProbeSec = -1
+                    var stoppingLoops = 0
+
+                    while (isActive && current.state != CodespaceState.AVAILABLE) {
+                        val elapsedMs = System.currentTimeMillis() - pollStartMs
+                        val elapsedSec = (elapsedMs / 1000L).toInt()
+                        session.connectElapsedSec = elapsedSec
+
+                        if (current.state == CodespaceState.STOPPING) {
+                            stoppingLoops++
+                            updateSessionStatus(session, "Finishing previous stop... (${elapsedSec}s)")
+                        } else if (current.state == CodespaceState.SHUTDOWN) {
+                            if (elapsedMs - lastStartTriggerMs > 12_000L) {
+                                lastStartTriggerMs = elapsedMs
+                                updateSessionStatus(session, "Starting Codespace... (${elapsedSec}s)")
+                                GitHubCodespacesClient.startCodespace(token, codespace.name)
+                            }
+                        } else {
+                            val apiDetail = current.rawState.takeIf { it.isNotBlank() } ?: current.state.label
+                            val msg = when {
+                                elapsedSec >= 150 -> "Still $apiDetail (${elapsedSec}s) — tap Probe SSH, Restart, or Recreate"
+                                current.state == CodespaceState.REBUILDING -> "Rebuilding container ($apiDetail)... ${elapsedSec}s"
+                                else -> "Provisioning ($apiDetail)... ${elapsedSec}s"
+                            }
+                            updateSessionStatus(session, msg)
+                        }
+
+                        // Opportunistically probe SSH if state API lags in Starting/Provisioning/Unknown
+                        if (current.state != CodespaceState.SHUTDOWN &&
+                            current.state != CodespaceState.STOPPING &&
+                            elapsedSec >= 40 &&
+                            (lastProbeSec < 0 || elapsedSec - lastProbeSec >= 30)
+                        ) {
+                            lastProbeSec = elapsedSec
+                            updateSessionStatus(session, "Probing SSH tunnel (${elapsedSec}s)...")
+                            val earlyResult = attemptOpenTunnelOnce(session, current, token)
+                            if (earlyResult.isSuccess) {
+                                connectedEarlyByProbe = true
+                                break
+                            }
+                        }
+
+                        val waitInterval = when {
+                            elapsedMs < 30_000L -> 2_500L
+                            elapsedMs < 90_000L -> 4_000L
+                            elapsedMs < 180_000L -> 6_000L
+                            else -> 8_000L
+                        }
+                        delay(waitInterval)
+                        val poll = GitHubCodespacesClient.getCodespace(token, codespace.name)
+                        if (poll is ApiResult.Success) {
+                            val previousState = current.state
+                            current = poll.data
+                            session.codespace = current
+                            if (previousState != current.state) {
+                                publishSessionTabs()
+                            }
+                        }
+                        if (stoppingLoops > 18) {
+                            GitHubCodespacesClient.startCodespace(token, codespace.name)
+                            stoppingLoops = 0
                         }
                     }
                 }
 
-                if (lastConnectError != null) {
-                    session.isConnecting = false
-                    session.isConnected = false
-                    session.statusDetail = "Connection failed"
-                    publishSessionTabs()
-                    _uiState.update {
-                        it.copy(errorBanner = "Tunnel failed for ${current.repoShortName}: ${lastConnectError.message}")
+                if (!connectedEarlyByProbe) {
+                    refreshCodespaces()
+                    var lastConnectError: Throwable? = null
+                    val maxTunnelAttempts = if (skipStateWait) 2 else 6
+                    for (attempt in 1..maxTunnelAttempts) {
+                        if (!isActive) return@launch
+                        updateSessionStatus(
+                            session,
+                            if (attempt == 1) "Opening encrypted SSH tunnel..."
+                            else "Waiting for SSH daemon... ($attempt/$maxTunnelAttempts)"
+                        )
+                        val res = attemptOpenTunnelOnce(session, current, token)
+                        if (res.isSuccess) {
+                            lastConnectError = null
+                            break
+                        } else {
+                            lastConnectError = res.exceptionOrNull()
+                            session.sshBridge.disconnect()
+                            if (attempt < maxTunnelAttempts) {
+                                delay(if (attempt <= 2) 2_500L else 4_000L)
+                            }
+                        }
                     }
-                    return@launch
+
+                    if (lastConnectError != null) {
+                        session.isConnecting = false
+                        session.isConnected = false
+                        session.statusDetail = lastConnectError.message ?: "SSH tunnel failed"
+                        publishSessionTabs()
+                        _uiState.update {
+                            it.copy(errorBanner = "Tunnel failed for ${current.repoShortName}: ${lastConnectError.message}")
+                        }
+                        return@launch
+                    }
+                } else {
+                    refreshCodespaces()
                 }
 
                 session.isConnected = true
                 session.isConnecting = false
-                session.statusDetail = "Connected ($user)"
+                session.connectElapsedSec = 0
+                session.statusDetail = "Connected (${session.remoteUsername})"
                 store.saveLastActiveCodespace(current.name)
                 publishSessionTabs()
 
-                // 3. Provision encryption key & startup restore if persistence is present
+                // Provision encryption key & trigger non-blocking startup restore
                 provisionPersistKeyAndStartupSync(session)
 
-                // 4. Start live interactive xterm-256color PTY shell
+                // Start live interactive xterm-256color PTY shell
                 startPtyForSession(session)
 
-                // 5. Preload remote workspace files for SFTP tab
+                // Preload remote workspace files for SFTP tab
                 loadRemoteDirectoryForSession(session, session.remoteWorkspacePath, fallbackToHome = true)
+            } catch (_: CancellationException) {
+                // Handled cleanly by cancel / restart / recreate caller
             } catch (e: Exception) {
                 session.isConnecting = false
                 session.isConnected = false
                 session.statusDetail = e.message ?: "Error"
                 publishSessionTabs()
                 _uiState.update { it.copy(errorBanner = e.message ?: "Failed to connect") }
+            } finally {
+                if (session.connectJob === kotlin.coroutines.coroutineContext[Job]) {
+                    session.connectJob = null
+                }
+            }
+        }
+    }
+
+    private suspend fun attemptOpenTunnelOnce(
+        session: ManagedSession,
+        codespace: CodespaceInfo,
+        token: String
+    ): Result<String> {
+        val user = tunnelManager.resolveRemoteUser(codespace.name, token)
+        session.remoteUsername = user
+        session.remoteHomePath = if (user == "root") "/root" else "/home/$user"
+        session.remoteWorkspacePath = "/workspaces/${codespace.repoShortName}"
+        session.currentRemotePath = session.remoteWorkspacePath
+        appendDiag("SSH probe user for ${codespace.name}: $user")
+
+        val proxy = tunnelManager.createStdioProxy(codespace.name, token) { errLine ->
+            appendDiag("[${codespace.repoShortName}] $errLine")
+        }
+        return session.sshBridge.connectViaGhStdio(
+            username = user,
+            codespaceName = codespace.name,
+            privateKeyPem = bootstrapManager.readPrivateKey(),
+            stdioProxy = proxy
+        )
+    }
+
+    fun forceProbeSshNow(codespaceName: String? = _uiState.value.activeSessionName) {
+        val name = codespaceName ?: return
+        val session = sessions[name]
+        val cs = session?.codespace ?: _uiState.value.codespaces.firstOrNull { it.name == name } ?: return
+        appendDiag("Forcing direct SSH probe for ${cs.repoShortName}...")
+        connectToCodespace(cs, forceReconnect = true, skipStateWait = true)
+    }
+
+    fun cancelActiveConnection(codespaceName: String? = _uiState.value.activeSessionName) {
+        val name = codespaceName ?: return
+        val session = sessions[name] ?: return
+        session.connectJob?.cancel()
+        session.connectJob = null
+        session.isConnecting = false
+        session.connectElapsedSec = 0
+        session.statusDetail = "Cancelled"
+        publishSessionTabs()
+    }
+
+    fun restartCodespaceAndConnect(codespaceName: String? = _uiState.value.activeSessionName) {
+        val name = codespaceName ?: return
+        val token = _uiState.value.auth.token
+        if (token.isBlank()) return
+        val session = sessions[name]
+        val cs = session?.codespace ?: _uiState.value.codespaces.firstOrNull { it.name == name } ?: return
+
+        session?.connectJob?.cancel()
+        val activeSession = session ?: ManagedSession(cs).also { created ->
+            sessions[cs.name] = created
+            synchronized(sessionOrder) {
+                if (!sessionOrder.contains(cs.name)) sessionOrder.add(cs.name)
+            }
+        }
+        activeSession.isPtyRunning = false
+        activeSession.isConnected = false
+        activeSession.isConnecting = true
+        activeSession.connectElapsedSec = 0
+        activeSession.statusDetail = "Restarting Codespace container..."
+        switchActiveSession(cs.name)
+
+        activeSession.connectJob = viewModelScope.launch {
+            try {
+                activeSession.sshBridge.disconnect()
+                val latestRes = GitHubCodespacesClient.getCodespace(token, cs.name)
+                val latest = (latestRes as? ApiResult.Success)?.data ?: cs
+                if (latest.state != CodespaceState.SHUTDOWN) {
+                    updateSessionStatus(activeSession, "Stopping container before restart...")
+                    GitHubCodespacesClient.stopCodespace(token, cs.name)
+                    repeat(20) {
+                        if (!isActive) return@launch
+                        delay(2_000L)
+                        val poll = GitHubCodespacesClient.getCodespace(token, cs.name)
+                        if (poll is ApiResult.Success && poll.data.state == CodespaceState.SHUTDOWN) {
+                            return@repeat
+                        }
+                    }
+                }
+                updateSessionStatus(activeSession, "Starting fresh container...")
+                GitHubCodespacesClient.startCodespace(token, cs.name)
+                delay(1_500L)
+                connectToCodespace(latest, forceReconnect = true, skipStateWait = false)
+            } catch (_: CancellationException) {
+            } catch (e: Exception) {
+                activeSession.isConnecting = false
+                activeSession.statusDetail = e.message ?: "Restart failed"
+                publishSessionTabs()
+                _uiState.update { it.copy(errorBanner = "Restart failed: ${e.message}") }
+            }
+        }
+    }
+
+    fun recreateActiveCodespace(codespaceName: String? = _uiState.value.activeSessionName) {
+        val name = codespaceName ?: return
+        val token = _uiState.value.auth.token
+        if (token.isBlank()) return
+        val session = sessions[name]
+        val cs = session?.codespace ?: _uiState.value.codespaces.firstOrNull { it.name == name } ?: return
+        if (!cs.repoFullName.contains("/")) {
+            _uiState.update { it.copy(errorBanner = "Cannot recreate: repository metadata missing") }
+            return
+        }
+
+        session?.connectJob?.cancel()
+        viewModelScope.launch {
+            _uiState.update { it.copy(isCreatingCodespace = true, statusBanner = "Recreating ${cs.repoShortName}...") }
+            session?.let {
+                it.isConnecting = true
+                it.isConnected = false
+                it.isPtyRunning = false
+                updateSessionStatus(it, "Deleting wedged container...")
+                it.sshBridge.disconnect()
+            }
+
+            when (val del = GitHubCodespacesClient.deleteCodespace(token, cs.name)) {
+                is ApiResult.Error -> {
+                    session?.let {
+                        it.isConnecting = false
+                        updateSessionStatus(it, "Delete failed")
+                    }
+                    _uiState.update {
+                        it.copy(isCreatingCodespace = false, errorBanner = "Failed to delete Codespace: ${del.message}")
+                    }
+                    return@launch
+                }
+                is ApiResult.Success -> Unit
+            }
+
+            sessions.remove(cs.name)
+            synchronized(sessionOrder) { sessionOrder.remove(cs.name) }
+            publishSessionTabs()
+
+            GitHubCodespacesClient.injectPersistenceIntoRepo(
+                token = token,
+                repoFullName = cs.repoFullName,
+                targetBranch = cs.branch.takeIf { it.isNotBlank() }
+            )
+
+            when (val createdRes = GitHubCodespacesClient.createCodespace(token, cs.repoFullName, cs.branch.takeIf { it.isNotBlank() })) {
+                is ApiResult.Error -> {
+                    _uiState.update {
+                        it.copy(isCreatingCodespace = false, errorBanner = "Recreate failed: ${createdRes.message}")
+                    }
+                }
+                is ApiResult.Success -> {
+                    val fresh = createdRes.data
+                    _uiState.update {
+                        it.copy(isCreatingCodespace = false, statusBanner = "Created fresh ${fresh.displayName}")
+                    }
+                    refreshCodespaces()
+                    connectToCodespace(fresh, forceReconnect = true)
+                }
             }
         }
     }
@@ -936,6 +1152,7 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun disconnectSession(codespaceName: String) {
         val removed = sessions.remove(codespaceName) ?: return
+        removed.connectJob?.cancel()
         synchronized(sessionOrder) { sessionOrder.remove(codespaceName) }
         viewModelScope.launch {
             if (removed.sshBridge.isConnected) {
@@ -1202,7 +1419,9 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 isConnected = s.isConnected,
                 isConnecting = s.isConnecting,
                 isPtyRunning = s.isPtyRunning,
-                statusDetail = s.statusDetail
+                statusDetail = s.statusDetail,
+                rawState = s.codespace.rawState,
+                connectElapsedSec = s.connectElapsedSec
             )
         }
         _uiState.update { it.copy(sessionTabs = tabs) }
@@ -1547,33 +1766,102 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun setLocalFolderUri(treeUri: Uri) {
-        runCatching {
+    fun setLocalFolderUri(treeUri: Uri): Boolean {
+        val grantedRw = runCatching {
             val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
             appContext.contentResolver.takePersistableUriPermission(treeUri, flags)
+            true
+        }.getOrElse {
+            runCatching {
+                appContext.contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            false
         }
+
+        val tree = DocumentFile.fromTreeUri(appContext, treeUri)
+        if (tree == null || !tree.exists() || !tree.canRead()) {
+            _uiState.update {
+                it.copy(
+                    errorBanner = "Android blocked access to that folder. Create/open a subfolder (like Downloads/Codespace) or pick files directly."
+                )
+            }
+            return false
+        }
+
         store.saveLocalFolderUri(treeUri.toString())
+        val writable = grantedRw && tree.canWrite()
+        _uiState.update {
+            it.copy(
+                localFolderWritable = writable,
+                localPickedOnlyMode = false,
+                statusBanner = if (writable) "Linked folder: ${tree.name ?: "Android Folder"}"
+                else "Linked read-only folder (downloads will use Save As / Downloads)"
+            )
+        }
         loadLocalFolder(treeUri)
+        return true
+    }
+
+    fun stagePickedFilesToLocalPane(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val picked = uris.map { uri ->
+                runCatching {
+                    appContext.contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
+                LocalDocumentItem(
+                    uri = uri,
+                    name = resolveDisplayName(uri),
+                    sizeBytes = resolveFileSize(uri),
+                    mimeType = appContext.contentResolver.getType(uri) ?: "*/*",
+                    isDirectory = false
+                )
+            }
+            _uiState.update { state ->
+                val merged = if (state.localPickedOnlyMode) {
+                    (state.localItems + picked).distinctBy { it.uri.toString() }
+                } else {
+                    picked
+                }
+                state.copy(
+                    localPickedOnlyMode = true,
+                    localFolderName = "Picked Files (${merged.size})",
+                    localItems = merged.sortedBy { it.name.lowercase() },
+                    statusBanner = "Staged ${picked.size} file(s) — tap to push to Codespace"
+                )
+            }
+        }
     }
 
     fun refreshLocalFolder() {
         val uriStr = _uiState.value.localFolderUri
-        if (uriStr.isNotBlank()) loadLocalFolder(Uri.parse(uriStr))
+        if (uriStr.isNotBlank() && !_uiState.value.localPickedOnlyMode) {
+            loadLocalFolder(Uri.parse(uriStr))
+        }
     }
 
     private fun loadLocalFolder(treeUri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
             val tree = DocumentFile.fromTreeUri(appContext, treeUri)
-            if (tree == null || !tree.exists()) {
+            if (tree == null || !tree.exists() || !tree.canRead()) {
                 _uiState.update {
                     it.copy(
                         localFolderUri = "",
-                        localFolderName = "Folder access expired",
+                        localFolderName = "No Android folder selected",
+                        localFolderWritable = true,
+                        localPickedOnlyMode = false,
                         localItems = emptyList()
                     )
                 }
                 return@launch
             }
+            val writable = tree.canWrite()
             val children = tree.listFiles().mapNotNull { doc ->
                 val name = doc.name ?: return@mapNotNull null
                 LocalDocumentItem(
@@ -1589,6 +1877,8 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 it.copy(
                     localFolderUri = treeUri.toString(),
                     localFolderName = tree.name ?: "Android Folder",
+                    localFolderWritable = writable,
+                    localPickedOnlyMode = false,
                     localItems = children
                 )
             }
@@ -1703,11 +1993,72 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun downloadRemoteEntriesToLocalFolder(entries: List<RemoteEntry>) {
         val uriStr = _uiState.value.localFolderUri
-        if (uriStr.isBlank()) {
-            _uiState.update { it.copy(errorBanner = "Choose an Android folder first") }
+        if (uriStr.isBlank() || !_uiState.value.localFolderWritable) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                downloadRemoteEntriesToDownloadsPublic(entries)
+            } else {
+                _uiState.update { it.copy(errorBanner = "Choose a writable Android subfolder first") }
+            }
             return
         }
         downloadMultipleToTreeUri(entries, Uri.parse(uriStr))
+    }
+
+    fun downloadRemoteEntriesToDownloadsPublic(entries: List<RemoteEntry>) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            _uiState.update { it.copy(errorBanner = "Choose a destination folder on Android 8/9") }
+            return
+        }
+        val name = _uiState.value.activeSessionName ?: return
+        val session = sessions[name] ?: return
+        val fileEntries = entries.filter { !it.isDirectory }
+        if (fileEntries.isEmpty()) {
+            _uiState.update { it.copy(errorBanner = "Select one or more files to download") }
+            return
+        }
+        viewModelScope.launch {
+            for (entry in fileEntries) {
+                val transferId = UUID.randomUUID().toString()
+                upsertTransfer(
+                    TransferRecord(
+                        id = transferId,
+                        fileName = entry.name,
+                        remotePath = entry.fullPath,
+                        direction = TransferDirection.DOWNLOAD,
+                        bytesTransferred = 0L,
+                        totalBytes = entry.sizeBytes,
+                        status = TransferStatus.IN_PROGRESS
+                    )
+                )
+                val destUri = withContext(Dispatchers.IO) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, entry.name)
+                        put(MediaStore.Downloads.MIME_TYPE, guessMimeType(entry.name))
+                        put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Codespace")
+                        put(MediaStore.Downloads.IS_PENDING, 1)
+                    }
+                    appContext.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                }
+                if (destUri == null) {
+                    failTransfer(transferId, "Cannot create ${entry.name} in Downloads/Codespace")
+                    continue
+                }
+                session.sshBridge.downloadToUri(appContext, entry.fullPath, destUri) { transferred ->
+                    updateTransferProgress(transferId, transferred)
+                }.onSuccess { total ->
+                    withContext(Dispatchers.IO) {
+                        val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                        runCatching { appContext.contentResolver.update(destUri, done, null, null) }
+                    }
+                    completeTransfer(transferId, total, "Saved to Downloads/Codespace/${entry.name}")
+                }.onFailure { err ->
+                    withContext(Dispatchers.IO) {
+                        runCatching { appContext.contentResolver.delete(destUri, null, null) }
+                    }
+                    failTransfer(transferId, err.message ?: "Download failed")
+                }
+            }
+        }
     }
 
     fun downloadMultipleToTreeUri(entries: List<RemoteEntry>, treeUri: Uri) {
@@ -1720,8 +2071,13 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
         viewModelScope.launch {
             val tree = withContext(Dispatchers.IO) { DocumentFile.fromTreeUri(appContext, treeUri) }
-            if (tree == null || !tree.exists()) {
-                _uiState.update { it.copy(errorBanner = "Cannot access selected Android folder") }
+            if (tree == null || !tree.exists() || !tree.canWrite()) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    _uiState.update { it.copy(statusBanner = "Folder was read-only; saving to Downloads/Codespace instead") }
+                    downloadRemoteEntriesToDownloadsPublic(fileEntries)
+                } else {
+                    _uiState.update { it.copy(errorBanner = "Selected Android folder is not writable") }
+                }
                 return@launch
             }
             for (entry in fileEntries) {

@@ -66,8 +66,17 @@ class PersistenceTemplatesTest {
         assertTrue("Expected AES-256-CBC PBKDF2 secret encryption",
             backupSh.contains("openssl enc -aes-256-cbc -pbkdf2") && backupSh.contains("secrets.enc"))
 
+        val setupSshSh = files.getValue(".devcontainer/setup-ssh.sh").content
+        assertTrue("Expected ssh dir chmod and sshd start", setupSshSh.contains("authorized_keys") && setupSshSh.contains("sshd"))
+
+        val postStartSh = files.getValue(".devcontainer/post-start.sh").content
+        assertTrue("Expected synchronous setup-ssh call", postStartSh.contains("setup-ssh.sh"))
+        assertTrue("Expected detached non-blocking restore", postStartSh.contains("nohup bash") && postStartSh.contains("persist-boot.log"))
+
+        assertTrue("Expected timeout-guarded git sync", backupSh.contains("timeout 25 git"))
+
         val restoreSh = files.getValue(".devcontainer/restore.sh").content
-        assertTrue("Expected immediate authorized_keys & sshd start", restoreSh.contains("authorized_keys") && restoreSh.contains("sshd"))
+        assertTrue("Expected immediate ssh setup call", restoreSh.contains("setup-ssh.sh"))
         assertTrue("Expected WAL/SHM cleanup on restore", restoreSh.contains("opencode.db-wal"))
         assertTrue("Expected secret key chmod 600 enforcement", restoreSh.contains("chmod 600"))
 

@@ -6,6 +6,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -44,7 +46,9 @@ import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -104,6 +108,7 @@ fun TerminalScreen(
     var shiftActive by remember { mutableStateOf(false) }
     var showDrawer by remember { mutableStateOf(false) }
     var showSessionMenu by remember { mutableStateOf(false) }
+    var showRecreateConfirm by remember { mutableStateOf(false) }
     var terminalInputView by remember { mutableStateOf<TerminalInputView?>(null) }
 
     val isImeVisible = WindowInsets.ime.getBottom(density) > 0
@@ -280,9 +285,41 @@ fun TerminalScreen(
                 onSwitchCodespaces = {
                     showDrawer = false
                     onOpenCodespaces()
+                },
+                onRestartContainer = {
+                    showDrawer = false
+                    viewModel.restartCodespaceAndConnect()
+                },
+                onRecreateContainer = {
+                    showDrawer = false
+                    showRecreateConfirm = true
                 }
             )
         }
+    }
+
+    if (showRecreateConfirm && activeSession != null) {
+        AlertDialog(
+            onDismissRequest = { showRecreateConfirm = false },
+            title = { Text("Recreate Codespace?") },
+            text = {
+                Text(
+                    "Deletes the stuck container for ${activeSession.repoShortName} and creates a fresh one. Any committed work and synced .persist backups will be restored automatically."
+                )
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    onClick = {
+                        showRecreateConfirm = false
+                        viewModel.recreateActiveCodespace(activeSession.codespaceName)
+                    }
+                ) { Text("Recreate") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRecreateConfirm = false }) { Text("Cancel") }
+            }
+        )
     }
 
     val topInsets = WindowInsets.statusBars.union(WindowInsets.displayCutout)
@@ -532,18 +569,103 @@ fun TerminalScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        if (isConnecting) {
+                        if (isConnecting && activeSession != null) {
                             CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                             Text(
-                                text = activeSession?.statusDetail ?: "Connecting to Codespace...",
-                                fontFamily = MonoFontFamily,
+                                text = activeSession.repoShortName,
                                 style = MaterialTheme.typography.titleMedium
                             )
                             Text(
-                                text = "Waking container and opening encrypted SSH tunnel...",
+                                text = activeSession.statusDetail,
+                                fontFamily = MonoFontFamily,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "Container state: ${activeSession.rawState.ifBlank { "Starting" }}" +
+                                    if (activeSession.connectElapsedSec > 0) " • ${activeSession.connectElapsedSec}s elapsed" else "",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            @OptIn(ExperimentalLayoutApi::class)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.padding(top = 4.dp)
+                            ) {
+                                FilledTonalButton(
+                                    onClick = { viewModel.forceProbeSshNow(activeSession.codespaceName) },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("terminal_probe_ssh_button")
+                                ) {
+                                    Text("Open Anyway (Probe SSH)", maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = { viewModel.restartCodespaceAndConnect(activeSession.codespaceName) },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("terminal_restart_container_button")
+                                ) {
+                                    Text("Restart", maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = { showRecreateConfirm = true },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("terminal_recreate_container_button")
+                                ) {
+                                    Text("Recreate", maxLines = 1)
+                                }
+                                TextButton(
+                                    onClick = { viewModel.cancelActiveConnection(activeSession.codespaceName) },
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                ) {
+                                    Text("Cancel", maxLines = 1)
+                                }
+                            }
+                        } else if (activeSession != null && !isConnecting && !isPtyRunning && !activeSession.isConnected) {
+                            Text(
+                                text = "${activeSession.repoShortName} (${activeSession.statusDetail})",
+                                fontFamily = MonoFontFamily,
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            @OptIn(ExperimentalLayoutApi::class)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = { viewModel.startPtyShellForActive() },
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                ) {
+                                    Text("Retry Connection")
+                                }
+                                FilledTonalButton(
+                                    onClick = { viewModel.forceProbeSshNow(activeSession.codespaceName) },
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                ) {
+                                    Text("Probe SSH")
+                                }
+                                OutlinedButton(
+                                    onClick = { viewModel.restartCodespaceAndConnect(activeSession.codespaceName) },
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                ) {
+                                    Text("Restart")
+                                }
+                                OutlinedButton(
+                                    onClick = { showRecreateConfirm = true },
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                ) {
+                                    Text("Recreate")
+                                }
+                                TextButton(
+                                    onClick = onOpenCodespaces,
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                ) {
+                                    Text("Codespaces")
+                                }
+                            }
                         } else {
                             Text("No Codespace Connected", style = MaterialTheme.typography.titleMedium)
                             Button(
@@ -750,7 +872,9 @@ private fun TerminalDrawerContent(
     onCopyBuffer: () -> Unit,
     onClear: () -> Unit,
     onRestartShell: () -> Unit,
-    onSwitchCodespaces: () -> Unit
+    onSwitchCodespaces: () -> Unit,
+    onRestartContainer: () -> Unit,
+    onRecreateContainer: () -> Unit
 ) {
     val activeSession = uiState.activeSession
     val activeCs = uiState.codespaces.firstOrNull { it.name == uiState.activeSessionName }
@@ -987,6 +1111,22 @@ private fun TerminalDrawerContent(
                     .testTag("drawer_switch_codespace_button")
             ) {
                 Text("Switch Codespace")
+            }
+        }
+        if (activeSession != null) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = onRestartContainer,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Restart Container", maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = onRecreateContainer,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Recreate", maxLines = 1)
+                }
             }
         }
         Spacer(Modifier.height(12.dp))

@@ -429,7 +429,6 @@ private fun CodespaceCard(
 
             Button(
                 onClick = onConnect,
-                enabled = sessionTab?.isConnecting != true,
                 modifier = Modifier
                     .fillMaxWidth()
                     .minimumInteractiveComponentSize()
@@ -443,7 +442,7 @@ private fun CodespaceCard(
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = sessionTab.statusDetail,
+                        text = "${sessionTab.statusDetail} (Tap to view)",
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Ellipsis
@@ -455,7 +454,7 @@ private fun CodespaceCard(
                         text = when {
                             sessionTab?.isConnected == true -> "Open Terminal"
                             cs.state == CodespaceState.SHUTDOWN -> "Wake & Connect"
-                            cs.state == CodespaceState.STARTING -> "Connect When Ready"
+                            cs.state == CodespaceState.STARTING -> "Connect (${cs.rawState})"
                             else -> "Open Terminal"
                         },
                         maxLines = 1,
@@ -498,7 +497,7 @@ private fun CodespaceCard(
                     }
                 }
 
-                if (cs.state == CodespaceState.AVAILABLE) {
+                if (cs.state == CodespaceState.AVAILABLE || cs.state == CodespaceState.STARTING) {
                     OutlinedButton(
                         onClick = onStop,
                         contentPadding = PaddingValues(horizontal = 10.dp),

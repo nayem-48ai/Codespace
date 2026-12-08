@@ -36,6 +36,10 @@ object CodespacePersistenceTemplates {
                 content = buildPersistConfig(isPrivateRepo)
             ),
             RepoTemplateFile(
+                path = ".devcontainer/setup-ssh.sh",
+                content = SETUP_SSH_SH
+            ),
+            RepoTemplateFile(
                 path = ".devcontainer/post-start.sh",
                 content = POST_START_SH
             ),
@@ -154,16 +158,44 @@ RUN apt-get update && \
 raw-secrets/
 """
 
+    private const val SETUP_SSH_SH = """#!/usr/bin/env bash
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "${'$'}{BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${'$'}SCRIPT_DIR/.." && pwd)"
+PERSIST_SSH="${'$'}REPO_ROOT/.persist/home/.ssh"
+
+mkdir -p "${'$'}HOME/.ssh"
+chmod 700 "${'$'}HOME/.ssh" 2>/dev/null || true
+
+if [ -f "${'$'}PERSIST_SSH/authorized_keys" ] && [ -s "${'$'}PERSIST_SSH/authorized_keys" ]; then
+  touch "${'$'}HOME/.ssh/authorized_keys"
+  while IFS= read -r keyline || [ -n "${'$'}keyline" ]; do
+    [ -n "${'$'}keyline" ] || continue
+    grep -Fqx "${'$'}keyline" "${'$'}HOME/.ssh/authorized_keys" 2>/dev/null || printf '%s\n' "${'$'}keyline" >> "${'$'}HOME/.ssh/authorized_keys"
+  done < "${'$'}PERSIST_SSH/authorized_keys"
+fi
+
+[ -f "${'$'}HOME/.ssh/authorized_keys" ] && chmod 600 "${'$'}HOME/.ssh/authorized_keys" 2>/dev/null || true
+
+if command -v sshd >/dev/null 2>&1 || [ -x /usr/sbin/sshd ]; then
+  if ! pgrep -x sshd >/dev/null 2>&1; then
+    mkdir -p /var/run/sshd 2>/dev/null || sudo mkdir -p /var/run/sshd 2>/dev/null || true
+    /usr/sbin/sshd 2>/dev/null || sudo /usr/sbin/sshd 2>/dev/null || service ssh start 2>/dev/null || sudo service ssh start 2>/dev/null || true
+  fi
+fi
+"""
+
     private const val POST_START_SH = """#!/usr/bin/env bash
-set -euo pipefail
+set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${'$'}{BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${'$'}SCRIPT_DIR/.." && pwd)"
 
 chmod +x "${'$'}SCRIPT_DIR"/*.sh 2>/dev/null || true
 
-# 1. Restore persisted state atomically on startup (ensures SSH & sshd are ready first)
-bash "${'$'}SCRIPT_DIR/restore.sh" --startup || true
+# 1. Start SSH daemon & authorized_keys immediately (<100ms, never blocks container readiness)
+bash "${'$'}SCRIPT_DIR/setup-ssh.sh" >/dev/null 2>&1 || true
 
 # 2. Wire interactive shell exit, PROMPT_COMMAND & CLI aliases idempotently
 HOOK_MARKER="# >>> codespace-persist >>>"
@@ -184,7 +216,10 @@ for rc_file in "${'$'}HOME/.bashrc" "${'$'}HOME/.profile"; do
   fi
 done
 
-# 3. Ensure single periodic background auto-backup daemon is running
+# 3. Restore persisted state detached in background so slow restores/network never block SSH
+nohup bash "${'$'}SCRIPT_DIR/restore.sh" --startup </dev/null >/tmp/persist-boot.log 2>&1 &
+
+# 4. Ensure single periodic background auto-backup daemon is running
 PID_FILE="/tmp/codespace-persist-daemon.pid"
 if [ -f "${'$'}PID_FILE" ]; then
   OLD_PID="${'$'}(cat "${'$'}PID_FILE" 2>/dev/null || true)"
@@ -193,7 +228,7 @@ if [ -f "${'$'}PID_FILE" ]; then
   fi
 fi
 
-nohup bash "${'$'}SCRIPT_DIR/auto-backup-loop.sh" >/tmp/codespace-persist-daemon.log 2>&1 &
+nohup bash "${'$'}SCRIPT_DIR/auto-backup-loop.sh" </dev/null >/tmp/codespace-persist-daemon.log 2>&1 &
 echo "${'$'}!" > "${'$'}PID_FILE"
 """
 
@@ -528,9 +563,16 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     git -c user.name="Codespace Persist" -c user.email="persist@codespace.local" commit -m "chore(persist): sync snapshot (${'$'}REASON)" --no-verify >/dev/null 2>&1 || true
   fi
   if git remote get-url origin >/dev/null 2>&1; then
-    if ! git push origin HEAD >/dev/null 2>&1; then
-      git pull --rebase --autostash origin "$(git rev-parse --abbrev-ref HEAD)" >/dev/null 2>&1 || true
-      git push origin HEAD >/dev/null 2>&1 || log "Offline or push deferred; local .persist snapshot safely preserved."
+    run_git_net() {
+      if command -v timeout >/dev/null 2>&1; then
+        timeout 25 git "${'$'}@" >/dev/null 2>&1
+      else
+        git "${'$'}@" >/dev/null 2>&1
+      fi
+    }
+    if ! run_git_net push origin HEAD; then
+      run_git_net pull --rebase --autostash origin "$(git rev-parse --abbrev-ref HEAD)" || true
+      run_git_net push origin HEAD || log "Offline or push deferred; local .persist snapshot safely preserved."
     fi
   fi
 fi
@@ -560,23 +602,7 @@ PERSIST_DIR="${'$'}REPO_ROOT/.persist"
 PERSIST_HOME="${'$'}PERSIST_DIR/home"
 
 # 0. Immediately restore SSH authorized_keys & start sshd so Android SSH tunnel never hangs
-mkdir -p "${'$'}HOME/.ssh"
-chmod 700 "${'$'}HOME/.ssh"
-if [ -f "${'$'}PERSIST_HOME/.ssh/authorized_keys" ] && [ -s "${'$'}PERSIST_HOME/.ssh/authorized_keys" ]; then
-  touch "${'$'}HOME/.ssh/authorized_keys"
-  while IFS= read -r keyline || [ -n "${'$'}keyline" ]; do
-    [ -n "${'$'}keyline" ] || continue
-    grep -Fqx "${'$'}keyline" "${'$'}HOME/.ssh/authorized_keys" 2>/dev/null || printf '%s\n' "${'$'}keyline" >> "${'$'}HOME/.ssh/authorized_keys"
-  done < "${'$'}PERSIST_HOME/.ssh/authorized_keys"
-fi
-[ -f "${'$'}HOME/.ssh/authorized_keys" ] && chmod 600 "${'$'}HOME/.ssh/authorized_keys" || true
-
-if command -v sshd >/dev/null 2>&1 || [ -x /usr/sbin/sshd ]; then
-  if ! pgrep -x sshd >/dev/null 2>&1; then
-    mkdir -p /var/run/sshd 2>/dev/null || sudo mkdir -p /var/run/sshd 2>/dev/null || true
-    /usr/sbin/sshd 2>/dev/null || sudo /usr/sbin/sshd 2>/dev/null || service ssh start 2>/dev/null || sudo service ssh start 2>/dev/null || true
-  fi
-fi
+bash "${'$'}SCRIPT_DIR/setup-ssh.sh" >/dev/null 2>&1 || true
 
 if [ ! -d "${'$'}PERSIST_HOME" ] && [ ! -f "${'$'}PERSIST_DIR/core.tar.gz" ]; then
   log "No backup found yet in ${'$'}PERSIST_DIR (skipping)."

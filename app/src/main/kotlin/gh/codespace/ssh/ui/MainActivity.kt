@@ -149,24 +149,20 @@ class MainActivity : ComponentActivity() {
                                 containerColor = MaterialTheme.colorScheme.background,
                                 snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                                 topBar = {
-                                    if (!isTerminalFullScreen) {
+                                    if (currentTab == 0) {
                                         TopAppBar(
                                             title = {
-                                                val activeRepo = uiState.activeSession?.repoShortName
                                                 val handle = uiState.auth.user?.login
                                                 Row(
                                                     verticalAlignment = Alignment.CenterVertically,
                                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                                 ) {
                                                     Text(
-                                                        text = when (currentTab) {
-                                                            0 -> "Codespaces"
-                                                            else -> if (activeRepo != null) "Files • $activeRepo" else "Files (SFTP)"
-                                                        },
+                                                        text = "Codespaces",
                                                         maxLines = 1,
                                                         overflow = TextOverflow.Ellipsis
                                                     )
-                                                    if (currentTab == 0 && !handle.isNullOrBlank()) {
+                                                    if (!handle.isNullOrBlank()) {
                                                         Text(
                                                             text = "@$handle",
                                                             fontFamily = MonoFontFamily,
@@ -178,39 +174,37 @@ class MainActivity : ComponentActivity() {
                                                 }
                                             },
                                             actions = {
-                                                if (currentTab == 0) {
-                                                    IconButton(
-                                                        onClick = { viewModel.refreshCodespaces() },
-                                                        enabled = !uiState.isLoadingCodespaces,
-                                                        modifier = Modifier
-                                                            .minimumInteractiveComponentSize()
-                                                            .testTag("refresh_codespaces_button")
-                                                    ) {
-                                                        if (uiState.isLoadingCodespaces) {
-                                                            CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                                                        } else {
-                                                            Icon(Icons.Filled.Refresh, contentDescription = "Refresh codespaces")
-                                                        }
+                                                IconButton(
+                                                    onClick = { viewModel.refreshCodespaces() },
+                                                    enabled = !uiState.isLoadingCodespaces,
+                                                    modifier = Modifier
+                                                        .minimumInteractiveComponentSize()
+                                                        .testTag("refresh_codespaces_button")
+                                                ) {
+                                                    if (uiState.isLoadingCodespaces) {
+                                                        CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                                                    } else {
+                                                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh codespaces")
                                                     }
-                                                    IconButton(
-                                                        onClick = {
-                                                            viewModel.loadRepositoriesForCreation()
-                                                            showCreateDialog = true
-                                                        },
-                                                        modifier = Modifier
-                                                            .minimumInteractiveComponentSize()
-                                                            .testTag("create_codespace_button")
-                                                    ) {
-                                                        Icon(Icons.Filled.Add, contentDescription = "Create new codespace")
-                                                    }
-                                                    IconButton(
-                                                        onClick = { showAccountSheet = true },
-                                                        modifier = Modifier
-                                                            .minimumInteractiveComponentSize()
-                                                            .testTag("account_info_button")
-                                                    ) {
-                                                        Icon(Icons.Filled.Info, contentDescription = "Account and runtime status")
-                                                    }
+                                                }
+                                                IconButton(
+                                                    onClick = {
+                                                        viewModel.loadRepositoriesForCreation()
+                                                        showCreateDialog = true
+                                                    },
+                                                    modifier = Modifier
+                                                        .minimumInteractiveComponentSize()
+                                                        .testTag("create_codespace_button")
+                                                ) {
+                                                    Icon(Icons.Filled.Add, contentDescription = "Create new codespace")
+                                                }
+                                                IconButton(
+                                                    onClick = { showAccountSheet = true },
+                                                    modifier = Modifier
+                                                        .minimumInteractiveComponentSize()
+                                                        .testTag("account_info_button")
+                                                ) {
+                                                    Icon(Icons.Filled.Info, contentDescription = "Account and runtime status")
                                                 }
                                             },
                                             colors = TopAppBarDefaults.topAppBarColors(

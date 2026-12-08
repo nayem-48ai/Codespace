@@ -13,7 +13,7 @@ enum class CodespaceState(val label: String) {
     companion object {
         fun fromApi(raw: String?): CodespaceState = when (raw?.lowercase()) {
             "available" -> AVAILABLE
-            "starting", "queued", "provisioning", "awaiting", "creating" -> STARTING
+            "starting", "queued", "provisioning", "awaiting", "creating", "updating" -> STARTING
             "shutdown" -> SHUTDOWN
             "stopping" -> STOPPING
             "rebuilding" -> REBUILDING
@@ -56,7 +56,8 @@ data class CodespaceInfo(
     val webUrl: String,
     val idleTimeoutMinutes: Int,
     val lastUsedAt: String,
-    val repoPrivate: Boolean = true
+    val repoPrivate: Boolean = true,
+    val rawState: String = state.label
 ) {
     val repoShortName: String
         get() = repoFullName.substringAfterLast('/').ifBlank { name }
