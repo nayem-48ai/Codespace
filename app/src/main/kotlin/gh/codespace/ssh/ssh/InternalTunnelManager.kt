@@ -19,6 +19,7 @@ class GhStdioJschProxy(
     private val onStderrLine: (String) -> Unit = {}
 ) : Proxy {
 
+    @Volatile
     private var process: Process? = null
     private val stderrTail = Collections.synchronizedList(mutableListOf<String>())
 
@@ -41,7 +42,7 @@ class GhStdioJschProxy(
                     while (true) {
                         val line = reader.readLine() ?: break
                         synchronized(stderrTail) {
-                            if (stderrTail.size >= 30) stderrTail.removeAt(0)
+                            if (stderrTail.size >= 40) stderrTail.removeAt(0)
                             stderrTail.add(line)
                         }
                         onStderrLine(line)
@@ -53,6 +54,17 @@ class GhStdioJschProxy(
             isDaemon = true
             start()
         }
+
+        // Brief check so immediate startup failures surface clearly instead of opaque EOF
+        Thread.sleep(80)
+        if (!proc.isAlive) {
+            val code = runCatching { proc.exitValue() }.getOrDefault(-1)
+            val err = recentStderr()
+            throw IllegalStateException(
+                if (err.isNotBlank()) "gh tunnel exited ($code): $err"
+                else "gh codespace ssh --stdio exited immediately with code $code"
+            )
+        }
     }
 
     override fun getInputStream(): InputStream? = process?.inputStream
@@ -61,14 +73,24 @@ class GhStdioJschProxy(
 
     override fun getSocket(): Socket? = null
 
+    fun isAlive(): Boolean = process?.isAlive == true
+
+    fun exitCodeOrNull(): Int? {
+        val proc = process ?: return null
+        return if (proc.isAlive) null else runCatching { proc.exitValue() }.getOrNull()
+    }
+
     override fun close() {
-        runCatching { process?.destroy() }
+        val proc = process ?: return
+        process = null
+        runCatching { proc.outputStream?.close() }
+        runCatching { proc.inputStream?.close() }
+        runCatching { proc.destroy() }
         runCatching {
-            if (process?.isAlive == true) {
-                process?.destroyForcibly()
+            if (!proc.waitFor(250, TimeUnit.MILLISECONDS) && proc.isAlive) {
+                proc.destroyForcibly()
             }
         }
-        process = null
     }
 
     fun recentStderr(): String = synchronized(stderrTail) {

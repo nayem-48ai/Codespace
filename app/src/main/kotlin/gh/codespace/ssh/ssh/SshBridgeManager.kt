@@ -20,12 +20,45 @@ import java.io.InputStreamReader
 import java.io.OutputStream
 import java.util.Properties
 import java.util.Vector
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+data class ShellCloseInfo(
+    val exitCode: Int,
+    val reason: String?,
+    val sessionStillConnected: Boolean
+)
 
 class SshBridgeManager {
 
+    @Volatile
     private var session: Session? = null
+
+    @Volatile
+    private var activeStdioProxy: GhStdioJschProxy? = null
+
+    @Volatile
     private var shellChannel: ChannelShell? = null
+
+    @Volatile
     private var shellOut: OutputStream? = null
+
+    @Volatile
+    private var activeIntentionalClose: AtomicBoolean? = null
+
+    @Volatile
+    private var lastKeepAliveFailure: String? = null
+
+    private var lastPtyCols = -1
+    private var lastPtyRows = -1
+    private var lastPtyWidthPx = -1
+    private var lastPtyHeightPx = -1
+
+    private val ptyWriteLock = Any()
+    private val ptyExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "CodespacePtyIo").apply { isDaemon = true }
+    }
 
     val isConnected: Boolean
         get() = session?.isConnected == true
@@ -36,7 +69,7 @@ class SshBridgeManager {
     suspend fun connect(profile: SshProfile): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             disconnectSync()
-            val jsch = JSch()
+            val jsch = createConfiguredJsch()
             if (profile.privateKeyPem.isNotBlank()) {
                 val keyBytes = profile.privateKeyPem.toByteArray(Charsets.UTF_8)
                 val passBytes = if (profile.passphrase.isNotEmpty()) {
@@ -56,15 +89,12 @@ class SshBridgeManager {
             if (profile.password.isNotEmpty()) {
                 newSession.setPassword(profile.password)
             }
-            val config = Properties().apply {
-                put("StrictHostKeyChecking", "no")
-                put("PreferredAuthentications", "publickey,keyboard-interactive,password")
-                put("ServerAliveInterval", "30")
-                put("ServerAliveCountMax", "6")
-            }
-            newSession.setConfig(config)
-            newSession.connect(15_000)
+            configureSessionKeepAlive(newSession)
+            newSession.connect(20_000)
+            newSession.timeout = 0
             session = newSession
+            lastKeepAliveFailure = null
+            startKeepAliveLoop(newSession, null)
             "${profile.username}@${profile.host}:${profile.port}"
         }
     }
@@ -76,6 +106,53 @@ class SshBridgeManager {
         JSch.setConfig("ssh-ed448", "com.jcraft.jsch.bc.SignatureEd448")
         JSch.setConfig("xdh", "com.jcraft.jsch.bc.XDH")
         return JSch()
+    }
+
+    private fun configureSessionKeepAlive(newSession: Session) {
+        val config = Properties().apply {
+            put("StrictHostKeyChecking", "no")
+            put("PreferredAuthentications", "publickey,keyboard-interactive,password")
+            put("TCPKeepAlive", "yes")
+            put("compression.s2c", "none")
+            put("compression.c2s", "none")
+        }
+        newSession.setConfig(config)
+        newSession.setServerAliveInterval(15_000)
+        newSession.setServerAliveCountMax(6)
+    }
+
+    private fun startKeepAliveLoop(targetSession: Session, stdioProxy: GhStdioJschProxy?) {
+        Thread {
+            var consecutiveFailures = 0
+            while (session === targetSession && targetSession.isConnected) {
+                try {
+                    Thread.sleep(15_000)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                if (session !== targetSession || !targetSession.isConnected) break
+                if (stdioProxy != null && !stdioProxy.isAlive()) {
+                    val exit = stdioProxy.exitCodeOrNull()
+                    val err = stdioProxy.recentStderr()
+                    lastKeepAliveFailure = "gh tunnel stopped (code ${exit ?: -1})${if (err.isNotBlank()) ": $err" else ""}"
+                    break
+                }
+                try {
+                    targetSession.sendKeepAliveMsg()
+                    consecutiveFailures = 0
+                } catch (e: Exception) {
+                    consecutiveFailures++
+                    lastKeepAliveFailure = e.message ?: e.javaClass.simpleName
+                    if (consecutiveFailures >= 3) {
+                        break
+                    }
+                }
+            }
+        }.apply {
+            name = "CodespaceSshKeepAlive"
+            isDaemon = true
+            start()
+        }
     }
 
     suspend fun connectViaGhStdio(
@@ -98,21 +175,26 @@ class SshBridgeManager {
 
             val newSession = jsch.getSession(username.trim().ifBlank { "codespace" }, codespaceName, 22)
             newSession.setProxy(stdioProxy)
-            val config = Properties().apply {
-                put("StrictHostKeyChecking", "no")
-                put("PreferredAuthentications", "publickey,keyboard-interactive,password")
-                put("ServerAliveInterval", "25")
-                put("ServerAliveCountMax", "6")
-            }
-            newSession.setConfig(config)
+            configureSessionKeepAlive(newSession)
             try {
                 newSession.connect(30_000)
+                // Clear connect socket/read timeout after handshake so idle PTY sessions never hit 30s timeout
+                newSession.timeout = 0
             } catch (e: Exception) {
+                stdioProxy.close()
                 val stderr = stdioProxy.recentStderr()
-                val detail = if (stderr.isNotBlank()) "${e.message} ($stderr)" else (e.message ?: "Tunnel handshake failed")
+                val exit = stdioProxy.exitCodeOrNull()
+                val detail = buildString {
+                    append(e.message ?: "Tunnel handshake failed")
+                    if (exit != null) append(" [gh exit $exit]")
+                    if (stderr.isNotBlank()) append(" ($stderr)")
+                }
                 throw IllegalStateException(detail, e)
             }
+            activeStdioProxy = stdioProxy
             session = newSession
+            lastKeepAliveFailure = null
+            startKeepAliveLoop(newSession, stdioProxy)
             "${newSession.userName}@$codespaceName"
         }
     }
@@ -120,39 +202,128 @@ class SshBridgeManager {
     suspend fun startPtyShell(
         cols: Int,
         rows: Int,
+        widthPx: Int = 0,
+        heightPx: Int = 0,
         onBytesReceived: (ByteArray, Int) -> Unit,
-        onClosed: (Int) -> Unit
+        onClosed: (ShellCloseInfo) -> Unit
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             closeShellSync()
             val activeSession = requireSession()
+            val safeCols = cols.coerceIn(20, 260)
+            val safeRows = rows.coerceIn(8, 140)
+            val safeW = widthPx.coerceAtLeast(0)
+            val safeH = heightPx.coerceAtLeast(0)
+
             val channel = activeSession.openChannel("shell") as ChannelShell
             channel.setPty(true)
-            channel.setPtyType("xterm-256color", cols.coerceAtLeast(20), rows.coerceAtLeast(8), 0, 0)
+            channel.setPtyType("xterm-256color", safeCols, safeRows, safeW, safeH)
             channel.setEnv("TERM", "xterm-256color")
             channel.setEnv("COLORTERM", "truecolor")
 
             val input: InputStream = channel.inputStream
+            val errInput: InputStream? = runCatching { channel.extInputStream }.getOrNull()
             val output: OutputStream = channel.outputStream
-            channel.connect(10_000)
+            channel.connect(12_000)
 
-            shellChannel = channel
-            shellOut = output
+            val intentionalClose = AtomicBoolean(false)
+            synchronized(ptyWriteLock) {
+                activeIntentionalClose = intentionalClose
+                shellChannel = channel
+                shellOut = output
+                lastPtyCols = safeCols
+                lastPtyRows = safeRows
+                lastPtyWidthPx = safeW
+                lastPtyHeightPx = safeH
+            }
+
+            val stderrBuf = StringBuilder()
+            if (errInput != null) {
+                Thread {
+                    val errBytes = ByteArray(2048)
+                    runCatching {
+                        while (true) {
+                            val n = errInput.read(errBytes)
+                            if (n <= 0) break
+                            val text = String(errBytes, 0, n, Charsets.UTF_8)
+                            synchronized(stderrBuf) {
+                                if (stderrBuf.length < 1024) {
+                                    stderrBuf.append(text)
+                                }
+                            }
+                        }
+                    }
+                }.apply {
+                    name = "CodespacePtyStderr"
+                    isDaemon = true
+                    start()
+                }
+            }
 
             Thread {
-                val buf = ByteArray(8192)
+                val buf = ByteArray(16_384)
+                var streamError: Throwable? = null
                 try {
-                    while (channel.isConnected) {
+                    while (true) {
                         val read = input.read(buf)
                         if (read == -1) break
                         if (read > 0) {
                             onBytesReceived(buf.copyOf(read), read)
                         }
                     }
-                } catch (_: Exception) {
+                } catch (e: Throwable) {
+                    streamError = e
                 } finally {
-                    val code = runCatching { channel.exitStatus }.getOrDefault(0)
-                    onClosed(code)
+                    if (!intentionalClose.get()) {
+                        // Allow JSch up to ~400ms to process the SSH exit-status packet after EOF
+                        var waitMs = 0
+                        while (!channel.isClosed && activeSession.isConnected && waitMs < 400) {
+                            runCatching { Thread.sleep(20) }
+                            waitMs += 20
+                        }
+
+                        val rawCode = runCatching { channel.exitStatus }.getOrDefault(-1)
+                        val proxy = activeStdioProxy
+                        val proxyExit = proxy?.exitCodeOrNull()
+                        val proxyStderr = proxy?.recentStderr().orEmpty()
+                        val channelStderr = synchronized(stderrBuf) { stderrBuf.toString().trim() }
+                        val sessionAlive = activeSession.isConnected
+
+                        synchronized(ptyWriteLock) {
+                            if (shellChannel === channel) {
+                                shellOut = null
+                                shellChannel = null
+                                activeIntentionalClose = null
+                            }
+                        }
+                        runCatching { channel.disconnect() }
+
+                        val reason = when {
+                            proxyExit != null -> buildString {
+                                append("gh tunnel exited (code $proxyExit)")
+                                if (proxyStderr.isNotBlank()) append(": $proxyStderr")
+                            }
+                            !sessionAlive -> buildString {
+                                append("SSH session disconnected")
+                                val ka = lastKeepAliveFailure
+                                if (!ka.isNullOrBlank()) append(" ($ka)")
+                                else if (proxyStderr.isNotBlank()) append(" ($proxyStderr)")
+                                else if (streamError?.message != null) append(" (${streamError.message})")
+                            }
+                            streamError != null -> "${streamError.javaClass.simpleName}: ${streamError.message ?: "PTY stream closed"}"
+                            channelStderr.isNotBlank() && rawCode != 0 -> channelStderr
+                            rawCode == -1 -> "Remote PTY closed without exit status (network drop or remote idle timeout)"
+                            else -> null
+                        }
+
+                        onClosed(
+                            ShellCloseInfo(
+                                exitCode = rawCode,
+                                reason = reason,
+                                sessionStillConnected = sessionAlive
+                            )
+                        )
+                    }
                 }
             }.apply {
                 name = "CodespacePtyReader"
@@ -163,11 +334,61 @@ class SshBridgeManager {
         }
     }
 
-    suspend fun writeToShell(bytes: ByteArray) = withContext(Dispatchers.IO) {
-        val out = shellOut ?: return@withContext
+    fun enqueueShellBytes(bytes: ByteArray) {
+        if (bytes.isEmpty()) return
+        val copy = bytes.copyOf()
         runCatching {
-            out.write(bytes)
-            out.flush()
+            ptyExecutor.execute {
+                writeToShellSync(copy)
+            }
+        }
+    }
+
+    suspend fun writeToShell(bytes: ByteArray) = withContext(Dispatchers.IO) {
+        writeToShellSync(bytes)
+    }
+
+    private fun writeToShellSync(bytes: ByteArray) {
+        synchronized(ptyWriteLock) {
+            val out = shellOut ?: return
+            val ch = shellChannel ?: return
+            if (!ch.isConnected) return
+            runCatching {
+                out.write(bytes)
+                out.flush()
+            }
+        }
+    }
+
+    fun enqueueResizeShell(
+        cols: Int,
+        rows: Int,
+        widthPx: Int = 0,
+        heightPx: Int = 0
+    ) {
+        val safeCols = cols.coerceIn(20, 260)
+        val safeRows = rows.coerceIn(8, 140)
+        val safeW = widthPx.coerceAtLeast(0)
+        val safeH = heightPx.coerceAtLeast(0)
+        runCatching {
+            ptyExecutor.execute {
+                synchronized(ptyWriteLock) {
+                    val ch = shellChannel ?: return@synchronized
+                    if (!ch.isConnected) return@synchronized
+                    if (safeCols == lastPtyCols && safeRows == lastPtyRows &&
+                        safeW == lastPtyWidthPx && safeH == lastPtyHeightPx
+                    ) {
+                        return@synchronized
+                    }
+                    lastPtyCols = safeCols
+                    lastPtyRows = safeRows
+                    lastPtyWidthPx = safeW
+                    lastPtyHeightPx = safeH
+                    runCatching {
+                        ch.setPtySize(safeCols, safeRows, safeW, safeH)
+                    }
+                }
+            }
         }
     }
 
@@ -177,17 +398,7 @@ class SshBridgeManager {
         widthPx: Int = 0,
         heightPx: Int = 0
     ) = withContext(Dispatchers.IO) {
-        val ch = shellChannel ?: return@withContext
-        if (ch.isConnected) {
-            runCatching {
-                ch.setPtySize(
-                    cols.coerceAtLeast(20),
-                    rows.coerceAtLeast(8),
-                    widthPx.coerceAtLeast(0),
-                    heightPx.coerceAtLeast(0)
-                )
-            }
-        }
+        enqueueResizeShell(cols, rows, widthPx, heightPx)
     }
 
     suspend fun closeShell() = withContext(Dispatchers.IO) {
@@ -195,10 +406,18 @@ class SshBridgeManager {
     }
 
     private fun closeShellSync() {
-        runCatching { shellOut?.close() }
-        runCatching { shellChannel?.disconnect() }
-        shellOut = null
-        shellChannel = null
+        synchronized(ptyWriteLock) {
+            activeIntentionalClose?.set(true)
+            activeIntentionalClose = null
+            runCatching { shellOut?.close() }
+            runCatching { shellChannel?.disconnect() }
+            shellOut = null
+            shellChannel = null
+            lastPtyCols = -1
+            lastPtyRows = -1
+            lastPtyWidthPx = -1
+            lastPtyHeightPx = -1
+        }
     }
 
     suspend fun disconnect() = withContext(Dispatchers.IO) {
@@ -207,8 +426,12 @@ class SshBridgeManager {
 
     private fun disconnectSync() {
         closeShellSync()
-        runCatching { session?.disconnect() }
+        val s = session
         session = null
+        runCatching { s?.disconnect() }
+        val p = activeStdioProxy
+        activeStdioProxy = null
+        runCatching { p?.close() }
     }
 
     suspend fun listDirectory(remotePath: String): Result<List<RemoteEntry>> = withContext(Dispatchers.IO) {

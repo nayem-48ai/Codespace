@@ -27,6 +27,7 @@ import gh.codespace.ssh.network.ApiResult
 import gh.codespace.ssh.network.DeviceCodeResponse
 import gh.codespace.ssh.network.GitHubCodespacesClient
 import gh.codespace.ssh.network.TokenPollResult
+import gh.codespace.ssh.ssh.CodespaceKeepAliveService
 import gh.codespace.ssh.ssh.InternalTunnelManager
 import gh.codespace.ssh.ssh.SshBridgeManager
 import gh.codespace.ssh.ssh.TerminalEmulator
@@ -112,6 +113,9 @@ private class ManagedSession(
     var remoteWorkspacePath: String = "/workspaces/${codespace.repoShortName}"
     var currentRemotePath: String = remoteWorkspacePath
     var remoteEntries: List<RemoteEntry> = emptyList()
+    var ptyWidthPx: Int = 0
+    var ptyHeightPx: Int = 0
+    var shellGeneration: Long = 0L
     var isConnected: Boolean = false
     var isConnecting: Boolean = false
     var isPtyRunning: Boolean = false
@@ -163,6 +167,7 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         devicePollJob?.cancel()
         val list = sessions.values.toList()
         sessions.clear()
+        CodespaceKeepAliveService.sync(appContext, 0, "")
         list.forEach { session ->
             kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
                 session.sshBridge.disconnect()
@@ -446,6 +451,7 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         val existing = sessions.values.toList()
         sessions.clear()
         synchronized(sessionOrder) { sessionOrder.clear() }
+        CodespaceKeepAliveService.sync(appContext, 0, "")
         viewModelScope.launch {
             existing.forEach { it.sshBridge.disconnect() }
         }
@@ -571,12 +577,16 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
     // Zero-Manual Multi-Codespace Tunnel + PTY Session Manager
     // -------------------------------------------------------------------------
 
-    fun connectToCodespace(codespace: CodespaceInfo, onReadyForTerminal: () -> Unit = {}) {
+    fun connectToCodespace(
+        codespace: CodespaceInfo,
+        forceReconnect: Boolean = false,
+        onReadyForTerminal: () -> Unit = {}
+    ) {
         val token = _uiState.value.auth.token
         if (token.isBlank()) return
 
         val existing = sessions[codespace.name]
-        if (existing != null && (existing.isConnected || existing.isConnecting)) {
+        if (!forceReconnect && existing != null && (existing.isConnected || existing.isConnecting)) {
             switchActiveSession(codespace.name)
             onReadyForTerminal()
             return
@@ -591,6 +601,12 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
             }
         }
 
+        if (forceReconnect) {
+            session.isPtyRunning = false
+            session.isConnected = false
+            session.shellGeneration++
+        }
+
         session.codespace = codespace
         session.isConnecting = true
         session.statusDetail = "Checking status..."
@@ -599,6 +615,9 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
 
         viewModelScope.launch {
             try {
+                if (forceReconnect) {
+                    session.sshBridge.disconnect()
+                }
                 // 1. Ensure Codespace is Available (wake automatically if stopped)
                 var current = when (val getRes = GitHubCodespacesClient.getCodespace(token, codespace.name)) {
                     is ApiResult.Success -> getRes.data
@@ -748,6 +767,12 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
         _uiState.update { it.copy(sessionTabs = tabs) }
+
+        val activeConnected = tabs.filter { it.isConnected || it.isConnecting }
+        val activeLabel = tabs.firstOrNull { it.codespaceName == _uiState.value.activeSessionName }?.repoShortName
+            ?: activeConnected.firstOrNull()?.repoShortName
+            ?: "Codespace"
+        CodespaceKeepAliveService.sync(appContext, activeConnected.size, activeLabel)
     }
 
     // -------------------------------------------------------------------------
@@ -757,34 +782,70 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
     fun startPtyShellForActive() {
         val name = _uiState.value.activeSessionName ?: return
         val session = sessions[name] ?: return
+        if (session.isConnecting) return
+
         viewModelScope.launch {
-            startPtyForSession(session)
+            if (session.sshBridge.isConnected) {
+                session.isPtyRunning = false
+                session.shellGeneration++
+                session.statusDetail = "Restarting shell..."
+                publishSessionTabs()
+                session.sshBridge.closeShell()
+                session.emulator.feedLocalText("\r\n\u001b[90m[Restarting shell...]\u001b[0m\r\n")
+                if (_uiState.value.activeSessionName == session.codespace.name) {
+                    _terminalSnapshot.value = session.emulator.snapshot()
+                }
+                startPtyForSession(session)
+            } else {
+                session.emulator.feedLocalText("\r\n\u001b[90m[Reconnecting SSH tunnel & starting fresh shell...]\u001b[0m\r\n")
+                if (_uiState.value.activeSessionName == session.codespace.name) {
+                    _terminalSnapshot.value = session.emulator.snapshot()
+                }
+                connectToCodespace(session.codespace, forceReconnect = true)
+            }
         }
     }
 
     private suspend fun startPtyForSession(session: ManagedSession) {
+        val generation = ++session.shellGeneration
         session.emulator.onReply = { reply ->
-            if (session.isPtyRunning) {
-                viewModelScope.launch {
-                    session.sshBridge.writeToShell(reply)
-                }
+            if (session.isPtyRunning && session.shellGeneration == generation) {
+                session.sshBridge.enqueueShellBytes(reply)
             }
         }
         val currentSnap = session.emulator.snapshot()
         val res = session.sshBridge.startPtyShell(
             cols = currentSnap.cols,
             rows = currentSnap.rows,
+            widthPx = session.ptyWidthPx,
+            heightPx = session.ptyHeightPx,
             onBytesReceived = { bytes, len ->
+                if (session.shellGeneration != generation) return@startPtyShell
                 session.emulator.feed(bytes, len)
                 if (_uiState.value.activeSessionName == session.codespace.name) {
                     _terminalSnapshot.value = session.emulator.snapshot()
                 }
             },
-            onClosed = { exitCode ->
+            onClosed = { closeInfo ->
+                if (session.shellGeneration != generation) return@startPtyShell
                 session.isPtyRunning = false
-                session.statusDetail = if (session.sshBridge.isConnected) "Shell exited ($exitCode)" else "Disconnected"
-                session.isConnected = session.sshBridge.isConnected
-                session.emulator.feed("\r\n\u001b[33m[Shell exited with code $exitCode]\u001b[0m\r\n".toByteArray(Charsets.UTF_8))
+                session.isConnected = closeInfo.sessionStillConnected
+                session.statusDetail = when {
+                    !closeInfo.sessionStillConnected -> "Disconnected"
+                    closeInfo.exitCode == 0 -> "Shell exited (0)"
+                    else -> "Shell exited (${closeInfo.exitCode})"
+                }
+                val notice = buildString {
+                    append("\r\n\u001b[33m[Shell exited (code ${closeInfo.exitCode})]\u001b[0m")
+                    if (!closeInfo.reason.isNullOrBlank()) {
+                        append("\r\n\u001b[31mReason: ${closeInfo.reason}\u001b[0m")
+                    }
+                    append("\r\n")
+                }
+                if (!closeInfo.reason.isNullOrBlank()) {
+                    appendDiag("[${session.codespace.repoShortName}] ${closeInfo.reason}")
+                }
+                session.emulator.feedLocalText(notice)
                 if (_uiState.value.activeSessionName == session.codespace.name) {
                     _terminalSnapshot.value = session.emulator.snapshot()
                 }
@@ -794,23 +855,29 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
 
         res.onSuccess {
             session.isPtyRunning = true
+            session.isConnected = true
             session.statusDetail = "PTY Live (${session.remoteUsername})"
             publishSessionTabs()
         }.onFailure { err ->
             session.isPtyRunning = false
             session.statusDetail = "PTY error"
+            val msg = err.message ?: "Shell launch failed"
+            appendDiag("[${session.codespace.repoShortName}] PTY launch failed: $msg")
+            session.emulator.feedLocalText("\r\n\u001b[31m[Shell launch failed: $msg]\u001b[0m\r\n")
+            if (_uiState.value.activeSessionName == session.codespace.name) {
+                _terminalSnapshot.value = session.emulator.snapshot()
+            }
             publishSessionTabs()
-            _uiState.update { it.copy(errorBanner = "Shell launch failed: ${err.message}") }
+            _uiState.update { it.copy(errorBanner = "Shell launch failed: $msg") }
         }
     }
 
     fun sendPtyBytes(bytes: ByteArray) {
+        if (bytes.isEmpty()) return
         val name = _uiState.value.activeSessionName ?: return
         val session = sessions[name] ?: return
         if (!session.isPtyRunning) return
-        viewModelScope.launch {
-            session.sshBridge.writeToShell(bytes)
-        }
+        session.sshBridge.enqueueShellBytes(bytes)
     }
 
     fun sendPtyText(text: String) {
@@ -827,14 +894,14 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
     ) {
         val name = _uiState.value.activeSessionName ?: return
         val session = sessions[name] ?: return
+        session.ptyWidthPx = widthPx
+        session.ptyHeightPx = heightPx
         val changed = session.emulator.resize(cols, rows)
         if (changed) {
             _terminalSnapshot.value = session.emulator.snapshot()
         }
         if ((changed || forceSync) && session.isPtyRunning) {
-            viewModelScope.launch {
-                session.sshBridge.resizeShell(cols, rows, widthPx, heightPx)
-            }
+            session.sshBridge.enqueueResizeShell(cols, rows, widthPx, heightPx)
         }
     }
 

@@ -66,6 +66,7 @@ import gh.codespace.ssh.ssh.TermCell
 import gh.codespace.ssh.ssh.TerminalEmulator
 import gh.codespace.ssh.ssh.TerminalLineSnapshot
 import gh.codespace.ssh.ssh.TerminalSnapshot
+import gh.codespace.ssh.ui.theme.CodeSurface
 import gh.codespace.ssh.ui.theme.MonoFontFamily
 import kotlinx.coroutines.delay
 import kotlin.math.ceil
@@ -121,10 +122,11 @@ fun TerminalViewport(
     val bgPaint = remember { Paint() }
     val metricPaint = remember { Paint(Paint.ANTI_ALIAS_FLAG).apply { isSubpixelText = true } }
 
-    val termBgColor = MaterialTheme.colorScheme.background
+    val termBgColor = CodeSurface
     val cursorColor = MaterialTheme.colorScheme.primary
     val selectionFillColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.34f)
     val selectionFillArgb = selectionFillColor.toArgb()
+    val scrollbarArgb = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f).toArgb()
     val termBgArgb = termBgColor.toArgb()
     val cursorBgArgb = cursorColor.toArgb()
 
@@ -424,6 +426,28 @@ fun TerminalViewport(
                             }
                         }
                     }
+
+                    // Subtle Termux-style scrollback thumb when scrolled above live bottom
+                    if (!snapshot.isAltScreen && maxScrollRows > 0f && clampedScrollFromBottom > 0.25f) {
+                        val totalLines = allLines.size.coerceAtLeast(targetRows)
+                        val trackHeight = availHeightPx
+                        val thumbHeight = ((targetRows.toFloat() / totalLines.toFloat()) * trackHeight)
+                            .coerceIn(with(density) { 24.dp.toPx() }, trackHeight * 0.7f)
+                        val scrollFrac = 1f - (clampedScrollFromBottom / maxScrollRows).coerceIn(0f, 1f)
+                        val thumbTop = padTopPx + scrollFrac * (trackHeight - thumbHeight)
+                        val thumbWidth = with(density) { 3.dp.toPx() }
+                        val thumbRight = size.width - with(density) { 2.dp.toPx() }
+                        bgPaint.color = scrollbarArgb
+                        nativeCanvas.drawRoundRect(
+                            thumbRight - thumbWidth,
+                            thumbTop,
+                            thumbRight,
+                            thumbTop + thumbHeight,
+                            thumbWidth * 0.5f,
+                            thumbWidth * 0.5f,
+                            bgPaint
+                        )
+                    }
                 }
             }
 
@@ -552,12 +576,13 @@ fun TerminalViewport(
                         TextButton(
                             onClick = {
                                 if (allLines.isNotEmpty()) {
-                                    selection = GridSelection(
-                                        0,
-                                        0,
-                                        allLines.lastIndex,
-                                        (allLines.last().cells.lastIndex).coerceAtLeast(0)
-                                    )
+                                    val lastNonEmptyRow = allLines.indexOfLast { line ->
+                                        line.cells.any { !it.isBlankSpace() }
+                                    }.let { if (it >= 0) it else allLines.lastIndex }
+                                    val lastCol = allLines[lastNonEmptyRow].cells
+                                        .indexOfLast { !it.isBlankSpace() }
+                                        .let { if (it >= 0) it else 0 }
+                                    selection = GridSelection(0, 0, lastNonEmptyRow, lastCol)
                                 }
                             },
                             contentPadding = PaddingValues(horizontal = 10.dp)

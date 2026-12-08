@@ -1,6 +1,5 @@
 package gh.codespace.ssh.ui.screens
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -26,9 +25,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
@@ -64,31 +60,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.isAltPressed
-import androidx.compose.ui.input.key.isCtrlPressed
-import androidx.compose.ui.input.key.isShiftPressed
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import gh.codespace.ssh.ssh.TerminalSnapshot
 import gh.codespace.ssh.ui.theme.AmberGlow
+import gh.codespace.ssh.ui.theme.CodeSurface
 import gh.codespace.ssh.ui.theme.EmeraldMint
 import gh.codespace.ssh.ui.theme.MonoFontFamily
 import gh.codespace.ssh.viewmodel.CodespaceUiState
@@ -104,6 +85,7 @@ fun TerminalScreen(
     onOpenCodespaces: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val density = LocalDensity.current
     var fontSizeSp by remember { mutableFloatStateOf(9.0f) }
     var userAdjustedFont by remember { mutableStateOf(false) }
     var ctrlActive by remember { mutableStateOf(false) }
@@ -111,11 +93,9 @@ fun TerminalScreen(
     var shiftActive by remember { mutableStateOf(false) }
     var showDrawer by remember { mutableStateOf(false) }
     var showSessionMenu by remember { mutableStateOf(false) }
-    var imeField by remember { mutableStateOf(TextFieldValue(" ", TextRange(1))) }
-    var keyboardVisible by remember { mutableStateOf(false) }
+    var terminalInputView by remember { mutableStateOf<TerminalInputView?>(null) }
 
-    val focusRequester = remember { FocusRequester() }
-    val keyboardController = LocalSoftwareKeyboardController.current
+    val isImeVisible = WindowInsets.ime.getBottom(density) > 0
 
     val activeSession = uiState.activeSession
     val isPtyRunning = activeSession?.isPtyRunning == true
@@ -247,6 +227,7 @@ fun TerminalScreen(
             TerminalDrawerContent(
                 uiState = uiState,
                 isPtyRunning = isPtyRunning,
+                isConnecting = isConnecting,
                 fontSizeSp = fontSizeSp,
                 cols = snapshot.cols,
                 onDecreaseFont = {
@@ -292,335 +273,233 @@ fun TerminalScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .background(CodeSurface)
             .windowInsetsPadding(topInsets)
             .windowInsetsPadding(bottomInsets)
     ) {
-        // Minimal 38dp Single-Row Top Bar
-        Surface(
-            color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        // Slim Windows-Terminal-style borderless top strip (36dp)
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(38.dp)
+                .height(36.dp)
+                .background(MaterialTheme.colorScheme.background)
+                .padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(
+            Box(
+                contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .sizeIn(minWidth = 42.dp, minHeight = 36.dp)
+                    .clickable(onClick = onBack)
+                    .testTag("terminal_back_button")
             ) {
-                Box(
-                    contentAlignment = Alignment.Center,
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "Back to Codespaces",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+
+            Box(modifier = Modifier.weight(1f)) {
+                Row(
                     modifier = Modifier
-                        .sizeIn(minWidth = 44.dp, minHeight = 38.dp)
-                        .clickable(onClick = onBack)
-                        .testTag("terminal_back_button")
+                        .height(32.dp)
+                        .clickable {
+                            if (uiState.sessionTabs.isNotEmpty()) showSessionMenu = true
+                            else onOpenCodespaces()
+                        }
+                        .padding(horizontal = 6.dp)
+                        .testTag("terminal_session_pill"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    if (isConnecting) {
+                        CircularProgressIndicator(
+                            strokeWidth = 1.5.dp,
+                            modifier = Modifier.size(10.dp),
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .background(
+                                    color = when {
+                                        isPtyRunning -> EmeraldMint
+                                        activeSession?.isConnected == true -> AmberGlow
+                                        else -> MaterialTheme.colorScheme.error
+                                    },
+                                    shape = CircleShape
+                                )
+                        )
+                    }
+                    Text(
+                        text = when {
+                            activeSession != null && snapshot.windowTitle.isNotBlank() && isPtyRunning ->
+                                "${activeSession.repoShortName} • ${snapshot.windowTitle}"
+                            activeSession != null ->
+                                "${activeSession.remoteUsername}@${activeSession.repoShortName}"
+                            else -> "Select Codespace"
+                        },
+                        fontFamily = MonoFontFamily,
+                        fontSize = 11.5.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
                     Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "Back to Codespaces",
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(18.dp)
+                        imageVector = Icons.Filled.KeyboardArrowDown,
+                        contentDescription = "Switch terminal session",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(14.dp)
                     )
                 }
 
-                Box(modifier = Modifier.weight(1f)) {
-                    Surface(
-                        onClick = {
-                            if (uiState.sessionTabs.isNotEmpty()) showSessionMenu = true
-                            else onOpenCodespaces()
-                        },
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        shape = RoundedCornerShape(6.dp),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                        modifier = Modifier
-                            .height(28.dp)
-                            .testTag("terminal_session_pill")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            when {
-                                isConnecting -> CircularProgressIndicator(
-                                    strokeWidth = 1.5.dp,
-                                    modifier = Modifier.size(10.dp),
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                                else -> Box(
-                                    modifier = Modifier
-                                        .size(7.dp)
-                                        .background(
-                                            color = when {
-                                                isPtyRunning -> EmeraldMint
-                                                activeSession?.isConnected == true -> AmberGlow
-                                                else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                            },
-                                            shape = CircleShape
-                                        )
-                                )
-                            }
-                            Text(
-                                text = when {
-                                    activeSession != null && snapshot.windowTitle.isNotBlank() && isPtyRunning ->
-                                        "${activeSession.repoShortName} • ${snapshot.windowTitle}"
-                                    activeSession != null ->
-                                        "${activeSession.remoteUsername}@${activeSession.repoShortName}"
-                                    else -> "Select Codespace"
-                                },
-                                fontFamily = MonoFontFamily,
-                                fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false)
-                            )
-                            Icon(
-                                imageVector = Icons.Filled.KeyboardArrowDown,
-                                contentDescription = "Switch terminal session",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(14.dp)
-                            )
-                        }
-                    }
-
-                    DropdownMenu(
-                        expanded = showSessionMenu,
-                        onDismissRequest = { showSessionMenu = false }
-                    ) {
-                        uiState.sessionTabs.forEach { tab ->
-                            val selected = tab.codespaceName == uiState.activeSessionName
-                            DropdownMenuItem(
-                                text = {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(8.dp)
-                                                .background(
-                                                    color = if (tab.isPtyRunning) EmeraldMint else AmberGlow,
-                                                    shape = CircleShape
-                                                )
-                                        )
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = tab.repoShortName,
-                                                fontFamily = MonoFontFamily,
-                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                            Text(
-                                                text = "${tab.remoteUsername} • ${tab.statusDetail}",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1
-                                            )
-                                        }
-                                    }
-                                },
-                                trailingIcon = {
-                                    IconButton(
-                                        onClick = {
-                                            viewModel.disconnectSession(tab.codespaceName)
-                                            if (uiState.sessionTabs.size <= 1) showSessionMenu = false
-                                        },
-                                        modifier = Modifier.size(28.dp)
-                                    ) {
-                                        Icon(
-                                            Icons.Filled.Close,
-                                            contentDescription = "Disconnect ${tab.repoShortName}",
-                                            modifier = Modifier.size(14.dp)
-                                        )
-                                    }
-                                },
-                                onClick = {
-                                    viewModel.switchActiveSession(tab.codespaceName)
-                                    showSessionMenu = false
-                                }
-                            )
-                        }
-                        HorizontalDivider()
+                DropdownMenu(
+                    expanded = showSessionMenu,
+                    onDismissRequest = { showSessionMenu = false }
+                ) {
+                    uiState.sessionTabs.forEach { tab ->
+                        val selected = tab.codespaceName == uiState.activeSessionName
                         DropdownMenuItem(
-                            text = { Text("Manage Codespaces...") },
-                            leadingIcon = { Icon(Icons.Filled.Terminal, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                            text = {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .background(
+                                                color = if (tab.isPtyRunning) EmeraldMint else AmberGlow,
+                                                shape = CircleShape
+                                            )
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = tab.repoShortName,
+                                            fontFamily = MonoFontFamily,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "${tab.remoteUsername} • ${tab.statusDetail}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            },
+                            trailingIcon = {
+                                IconButton(
+                                    onClick = {
+                                        viewModel.disconnectSession(tab.codespaceName)
+                                        if (uiState.sessionTabs.size <= 1) showSessionMenu = false
+                                    },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Filled.Close,
+                                        contentDescription = "Disconnect ${tab.repoShortName}",
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            },
                             onClick = {
+                                viewModel.switchActiveSession(tab.codespaceName)
                                 showSessionMenu = false
-                                onOpenCodespaces()
                             }
                         )
                     }
+                    HorizontalDivider()
+                    DropdownMenuItem(
+                        text = { Text("Manage Codespaces...") },
+                        leadingIcon = { Icon(Icons.Filled.Terminal, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                        onClick = {
+                            showSessionMenu = false
+                            onOpenCodespaces()
+                        }
+                    )
                 }
+            }
 
-                Spacer(Modifier.width(6.dp))
+            Text(
+                text = "${snapshot.cols}x${snapshot.rows}",
+                fontFamily = MonoFontFamily,
+                fontSize = 10.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                modifier = Modifier.padding(horizontal = 4.dp)
+            )
 
-                Text(
-                    text = "${snapshot.cols}x${snapshot.rows}",
-                    fontFamily = MonoFontFamily,
-                    fontSize = 10.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 4.dp)
-                )
-
-                if (activeSession != null && !isPtyRunning && !isConnecting && activeSession.isConnected) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .sizeIn(minWidth = 36.dp, minHeight = 38.dp)
-                            .clickable { viewModel.startPtyShellForActive() }
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.PlayArrow,
-                            contentDescription = "Start shell",
-                            tint = EmeraldMint,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-
+            if (activeSession != null && !isPtyRunning && !isConnecting) {
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .sizeIn(minWidth = 42.dp, minHeight = 38.dp)
-                        .clickable { showDrawer = true }
-                        .testTag("terminal_drawer_button")
+                        .sizeIn(minWidth = 36.dp, minHeight = 36.dp)
+                        .clickable { viewModel.startPtyShellForActive() }
+                        .testTag("terminal_restart_quick_button")
                 ) {
                     Icon(
-                        imageVector = Icons.Filled.MoreVert,
-                        contentDescription = "Terminal menu",
-                        tint = MaterialTheme.colorScheme.onSurface,
+                        imageVector = Icons.Filled.PlayArrow,
+                        contentDescription = "Restart shell",
+                        tint = EmeraldMint,
                         modifier = Modifier.size(18.dp)
                     )
                 }
             }
+
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .sizeIn(minWidth = 40.dp, minHeight = 36.dp)
+                    .clickable { showDrawer = true }
+                    .testTag("terminal_drawer_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.MoreVert,
+                    contentDescription = "Terminal menu",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
         }
 
-        // Hidden IME input catcher so Android soft, Gboard paste, and hardware keyboards feed raw bytes cleanly to PTY
-        BasicTextField(
-            value = imeField,
-            onValueChange = { updated ->
-                val text = updated.text
-                if (text.isEmpty()) {
-                    sendKey(byteArrayOf(0x7F))
-                } else if (text != " ") {
-                    val typed = when {
-                        text.startsWith(" ") -> text.drop(1)
-                        text.endsWith(" ") -> text.dropLast(1)
-                        else -> text
-                    }
-                    if (typed.isNotEmpty()) {
-                        if (typed.length > 1 && !ctrlActive && !altActive && !shiftActive) {
-                            // Standard IME / Gboard clipboard paste
-                            viewModel.pasteToPty(typed)
-                        } else {
-                            sendPrintable(typed)
-                        }
-                    }
+        HorizontalDivider(
+            thickness = 0.5.dp,
+            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
+        )
+
+        // Native Termux-grade Android InputConnection bridge (0-buffer TYPE_NULL)
+        AndroidView(
+            factory = { ctx ->
+                TerminalInputView(ctx).also { view ->
+                    terminalInputView = view
                 }
-                imeField = TextFieldValue(" ", TextRange(1))
             },
-            keyboardOptions = KeyboardOptions(
-                keyboardType = KeyboardType.Ascii,
-                autoCorrectEnabled = false,
-                imeAction = ImeAction.Send
-            ),
-            keyboardActions = KeyboardActions(
-                onSend = { sendKey(byteArrayOf(0x0D)) }
-            ),
-            cursorBrush = SolidColor(Color.Transparent),
-            textStyle = TextStyle(color = Color.Transparent),
+            update = { view ->
+                terminalInputView = view
+                view.onSendBytes = { sendKey(it) }
+                view.onSendPrintable = { sendPrintable(it) }
+                view.onPasteText = { viewModel.pasteToPty(it) }
+                view.onClipboardPaste = { viewModel.pasteFromClipboard() }
+                view.onSendTab = { sendTab(it) }
+                view.onSendArrow = { letter, s, a, c -> sendArrow(letter, s, a, c) }
+                view.onSendCursorOrTilde = { num, letter, s, a, c -> sendTildeOrCursorKey(num, letter, s, a, c) }
+                view.hasActiveModifiers = { ctrlActive || altActive || shiftActive }
+                view.isCtrlActive = { ctrlActive }
+                view.isAltActive = { altActive }
+                view.onConsumeModifiers = { clearModifiers() }
+            },
             modifier = Modifier
                 .size(1.dp)
                 .alpha(0f)
-                .focusRequester(focusRequester)
-                .onPreviewKeyEvent { event ->
-                    if (event.type == KeyEventType.KeyDown) {
-                        when (event.key) {
-                            Key.Enter, Key.NumPadEnter -> {
-                                val useAlt = event.isAltPressed || altActive
-                                clearModifiers()
-                                sendKey(if (useAlt) byteArrayOf(0x1B, 0x0D) else byteArrayOf(0x0D))
-                                true
-                            }
-                            Key.Backspace -> {
-                                sendKey(byteArrayOf(0x7F))
-                                true
-                            }
-                            Key.Tab -> {
-                                sendTab(extraShift = event.isShiftPressed)
-                                true
-                            }
-                            Key.Escape -> {
-                                clearModifiers()
-                                sendKey(byteArrayOf(0x1B))
-                                true
-                            }
-                            Key.Paste -> {
-                                clearModifiers()
-                                viewModel.pasteFromClipboard()
-                                true
-                            }
-                            Key.DirectionUp -> {
-                                sendArrow('A', event.isShiftPressed, event.isAltPressed, event.isCtrlPressed)
-                                true
-                            }
-                            Key.DirectionDown -> {
-                                sendArrow('B', event.isShiftPressed, event.isAltPressed, event.isCtrlPressed)
-                                true
-                            }
-                            Key.DirectionRight -> {
-                                sendArrow('C', event.isShiftPressed, event.isAltPressed, event.isCtrlPressed)
-                                true
-                            }
-                            Key.DirectionLeft -> {
-                                sendArrow('D', event.isShiftPressed, event.isAltPressed, event.isCtrlPressed)
-                                true
-                            }
-                            Key.MoveHome -> {
-                                sendTildeOrCursorKey(null, 'H', event.isShiftPressed, event.isAltPressed, event.isCtrlPressed)
-                                true
-                            }
-                            Key.MoveEnd -> {
-                                sendTildeOrCursorKey(null, 'F', event.isShiftPressed, event.isAltPressed, event.isCtrlPressed)
-                                true
-                            }
-                            Key.PageUp -> {
-                                sendTildeOrCursorKey(5, ' ', event.isShiftPressed, event.isAltPressed, event.isCtrlPressed)
-                                true
-                            }
-                            Key.PageDown -> {
-                                sendTildeOrCursorKey(6, ' ', event.isShiftPressed, event.isAltPressed, event.isCtrlPressed)
-                                true
-                            }
-                            else -> {
-                                val u = event.nativeKeyEvent.unicodeChar
-                                if ((event.isCtrlPressed || ctrlActive) && event.key == Key.V) {
-                                    clearModifiers()
-                                    viewModel.pasteFromClipboard()
-                                    return@onPreviewKeyEvent true
-                                }
-                                if (u > 0 && (event.isCtrlPressed || ctrlActive)) {
-                                    val ch = u.toChar().uppercaseChar()
-                                    if (ch in '@'..'_' || ch in 'A'..'Z') {
-                                        clearModifiers()
-                                        sendKey(byteArrayOf((ch.code and 0x1F).toByte()))
-                                        return@onPreviewKeyEvent true
-                                    }
-                                }
-                                false
-                            }
-                        }
-                    } else {
-                        false
-                    }
-                }
         )
 
-        // Terminal Canvas Viewport
+        // Full-Bleed Terminal Canvas Viewport
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             if (activeSession == null || (isConnecting && !isPtyRunning && allLines.all { it.cells.all { c -> c.isBlankSpace() } })) {
                 Box(
@@ -678,12 +557,10 @@ fun TerminalScreen(
                         )
                     },
                     onTapShowKeyboard = {
-                        focusRequester.requestFocus()
-                        keyboardController?.show()
-                        keyboardVisible = true
+                        terminalInputView?.focusAndShowKeyboard()
                     },
                     onMouseEvent = { btn, col, row, release ->
-                        focusRequester.requestFocus()
+                        terminalInputView?.requestFocus()
                         sendMouseEvent(btn, col, row, release)
                     },
                     onCopyText = { text ->
@@ -697,7 +574,12 @@ fun TerminalScreen(
             }
         }
 
-        // Exact 2-Row Termux Extra-Keys Bar (Exact Order & Macros)
+        HorizontalDivider(
+            thickness = 0.5.dp,
+            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
+        )
+
+        // Exact 2-Row Termux Extra-Keys Bar (Exact Order & Macros, Flat Seamless Styling)
         // Row 1: ESC, DRW, TAB, HOME(⇱H), PGUP(Pg▲), KBD, UP(▲), CTRL d CTRL d(🗑), ALT ENTER(↵)
         // Row 2: CTRL, ALT, SHF, END(E⇲), PGDN(Pg▼), LEFT(◀), DOWN(▼), RIGHT(▶), /
         TermuxExtraKeysBar(
@@ -713,13 +595,10 @@ fun TerminalScreen(
             onHome = { sendTildeOrCursorKey(null, 'H') },
             onPgUp = { sendTildeOrCursorKey(5, ' ') },
             onKeyboard = {
-                if (keyboardVisible) {
-                    keyboardController?.hide()
-                    keyboardVisible = false
+                if (isImeVisible) {
+                    terminalInputView?.hideSoftKeyboard()
                 } else {
-                    focusRequester.requestFocus()
-                    keyboardController?.show()
-                    keyboardVisible = true
+                    terminalInputView?.focusAndShowKeyboard()
                 }
             },
             onUp = { sendArrow('A') },
@@ -768,47 +647,42 @@ private fun TermuxExtraKeysBar(
     onRight: () -> Unit,
     onSlash: () -> Unit
 ) {
-    Surface(
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-        modifier = Modifier.fillMaxWidth()
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.background)
+            .padding(horizontal = 2.dp, vertical = 2.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 3.dp, vertical = 3.dp),
-            verticalArrangement = Arrangement.spacedBy(3.dp)
+        // Row 1: ESC, DRW, TAB, ⇱H, Pg▲, KBD, ▲, 🗑, ↵
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            // Row 1: ESC, DRW, TAB, ⇱H, Pg▲, KBD, ▲, 🗑, ↵
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(3.dp)
-            ) {
-                ExtraKeyButton("ESC", onClick = onEsc, modifier = Modifier.weight(1f))
-                ExtraKeyButton("DRW", onClick = onDrawer, modifier = Modifier.weight(1f))
-                ExtraKeyButton("TAB", onClick = onTab, modifier = Modifier.weight(1f))
-                ExtraKeyButton("⇱H", onClick = onHome, modifier = Modifier.weight(1f))
-                ExtraKeyButton("Pg▲", onClick = onPgUp, modifier = Modifier.weight(1f))
-                ExtraKeyButton("KBD", onClick = onKeyboard, modifier = Modifier.weight(1f))
-                ExtraKeyButton("▲", onClick = onUp, modifier = Modifier.weight(1f))
-                ExtraKeyButton("🗑", onClick = onCtrlDCtrlD, modifier = Modifier.weight(1f))
-                ExtraKeyButton("↵", onClick = onAltEnter, modifier = Modifier.weight(1f))
-            }
-            // Row 2: CTRL, ALT, SHF, E⇲, Pg▼, ◀, ▼, ▶, /
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(3.dp)
-            ) {
-                ExtraKeyButton("CTRL", active = ctrlActive, onClick = onToggleCtrl, modifier = Modifier.weight(1f))
-                ExtraKeyButton("ALT", active = altActive, onClick = onToggleAlt, modifier = Modifier.weight(1f))
-                ExtraKeyButton("SHF", active = shiftActive, onClick = onToggleShift, modifier = Modifier.weight(1f))
-                ExtraKeyButton("E⇲", onClick = onEnd, modifier = Modifier.weight(1f))
-                ExtraKeyButton("Pg▼", onClick = onPgDn, modifier = Modifier.weight(1f))
-                ExtraKeyButton("◀", onClick = onLeft, modifier = Modifier.weight(1f))
-                ExtraKeyButton("▼", onClick = onDown, modifier = Modifier.weight(1f))
-                ExtraKeyButton("▶", onClick = onRight, modifier = Modifier.weight(1f))
-                ExtraKeyButton("/", onClick = onSlash, modifier = Modifier.weight(1f))
-            }
+            ExtraKeyButton("ESC", onClick = onEsc, modifier = Modifier.weight(1f))
+            ExtraKeyButton("DRW", onClick = onDrawer, modifier = Modifier.weight(1f))
+            ExtraKeyButton("TAB", onClick = onTab, modifier = Modifier.weight(1f))
+            ExtraKeyButton("⇱H", onClick = onHome, modifier = Modifier.weight(1f))
+            ExtraKeyButton("Pg▲", onClick = onPgUp, modifier = Modifier.weight(1f))
+            ExtraKeyButton("KBD", onClick = onKeyboard, modifier = Modifier.weight(1f))
+            ExtraKeyButton("▲", onClick = onUp, modifier = Modifier.weight(1f))
+            ExtraKeyButton("🗑", onClick = onCtrlDCtrlD, modifier = Modifier.weight(1f))
+            ExtraKeyButton("↵", onClick = onAltEnter, modifier = Modifier.weight(1f))
+        }
+        // Row 2: CTRL, ALT, SHF, E⇲, Pg▼, ◀, ▼, ▶, /
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            ExtraKeyButton("CTRL", active = ctrlActive, onClick = onToggleCtrl, modifier = Modifier.weight(1f))
+            ExtraKeyButton("ALT", active = altActive, onClick = onToggleAlt, modifier = Modifier.weight(1f))
+            ExtraKeyButton("SHF", active = shiftActive, onClick = onToggleShift, modifier = Modifier.weight(1f))
+            ExtraKeyButton("E⇲", onClick = onEnd, modifier = Modifier.weight(1f))
+            ExtraKeyButton("Pg▼", onClick = onPgDn, modifier = Modifier.weight(1f))
+            ExtraKeyButton("◀", onClick = onLeft, modifier = Modifier.weight(1f))
+            ExtraKeyButton("▼", onClick = onDown, modifier = Modifier.weight(1f))
+            ExtraKeyButton("▶", onClick = onRight, modifier = Modifier.weight(1f))
+            ExtraKeyButton("/", onClick = onSlash, modifier = Modifier.weight(1f))
         }
     }
 }
@@ -822,21 +696,17 @@ private fun ExtraKeyButton(
 ) {
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(5.dp),
-        color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
-        border = BorderStroke(
-            1.dp,
-            if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
-        ),
-        modifier = modifier.height(32.dp)
+        shape = RoundedCornerShape(4.dp),
+        color = if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
+        modifier = modifier.height(33.dp)
     ) {
         Box(contentAlignment = Alignment.Center) {
             Text(
                 text = label,
                 fontFamily = MonoFontFamily,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                fontSize = 10.5.sp,
+                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                 maxLines = 1
             )
         }
@@ -847,6 +717,7 @@ private fun ExtraKeyButton(
 private fun TerminalDrawerContent(
     uiState: CodespaceUiState,
     isPtyRunning: Boolean,
+    isConnecting: Boolean,
     fontSizeSp: Float,
     cols: Int,
     onDecreaseFont: () -> Unit,
@@ -858,6 +729,7 @@ private fun TerminalDrawerContent(
     onRestartShell: () -> Unit,
     onSwitchCodespaces: () -> Unit
 ) {
+    val activeSession = uiState.activeSession
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -949,12 +821,22 @@ private fun TerminalDrawerContent(
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = onRestartShell,
-                enabled = uiState.activeSession?.isConnected == true,
-                modifier = Modifier.weight(1f)
+                enabled = activeSession != null && !isConnecting,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("drawer_restart_shell_button")
             ) {
-                Text("Restart Shell")
+                Text(
+                    if (activeSession?.isConnected == false) "Reconnect Shell"
+                    else "Restart Shell"
+                )
             }
-            FilledTonalButton(onClick = onSwitchCodespaces, modifier = Modifier.weight(1f)) {
+            FilledTonalButton(
+                onClick = onSwitchCodespaces,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("drawer_switch_codespace_button")
+            ) {
                 Text("Switch Codespace")
             }
         }
