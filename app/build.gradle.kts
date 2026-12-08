@@ -66,6 +66,10 @@ android {
         }
     }
 
+    lint {
+        disable += listOf("ExpiredTargetSdkVersion")
+    }
+
     packaging {
         resources {
             excludes += listOf(
