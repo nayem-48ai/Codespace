@@ -7,6 +7,7 @@ import gh.codespace.ssh.data.PersistenceInjectSummary
 import gh.codespace.ssh.data.RepoSummary
 import gh.codespace.ssh.persistence.CodespacePersistenceTemplates
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -14,6 +15,7 @@ import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.util.Base64
 
 sealed class ApiResult<out T> {
@@ -328,6 +330,39 @@ object GitHubCodespacesClient {
         }
     }
 
+    suspend fun waitForBranchCommitReady(
+        token: String,
+        repoFullName: String,
+        branch: String,
+        expectedSha: String? = null,
+        maxAttempts: Int = 14
+    ): ApiResult<String> = withContext(Dispatchers.IO) {
+        val parts = repoFullName.trim().split("/")
+        if (parts.size != 2) return@withContext ApiResult.Error("Repository must be owner/repo")
+        val encodedBranch = branch.split("/").joinToString("/") { encode(it) }
+        var lastErr = "Branch $branch not initialized yet"
+        repeat(maxAttempts) { idx ->
+            when (val res = request("GET", "/repos/${parts[0]}/${parts[1]}/git/ref/heads/$encodedBranch", token)) {
+                is ApiResult.Success -> {
+                    val obj = runCatching { JSONObject(res.data) }.getOrNull()
+                    val sha = obj?.optJSONObject("object")?.optString("sha", "").orEmpty()
+                    if (sha.isNotBlank() && (expectedSha == null || sha == expectedSha)) {
+                        return@withContext ApiResult.Success(sha)
+                    }
+                    lastErr = "Waiting for commit propagation on $branch..."
+                }
+                is ApiResult.Error -> {
+                    lastErr = res.message
+                    if (res.code !in listOf(404, 409, 422, 502, 503)) {
+                        return@withContext res
+                    }
+                }
+            }
+            if (idx < maxAttempts - 1) delay(750L)
+        }
+        ApiResult.Error(lastErr)
+    }
+
     suspend fun injectPersistenceIntoRepo(
         token: String,
         repoFullName: String,
@@ -339,7 +374,14 @@ object GitHubCodespacesClient {
             is ApiResult.Success -> r.data
         }
         val branch = targetBranch?.takeIf { it.isNotBlank() } ?: repoInfo.defaultBranch.ifBlank { "main" }
-        onStep("Checking existing .devcontainer config on ${repoInfo.fullName} ($branch)...")
+        onStep("Waiting for $branch branch on ${repoInfo.fullName}...")
+
+        val baseHeadRes = waitForBranchCommitReady(
+            token = token,
+            repoFullName = repoInfo.fullName,
+            branch = branch,
+            maxAttempts = 8
+        )
 
         val existingDevcontainer = getRepoFileContentAndSha(
             token = token,
@@ -353,6 +395,92 @@ object GitHubCodespacesClient {
             isPrivateRepo = repoInfo.isPrivate
         )
 
+        if (baseHeadRes is ApiResult.Success) {
+            val baseCommitSha = baseHeadRes.data
+            val treeInfo = getCommitTreeShaAndEntries(token, repoInfo.fullName, baseCommitSha)
+            if (treeInfo != null) {
+                val (baseTreeSha, existingEntries) = treeInfo
+                val changedFiles = templates.filter { file ->
+                    val mode = if (file.path.endsWith(".sh")) "100755" else "100644"
+                    val expectedBlobSha = computeGitBlobSha1(file.content)
+                    val cur = existingEntries[file.path]
+                    cur == null || cur.first != expectedBlobSha || cur.second != mode
+                }
+
+                if (changedFiles.isEmpty()) {
+                    onStep("Persistence scripts are already up to date.")
+                    return@withContext ApiResult.Success(
+                        PersistenceInjectSummary(
+                            repoFullName = repoInfo.fullName,
+                            branch = branch,
+                            isPrivate = repoInfo.isPrivate,
+                            filesUpdated = 0
+                        )
+                    )
+                }
+
+                onStep("Committing ${changedFiles.size} persistence files atomically...")
+                val treeArray = JSONArray()
+                for (file in changedFiles) {
+                    val mode = if (file.path.endsWith(".sh")) "100755" else "100644"
+                    val blobSha = createGitBlob(token, repoInfo.fullName, file.content)
+                    if (blobSha is ApiResult.Error) return@withContext blobSha
+                    val shaVal = (blobSha as ApiResult.Success).data
+                    treeArray.put(
+                        JSONObject()
+                            .put("path", file.path)
+                            .put("mode", mode)
+                            .put("type", "blob")
+                            .put("sha", shaVal)
+                    )
+                }
+
+                val treeBody = JSONObject()
+                    .put("base_tree", baseTreeSha)
+                    .put("tree", treeArray)
+                    .toString()
+                val newTreeRes = request("POST", "/repos/${repoInfo.fullName}/git/trees", token, treeBody)
+                if (newTreeRes is ApiResult.Error) return@withContext newTreeRes
+                val newTreeSha = JSONObject((newTreeRes as ApiResult.Success).data).optString("sha", "")
+                if (newTreeSha.isBlank()) {
+                    return@withContext ApiResult.Error("GitHub returned empty tree SHA")
+                }
+
+                val commitBody = JSONObject()
+                    .put("message", "chore(persist): install .devcontainer & .persist architecture")
+                    .put("tree", newTreeSha)
+                    .put("parents", JSONArray().put(baseCommitSha))
+                    .toString()
+                val newCommitRes = request("POST", "/repos/${repoInfo.fullName}/git/commits", token, commitBody)
+                if (newCommitRes is ApiResult.Error) return@withContext newCommitRes
+                val newCommitSha = JSONObject((newCommitRes as ApiResult.Success).data).optString("sha", "")
+                if (newCommitSha.isBlank()) {
+                    return@withContext ApiResult.Error("GitHub returned empty commit SHA")
+                }
+
+                val encodedBranch = branch.split("/").joinToString("/") { encode(it) }
+                val patchBody = JSONObject()
+                    .put("sha", newCommitSha)
+                    .put("force", false)
+                    .toString()
+                val refRes = request("PATCH", "/repos/${repoInfo.fullName}/git/refs/heads/$encodedBranch", token, patchBody)
+                if (refRes is ApiResult.Error) return@withContext refRes
+
+                onStep("Verifying commit SHA on $branch...")
+                waitForBranchCommitReady(token, repoInfo.fullName, branch, expectedSha = newCommitSha, maxAttempts = 8)
+
+                return@withContext ApiResult.Success(
+                    PersistenceInjectSummary(
+                        repoFullName = repoInfo.fullName,
+                        branch = branch,
+                        isPrivate = repoInfo.isPrivate,
+                        filesUpdated = changedFiles.size
+                    )
+                )
+            }
+        }
+
+        // Sequential Contents API fallback (also supports completely empty uninitialized repos)
         var updatedCount = 0
         for (file in templates) {
             onStep("Injecting ${file.path}...")
@@ -378,6 +506,8 @@ object GitHubCodespacesClient {
             }
         }
 
+        waitForBranchCommitReady(token, repoInfo.fullName, branch, maxAttempts = 6)
+
         ApiResult.Success(
             PersistenceInjectSummary(
                 repoFullName = repoInfo.fullName,
@@ -386,6 +516,63 @@ object GitHubCodespacesClient {
                 filesUpdated = updatedCount
             )
         )
+    }
+
+    private fun computeGitBlobSha1(content: String): String {
+        val bytes = content.toByteArray(Charsets.UTF_8)
+        val header = "blob ${bytes.size}\u0000".toByteArray(Charsets.UTF_8)
+        val digest = MessageDigest.getInstance("SHA-1").apply {
+            update(header)
+            update(bytes)
+        }.digest()
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun getCommitTreeShaAndEntries(
+        token: String,
+        repoFullName: String,
+        commitSha: String
+    ): Pair<String, Map<String, Pair<String, String>>>? {
+        val commitRes = request("GET", "/repos/$repoFullName/git/commits/$commitSha", token)
+        if (commitRes !is ApiResult.Success) return null
+        val treeSha = runCatching { JSONObject(commitRes.data).optJSONObject("tree")?.optString("sha", "") }
+            .getOrNull()
+            .orEmpty()
+        if (treeSha.isBlank()) return null
+        val treeRes = request("GET", "/repos/$repoFullName/git/trees/$treeSha?recursive=1", token)
+        if (treeRes !is ApiResult.Success) return treeSha to emptyMap()
+        val entries = mutableMapOf<String, Pair<String, String>>()
+        val arr = runCatching { JSONObject(treeRes.data).optJSONArray("tree") }.getOrNull() ?: JSONArray()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val path = item.optString("path", "")
+            val sha = item.optString("sha", "")
+            val mode = item.optString("mode", "100644")
+            if (path.isNotBlank() && sha.isNotBlank()) {
+                entries[path] = sha to mode
+            }
+        }
+        return treeSha to entries
+    }
+
+    private fun createGitBlob(
+        token: String,
+        repoFullName: String,
+        content: String
+    ): ApiResult<String> {
+        val b64 = Base64.getEncoder().encodeToString(content.toByteArray(Charsets.UTF_8))
+        val body = JSONObject()
+            .put("content", b64)
+            .put("encoding", "base64")
+            .toString()
+        return when (val res = request("POST", "/repos/$repoFullName/git/blobs", token, body)) {
+            is ApiResult.Error -> res
+            is ApiResult.Success -> {
+                val sha = JSONObject(res.data).optString("sha", "")
+                if (sha.isBlank()) ApiResult.Error("Failed to create git blob")
+                else ApiResult.Success(sha)
+            }
+        }
     }
 
     private fun getRepoFileContentAndSha(

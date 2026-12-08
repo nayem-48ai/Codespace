@@ -103,13 +103,20 @@ fun CodespacesScreen(
         CreateCodespaceDialog(
             uiState = uiState,
             onDismiss = onDismissCreateDialog,
-            onCreateExisting = { repo, branch, autoInjectPersist ->
+            onConnectExistingCodespace = { existing ->
+                onDismissCreateDialog()
+                viewModel.connectToCodespace(existing) {
+                    onOpenTerminal()
+                }
+            },
+            onCreateExisting = { repo, branch, autoInjectPersist, allowDuplicate ->
                 onDismissCreateDialog()
                 viewModel.createCodespace(
                     repoFullName = repo,
                     branch = branch,
                     autoInjectPersist = autoInjectPersist,
-                    autoConnect = true
+                    autoConnect = true,
+                    allowDuplicate = allowDuplicate
                 )
                 onOpenTerminal()
             },
@@ -420,72 +427,100 @@ private fun CodespaceCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
+            Button(
+                onClick = onConnect,
+                enabled = sessionTab?.isConnecting != true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .testTag("connect_cs_${cs.name}")
+            ) {
+                if (sessionTab?.isConnecting == true) {
+                    CircularProgressIndicator(
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = sessionTab.statusDetail,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                } else {
+                    Icon(Icons.Filled.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = when {
+                            sessionTab?.isConnected == true -> "Open Terminal"
+                            cs.state == CodespaceState.SHUTDOWN -> "Wake & Connect"
+                            cs.state == CodespaceState.STARTING -> "Connect When Ready"
+                            else -> "Open Terminal"
+                        },
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Button(
-                    onClick = onConnect,
-                    enabled = sessionTab?.isConnecting != true,
-                    modifier = Modifier
-                        .weight(1f)
-                        .minimumInteractiveComponentSize()
-                        .testTag("connect_cs_${cs.name}")
-                ) {
-                    if (sessionTab?.isConnecting == true) {
-                        CircularProgressIndicator(
-                            strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.onPrimary,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(sessionTab.statusDetail, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    } else {
-                        Icon(Icons.Filled.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            when {
-                                sessionTab?.isConnected == true -> "Open Terminal"
-                                cs.state == CodespaceState.SHUTDOWN -> "Wake & Connect"
-                                else -> "Terminal"
-                            }
-                        )
-                    }
-                }
-
                 FilledTonalButton(
                     onClick = onOpenFiles,
                     enabled = sessionTab?.isConnecting != true,
-                    modifier = Modifier.minimumInteractiveComponentSize()
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
                 ) {
-                    Icon(Icons.Filled.FolderOpen, contentDescription = "SFTP files", modifier = Modifier.size(18.dp))
+                    Icon(Icons.Filled.FolderOpen, contentDescription = "SFTP files", modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("Files", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                 }
 
                 if (cs.repoFullName.contains("/")) {
                     OutlinedButton(
                         onClick = onInjectPersist,
                         enabled = !isPersistBusy,
+                        contentPadding = PaddingValues(horizontal = 10.dp),
                         modifier = Modifier
+                            .weight(1.25f)
                             .minimumInteractiveComponentSize()
                             .testTag("inject_persist_cs_${cs.name}")
                     ) {
-                        Icon(Icons.Filled.Sync, contentDescription = "Inject persistence backup scripts", modifier = Modifier.size(18.dp))
+                        Icon(Icons.Filled.Sync, contentDescription = "Sync persistence backup scripts", modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Sync .persist", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                 }
 
                 if (cs.state == CodespaceState.AVAILABLE) {
                     OutlinedButton(
                         onClick = onStop,
-                        modifier = Modifier.minimumInteractiveComponentSize()
+                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        modifier = Modifier
+                            .weight(0.9f)
+                            .minimumInteractiveComponentSize()
                     ) {
-                        Icon(Icons.Filled.Stop, contentDescription = "Stop codespace", modifier = Modifier.size(18.dp))
+                        Icon(Icons.Filled.Stop, contentDescription = "Stop codespace", modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Stop", maxLines = 1, softWrap = false)
                     }
                 } else if (cs.state == CodespaceState.SHUTDOWN) {
                     OutlinedButton(
                         onClick = onStart,
-                        modifier = Modifier.minimumInteractiveComponentSize()
+                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        modifier = Modifier
+                            .weight(0.9f)
+                            .minimumInteractiveComponentSize()
                     ) {
-                        Icon(Icons.Filled.PlayArrow, contentDescription = "Start codespace", modifier = Modifier.size(18.dp))
+                        Icon(Icons.Filled.PlayArrow, contentDescription = "Start codespace", modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Start", maxLines = 1, softWrap = false)
                     }
                 }
             }
@@ -497,7 +532,8 @@ private fun CodespaceCard(
 private fun CreateCodespaceDialog(
     uiState: CodespaceUiState,
     onDismiss: () -> Unit,
-    onCreateExisting: (repoFullName: String, branch: String?, autoInjectPersist: Boolean) -> Unit,
+    onConnectExistingCodespace: (CodespaceInfo) -> Unit,
+    onCreateExisting: (repoFullName: String, branch: String?, autoInjectPersist: Boolean, allowDuplicate: Boolean) -> Unit,
     onCreateNewRepo: (repoName: String, isPrivate: Boolean, autoInjectPersist: Boolean) -> Unit
 ) {
     var createNewRepoMode by remember { mutableStateOf(false) }
@@ -509,6 +545,18 @@ private fun CreateCodespaceDialog(
 
     val selectedRepoInfo = remember(uiState.repositories, repoText) {
         uiState.repositories.firstOrNull { it.fullName.equals(repoText.trim(), ignoreCase = true) }
+    }
+    val existingCodespace = remember(uiState.codespaces, createNewRepoMode, repoText, branchText) {
+        if (createNewRepoMode || !repoText.contains("/")) {
+            null
+        } else {
+            val cleanRepo = repoText.trim()
+            val cleanBranch = branchText.trim()
+            uiState.codespaces.firstOrNull { cs ->
+                cs.repoFullName.equals(cleanRepo, ignoreCase = true) &&
+                    (cleanBranch.isEmpty() || cs.branch.equals(cleanBranch, ignoreCase = true))
+            }
+        }
     }
     val showPublicRepoWarning = autoInjectPersist && (
         (createNewRepoMode && !newRepoPrivate) || (!createNewRepoMode && selectedRepoInfo?.isPrivate == false)
@@ -652,6 +700,31 @@ private fun CreateCodespaceDialog(
                     }
                 }
 
+                if (existingCodespace != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "Existing Codespace Found",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "${existingCodespace.displayName} (${existingCodespace.branch}) • ${existingCodespace.state.label}. Open it directly to avoid duplicates.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+
                 if (showPublicRepoWarning) {
                     Surface(
                         color = AmberGlow.copy(alpha = 0.14f),
@@ -686,17 +759,40 @@ private fun CreateCodespaceDialog(
             } else {
                 repoText.contains("/")
             }
-            Button(
-                onClick = {
-                    if (createNewRepoMode) {
-                        onCreateNewRepo(newRepoName.trim(), newRepoPrivate, autoInjectPersist)
-                    } else {
-                        onCreateExisting(repoText.trim(), branchText.ifBlank { null }, autoInjectPersist)
+            if (existingCodespace != null) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            onCreateExisting(
+                                repoText.trim(),
+                                branchText.ifBlank { null },
+                                autoInjectPersist,
+                                true
+                            )
+                        },
+                        enabled = !uiState.isCreatingCodespace
+                    ) {
+                        Text("Create Another", maxLines = 1, softWrap = false)
                     }
-                },
-                enabled = canConfirm && !uiState.isCreatingCodespace
-            ) {
-                Text("Create & Connect")
+                    Button(
+                        onClick = { onConnectExistingCodespace(existingCodespace) }
+                    ) {
+                        Text("Open Existing", maxLines = 1, softWrap = false)
+                    }
+                }
+            } else {
+                Button(
+                    onClick = {
+                        if (createNewRepoMode) {
+                            onCreateNewRepo(newRepoName.trim(), newRepoPrivate, autoInjectPersist)
+                        } else {
+                            onCreateExisting(repoText.trim(), branchText.ifBlank { null }, autoInjectPersist, false)
+                        }
+                    },
+                    enabled = canConfirm && !uiState.isCreatingCodespace
+                ) {
+                    Text("Create & Connect")
+                }
             }
         },
         dismissButton = {

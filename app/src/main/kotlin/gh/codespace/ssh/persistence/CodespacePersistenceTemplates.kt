@@ -6,7 +6,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
 data class RepoTemplateFile(
@@ -16,7 +15,7 @@ data class RepoTemplateFile(
 
 object CodespacePersistenceTemplates {
 
-    const val MARKER_VERSION = "2"
+    const val MARKER_VERSION = "3"
     private val prettyJson = Json { prettyPrint = true }
 
     fun buildTemplateFiles(
@@ -24,6 +23,10 @@ object CodespacePersistenceTemplates {
         isPrivateRepo: Boolean
     ): List<RepoTemplateFile> {
         return listOf(
+            RepoTemplateFile(
+                path = ".devcontainer/Dockerfile",
+                content = DOCKERFILE
+            ),
             RepoTemplateFile(
                 path = ".devcontainer/devcontainer.json",
                 content = mergeDevcontainerJson(existingDevcontainerJson)
@@ -91,7 +94,9 @@ object CodespacePersistenceTemplates {
 
         val fresh = buildJsonObject {
             put("name", "Codespace Persistent Workspace")
-            put("image", "mcr.microsoft.com/devcontainers/universal:2")
+            put("build", buildJsonObject {
+                put("dockerfile", "Dockerfile")
+            })
             put("postCreateCommand", hookCmd)
             put("postStartCommand", hookCmd)
         }
@@ -108,18 +113,38 @@ object CodespacePersistenceTemplates {
         appendLine("# Codespace Persist Configuration (v$MARKER_VERSION)")
         appendLine("PERSIST_REPO_PRIVATE=${if (isPrivateRepo) "true" else "false"}")
         appendLine("PERSIST_SYNC_WORKSPACE=1")
-        appendLine("PERSIST_INTERVAL_SEC=600")
+        appendLine("PERSIST_INTERVAL_SEC=180")
         appendLine("PERSIST_MAX_LOG_FILES=5")
     }
 
     private fun buildPersistReadme(isPrivateRepo: Boolean): String = buildString {
         appendLine("# Codespace Persistent State (`.persist/`)")
         appendLine()
-        appendLine("- **Repository Visibility:** ${if (isPrivateRepo) "Private" else "Public (secret protection enforced)"}")
-        appendLine("- **`core.tar.gz`:** Atomic snapshot of shell dotfiles, OpenCode (`opencode.db`, `opencode.json`, `tui.json`, `cli.json`, `service.json`, `skills/`), Codex CLI, Gemini CLI, and Claude CLI non-secret state/history.")
-        appendLine("- **`secrets.enc`:** AES-256-PBKDF2 encrypted credentials (`auth.json`, `~/.ssh/` private keys, `~/.codex/auth.json`, `~/.gemini/oauth_creds.json`, `~/.claude/.credentials.json`, `~/.config/gh/hosts.yml`). Sensitive files are NEVER stored in plaintext; if `CODESPACE_PERSIST_KEY` is unset, sensitive files are skipped automatically.")
+        appendLine("- **Repository Visibility:** ${if (isPrivateRepo) "Private" else "Public (AES-256 secret protection enforced)"}")
+        appendLine("- **`.persist/home/`:** Atomic `rsync`-staged snapshot of shell dotfiles (`.bashrc`, `.profile`, `.bash_history`), SSH public/authorized keys, OpenCode (`opencode.db` via `sqlite3 .backup`, `storage/`, `snapshot/`, `shell/`, `opencode.json`, `tui.json`, `cli.json`, `service.json`, `skills/`), Codex CLI, Gemini CLI, Claude CLI, and `gh` config.")
+        appendLine("- **`secrets.enc`:** AES-256-PBKDF2 encrypted auth tokens and private keys (`auth.json`, `~/.ssh/` private keys, `~/.codex/auth.json`, `~/.gemini/oauth_creds.json`, `~/.claude/.credentials.json`, `~/.claude.json`, `~/.config/gh/hosts.yml`).")
         appendLine("- **`manifest.json`:** Integrity SHA-256 checksums and sync metadata.")
     }
+
+    private const val DOCKERFILE = """FROM mcr.microsoft.com/devcontainers/universal:2
+
+USER root
+
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      openssh-server \
+      git \
+      curl \
+      rsync \
+      jq \
+      sqlite3 \
+      tmux \
+      python3 \
+      nodejs \
+      npm && \
+    mkdir -p /var/run/sshd && \
+    rm -rf /var/lib/apt/lists/*
+"""
 
     private const val PERSIST_GITIGNORE = """# Never commit staging, locks, or unencrypted secret temp files
 .tmp/
@@ -137,10 +162,10 @@ REPO_ROOT="$(cd "${'$'}SCRIPT_DIR/.." && pwd)"
 
 chmod +x "${'$'}SCRIPT_DIR"/*.sh 2>/dev/null || true
 
-# 1. Restore persisted state atomically on startup if available
+# 1. Restore persisted state atomically on startup (ensures SSH & sshd are ready first)
 bash "${'$'}SCRIPT_DIR/restore.sh" --startup || true
 
-# 2. Wire interactive shell exit & convenience commands idempotently
+# 2. Wire interactive shell exit, PROMPT_COMMAND & CLI aliases idempotently
 HOOK_MARKER="# >>> codespace-persist >>>"
 HOOK_END="# <<< codespace-persist <<<"
 HOOK_BLOCK="${'$'}(cat <<EOF
@@ -189,12 +214,30 @@ persist-restore() {
 
 case "${'$'}-" in
   *i*)
+    _CODESPACE_LAST_PROMPT_BACKUP=0
+    _codespace_persist_prompt_hook() {
+      local now
+      now="${'$'}(date +%s 2>/dev/null || echo 0)"
+      if [ "${'$'}((now - _CODESPACE_LAST_PROMPT_BACKUP))" -ge 45 ]; then
+        _CODESPACE_LAST_PROMPT_BACKUP="${'$'}now"
+        if [ -f "${'$'}CODESPACE_PERSIST_REPO_ROOT/.devcontainer/backup.sh" ]; then
+          (nohup bash "${'$'}CODESPACE_PERSIST_REPO_ROOT/.devcontainer/backup.sh" --quiet --reason=prompt >/dev/null 2>&1 &)
+        fi
+      fi
+    }
+
+    case "${'$'}{PROMPT_COMMAND:-}" in
+      *_codespace_persist_prompt_hook*) ;;
+      "") PROMPT_COMMAND="_codespace_persist_prompt_hook" ;;
+      *) PROMPT_COMMAND="_codespace_persist_prompt_hook; ${'$'}PROMPT_COMMAND" ;;
+    esac
+
     _codespace_persist_on_exit() {
       if [ -f "${'$'}CODESPACE_PERSIST_REPO_ROOT/.devcontainer/backup.sh" ]; then
         bash "${'$'}CODESPACE_PERSIST_REPO_ROOT/.devcontainer/backup.sh" --quiet --reason=shell-exit >/dev/null 2>&1 || true
       fi
     }
-    trap _codespace_persist_on_exit EXIT
+    trap _codespace_persist_on_exit EXIT SIGHUP
     ;;
 esac
 """
@@ -203,11 +246,11 @@ esac
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${'$'}{BASH_SOURCE[0]}")" && pwd)"
-INTERVAL=600
+INTERVAL=180
 if [ -f "${'$'}SCRIPT_DIR/.persist-config" ]; then
   # shellcheck disable=SC1091
   source "${'$'}SCRIPT_DIR/.persist-config" || true
-  INTERVAL="${'$'}{PERSIST_INTERVAL_SEC:-600}"
+  INTERVAL="${'$'}{PERSIST_INTERVAL_SEC:-180}"
 fi
 
 while true; do
@@ -237,7 +280,8 @@ log() {
 SCRIPT_DIR="$(cd "$(dirname "${'$'}{BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${'$'}SCRIPT_DIR/.." && pwd)"
 PERSIST_DIR="${'$'}REPO_ROOT/.persist"
-mkdir -p "${'$'}PERSIST_DIR"
+PERSIST_HOME="${'$'}PERSIST_DIR/home"
+mkdir -p "${'$'}PERSIST_DIR/.tmp" "${'$'}PERSIST_HOME"
 
 REPO_PRIVATE="false"
 SYNC_WORKSPACE="1"
@@ -256,18 +300,18 @@ if [ -z "${'$'}PASSKEY" ] && [ -r "${'$'}KEY_FILE" ]; then
   PASSKEY="${'$'}(tr -d '\r\n' < "${'$'}KEY_FILE")"
 fi
 
-LOCK_FILE="/tmp/codespace-persist.lock"
+LOCK_FILE="/tmp/persist-backup.lock"
 exec 9>"${'$'}LOCK_FILE"
 if ! flock -n 9; then
-  log "Another sync is already running; skipping."
+  log "Another backup/restore sync is active; skipping."
   exit 0
 fi
 
-STAGE="$(mktemp -d /tmp/codespace-persist-stage.XXXXXX)"
+STAGE="$(mktemp -d "${'$'}PERSIST_DIR/.tmp/stage.XXXXXX")"
 cleanup() {
   rm -rf "${'$'}STAGE" "${'$'}PERSIST_DIR"/*.tmp 2>/dev/null || true
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 # Prune transient OpenCode & /tmp .out/.log files so backups stay compact
 for logdir in "${'$'}HOME/.local/share/opencode/log" "${'$'}HOME/.cache/opencode/log"; do
@@ -278,88 +322,138 @@ for logdir in "${'$'}HOME/.local/share/opencode/log" "${'$'}HOME/.cache/opencode
 done
 find /tmp -maxdepth 1 -type f -name '*.out' -mtime +1 -delete 2>/dev/null || true
 
-CORE_HOME="${'$'}STAGE/core/home"
+STAGE_HOME="${'$'}STAGE/home"
 SECRET_HOME="${'$'}STAGE/secrets/home"
-mkdir -p "${'$'}CORE_HOME" "${'$'}SECRET_HOME"
+mkdir -p "${'$'}STAGE_HOME" "${'$'}SECRET_HOME"
 
-copy_rel() {
-  local src="${'$'}HOME/${'$'}1"
+# Seed staging from existing .persist/home so missing/empty sources never erase prior state
+if [ -d "${'$'}PERSIST_HOME" ]; then
+  if command -v rsync >/dev/null 2>&1; then
+    rsync -a "${'$'}PERSIST_HOME/" "${'$'}STAGE_HOME/" 2>/dev/null || true
+  else
+    cp -a "${'$'}PERSIST_HOME/." "${'$'}STAGE_HOME/" 2>/dev/null || true
+  fi
+fi
+
+copy_nonempty_file() {
+  local rel="${'$'}1"
   local dst_base="${'$'}2"
-  if [ ! -e "${'$'}src" ]; then return 0; fi
-  mkdir -p "${'$'}dst_base/${'$'}(dirname "${'$'}1")"
-  cp -a "${'$'}src" "${'$'}dst_base/${'$'}1" 2>/dev/null || true
+  local src="${'$'}HOME/${'$'}rel"
+  if [ ! -f "${'$'}src" ] || [ ! -s "${'$'}src" ]; then return 0; fi
+  mkdir -p "${'$'}dst_base/${'$'}(dirname "${'$'}rel")"
+  cp -a "${'$'}src" "${'$'}dst_base/${'$'}rel" 2>/dev/null || true
+}
+
+sync_nonempty_dir() {
+  local rel="${'$'}1"
+  local dst_base="${'$'}2"
+  local src="${'$'}HOME/${'$'}rel"
+  if [ ! -d "${'$'}src" ]; then return 0; fi
+  if [ -z "${'$'}(ls -A "${'$'}src" 2>/dev/null)" ]; then return 0; fi
+  mkdir -p "${'$'}dst_base/${'$'}rel"
+  if command -v rsync >/dev/null 2>&1; then
+    rsync -a --delete "${'$'}src/" "${'$'}dst_base/${'$'}rel/" 2>/dev/null || true
+  else
+    cp -a "${'$'}src/." "${'$'}dst_base/${'$'}rel/" 2>/dev/null || true
+  fi
 }
 
 # 1. Shell & Git user environment (non-secret)
 for f in .bashrc .bash_profile .profile .bash_history .zshrc .zsh_history .tmux.conf .gitconfig; do
-  copy_rel "${'$'}f" "${'$'}CORE_HOME"
+  copy_nonempty_file "${'$'}f" "${'$'}STAGE_HOME"
 done
 
 if [ -d "${'$'}HOME/.ssh" ]; then
-  mkdir -p "${'$'}CORE_HOME/.ssh"
-  for f in "${'$'}HOME/.ssh/config" "${'$'}HOME/.ssh/known_hosts" "${'$'}HOME/.ssh"/*.pub; do
-    [ -e "${'$'}f" ] && cp -a "${'$'}f" "${'$'}CORE_HOME/.ssh/" 2>/dev/null || true
+  mkdir -p "${'$'}STAGE_HOME/.ssh"
+  for f in "${'$'}HOME/.ssh/authorized_keys" "${'$'}HOME/.ssh/config" "${'$'}HOME/.ssh/known_hosts" "${'$'}HOME/.ssh"/*.pub; do
+    if [ -f "${'$'}f" ] && [ -s "${'$'}f" ]; then
+      cp -a "${'$'}f" "${'$'}STAGE_HOME/.ssh/" 2>/dev/null || true
+    fi
   done
 fi
 
-# 2. OpenCode: atomic SQLite db backup + storage/snapshot + configs + custom skills
+# 2. OpenCode: atomic SQLite db backup + integrity verify + storage/snapshot/shell + configs + skills
 if [ -d "${'$'}HOME/.local/share/opencode" ]; then
-  mkdir -p "${'$'}CORE_HOME/.local/share/opencode"
-  if [ -f "${'$'}HOME/.local/share/opencode/opencode.db" ]; then
+  mkdir -p "${'$'}STAGE_HOME/.local/share/opencode"
+  DB_SRC="${'$'}HOME/.local/share/opencode/opencode.db"
+  DB_DST="${'$'}STAGE_HOME/.local/share/opencode/opencode.db"
+  if [ -f "${'$'}DB_SRC" ] && [ -s "${'$'}DB_SRC" ]; then
+    DB_TMP="${'$'}STAGE/opencode.db.tmp"
     if command -v sqlite3 >/dev/null 2>&1; then
-      sqlite3 "${'$'}HOME/.local/share/opencode/opencode.db" ".backup '${'$'}CORE_HOME/.local/share/opencode/opencode.db'" 2>/dev/null || \
-        cp -a "${'$'}HOME/.local/share/opencode/opencode.db"* "${'$'}CORE_HOME/.local/share/opencode/" 2>/dev/null || true
+      if sqlite3 "${'$'}DB_SRC" ".backup '${'$'}DB_TMP'" 2>/dev/null && \
+         [ "$(sqlite3 "${'$'}DB_TMP" 'PRAGMA integrity_check;' 2>/dev/null | head -n1)" = "ok" ]; then
+        mv -f "${'$'}DB_TMP" "${'$'}DB_DST"
+      else
+        rm -f "${'$'}DB_TMP" 2>/dev/null || true
+      fi
     else
-      cp -a "${'$'}HOME/.local/share/opencode/opencode.db"* "${'$'}CORE_HOME/.local/share/opencode/" 2>/dev/null || true
+      cp -a "${'$'}DB_SRC" "${'$'}DB_DST" 2>/dev/null || true
     fi
   fi
-  for sub in storage snapshot project; do
-    [ -d "${'$'}HOME/.local/share/opencode/${'$'}sub" ] && cp -a "${'$'}HOME/.local/share/opencode/${'$'}sub" "${'$'}CORE_HOME/.local/share/opencode/" 2>/dev/null || true
+  for sub in storage snapshot project shell; do
+    sync_nonempty_dir ".local/share/opencode/${'$'}sub" "${'$'}STAGE_HOME"
   done
 fi
 
 if [ -d "${'$'}HOME/.config/opencode" ]; then
-  mkdir -p "${'$'}CORE_HOME/.config/opencode"
-  cp -a "${'$'}HOME/.config/opencode/." "${'$'}CORE_HOME/.config/opencode/" 2>/dev/null || true
-  rm -f "${'$'}CORE_HOME/.config/opencode/auth.json" 2>/dev/null || true
+  mkdir -p "${'$'}STAGE_HOME/.config/opencode"
+  if command -v rsync >/dev/null 2>&1; then
+    rsync -a --exclude='auth.json' "${'$'}HOME/.config/opencode/" "${'$'}STAGE_HOME/.config/opencode/" 2>/dev/null || true
+  else
+    cp -a "${'$'}HOME/.config/opencode/." "${'$'}STAGE_HOME/.config/opencode/" 2>/dev/null || true
+    rm -f "${'$'}STAGE_HOME/.config/opencode/auth.json" 2>/dev/null || true
+  fi
 fi
-copy_rel ".agents/skills" "${'$'}CORE_HOME"
+sync_nonempty_dir ".agents/skills" "${'$'}STAGE_HOME"
 
 # 3. Codex CLI (config, history, sessions, skills; auth.json goes to encrypted secrets)
 if [ -d "${'$'}HOME/.codex" ]; then
-  mkdir -p "${'$'}CORE_HOME/.codex"
-  for item in config.toml config.json history.jsonl sessions skills instructions.md; do
-    [ -e "${'$'}HOME/.codex/${'$'}item" ] && cp -a "${'$'}HOME/.codex/${'$'}item" "${'$'}CORE_HOME/.codex/" 2>/dev/null || true
+  for f in .codex/config.toml .codex/config.json .codex/history.jsonl .codex/instructions.md; do
+    copy_nonempty_file "${'$'}f" "${'$'}STAGE_HOME"
+  done
+  for sub in sessions skills; do
+    sync_nonempty_dir ".codex/${'$'}sub" "${'$'}STAGE_HOME"
   done
 fi
 
-# 4. Gemini CLI (settings, history, chats, skills; oauth_creds/google_accounts/.env go to secrets)
+# 4. Gemini CLI (settings, history, chats, skills; oauth/accounts/.env go to secrets)
 if [ -d "${'$'}HOME/.gemini" ]; then
-  mkdir -p "${'$'}CORE_HOME/.gemini"
-  for item in settings.json GEMINI.md history skills commands; do
-    [ -e "${'$'}HOME/.gemini/${'$'}item" ] && cp -a "${'$'}HOME/.gemini/${'$'}item" "${'$'}CORE_HOME/.gemini/" 2>/dev/null || true
+  for f in .gemini/settings.json .gemini/GEMINI.md; do
+    copy_nonempty_file "${'$'}f" "${'$'}STAGE_HOME"
   done
-  if [ -d "${'$'}HOME/.gemini/tmp" ]; then
-    (cd "${'$'}HOME/.gemini" && find tmp -maxdepth 3 \( -name 'chats' -o -name '*.json' \) -exec cp --parents -a {} "${'$'}CORE_HOME/.gemini/" \; 2>/dev/null) || true
+  for sub in history skills commands; do
+    sync_nonempty_dir ".gemini/${'$'}sub" "${'$'}STAGE_HOME"
+  done
+  if [ -d "${'$'}HOME/.gemini/tmp" ] && [ -n "${'$'}(ls -A "${'$'}HOME/.gemini/tmp" 2>/dev/null)" ]; then
+    mkdir -p "${'$'}STAGE_HOME/.gemini"
+    (cd "${'$'}HOME/.gemini" && find tmp -maxdepth 4 \( -name 'chats' -o -name '*.json' \) -exec cp --parents -a {} "${'$'}STAGE_HOME/.gemini/" \; 2>/dev/null) || true
   fi
 fi
 
 # 5. Claude CLI (settings, projects, history, commands, skills; credentials go to secrets)
 if [ -d "${'$'}HOME/.claude" ]; then
-  mkdir -p "${'$'}CORE_HOME/.claude"
-  for item in settings.json settings.local.json history.jsonl projects commands skills; do
-    [ -e "${'$'}HOME/.claude/${'$'}item" ] && cp -a "${'$'}HOME/.claude/${'$'}item" "${'$'}CORE_HOME/.claude/" 2>/dev/null || true
+  for f in .claude/settings.json .claude/settings.local.json .claude/history.jsonl; do
+    copy_nonempty_file "${'$'}f" "${'$'}STAGE_HOME"
+  done
+  for sub in projects commands skills; do
+    sync_nonempty_dir ".claude/${'$'}sub" "${'$'}STAGE_HOME"
   done
 fi
 
-# 6. Other CLI non-secret configs (gh config.yml)
-if [ -f "${'$'}HOME/.config/gh/config.yml" ]; then
-  copy_rel ".config/gh/config.yml" "${'$'}CORE_HOME"
+# 6. GitHub CLI non-secret config
+copy_nonempty_file ".config/gh/config.yml" "${'$'}STAGE_HOME"
+
+# Atomically promote staged snapshot into .persist/home/ via rsync
+if command -v rsync >/dev/null 2>&1; then
+  rsync -a --delete "${'$'}STAGE_HOME/" "${'$'}PERSIST_HOME/"
+else
+  rm -rf "${'$'}PERSIST_HOME"
+  mv "${'$'}STAGE_HOME" "${'$'}PERSIST_HOME"
 fi
 
-# Package core archive and verify BEFORE replacing existing backup
+# Package verified core.tar.gz fallback archive atomically as well
 CORE_TMP="${'$'}PERSIST_DIR/core.tar.gz.tmp"
-tar -czf "${'$'}CORE_TMP" -C "${'$'}STAGE/core" home
+tar -czf "${'$'}CORE_TMP" -C "${'$'}PERSIST_DIR" home
 tar -tzf "${'$'}CORE_TMP" >/dev/null
 mv -f "${'$'}CORE_TMP" "${'$'}PERSIST_DIR/core.tar.gz"
 CORE_SHA="${'$'}(sha256sum "${'$'}PERSIST_DIR/core.tar.gz" | awk '{print ${'$'}1}')"
@@ -368,22 +462,22 @@ CORE_SHA="${'$'}(sha256sum "${'$'}PERSIST_DIR/core.tar.gz" | awk '{print ${'$'}1
 SECRETS_INCLUDED="false"
 SECRETS_SHA=""
 if [ -n "${'$'}PASSKEY" ] && command -v openssl >/dev/null 2>&1; then
-  copy_rel ".local/share/opencode/auth.json" "${'$'}SECRET_HOME"
-  copy_rel ".config/opencode/auth.json" "${'$'}SECRET_HOME"
-  copy_rel ".codex/auth.json" "${'$'}SECRET_HOME"
-  copy_rel ".gemini/oauth_creds.json" "${'$'}SECRET_HOME"
-  copy_rel ".gemini/google_accounts.json" "${'$'}SECRET_HOME"
-  copy_rel ".gemini/.env" "${'$'}SECRET_HOME"
-  copy_rel ".claude/.credentials.json" "${'$'}SECRET_HOME"
-  copy_rel ".claude.json" "${'$'}SECRET_HOME"
-  copy_rel ".config/gh/hosts.yml" "${'$'}SECRET_HOME"
-  copy_rel ".npmrc" "${'$'}SECRET_HOME"
+  copy_nonempty_file ".local/share/opencode/auth.json" "${'$'}SECRET_HOME"
+  copy_nonempty_file ".config/opencode/auth.json" "${'$'}SECRET_HOME"
+  copy_nonempty_file ".codex/auth.json" "${'$'}SECRET_HOME"
+  copy_nonempty_file ".gemini/oauth_creds.json" "${'$'}SECRET_HOME"
+  copy_nonempty_file ".gemini/google_accounts.json" "${'$'}SECRET_HOME"
+  copy_nonempty_file ".gemini/.env" "${'$'}SECRET_HOME"
+  copy_nonempty_file ".claude/.credentials.json" "${'$'}SECRET_HOME"
+  copy_nonempty_file ".claude.json" "${'$'}SECRET_HOME"
+  copy_nonempty_file ".config/gh/hosts.yml" "${'$'}SECRET_HOME"
+  copy_nonempty_file ".npmrc" "${'$'}SECRET_HOME"
   if [ -d "${'$'}HOME/.ssh" ]; then
     mkdir -p "${'$'}SECRET_HOME/.ssh"
     for f in "${'$'}HOME/.ssh"/*; do
       [ -f "${'$'}f" ] || continue
       case "${'$'}(basename "${'$'}f")" in
-        *.pub|config|known_hosts|agent*) continue ;;
+        *.pub|authorized_keys|config|known_hosts|agent*) continue ;;
         *) cp -a "${'$'}f" "${'$'}SECRET_HOME/.ssh/" 2>/dev/null || true ;;
       esac
     done
@@ -408,7 +502,7 @@ fi
 MANIFEST_TMP="${'$'}PERSIST_DIR/manifest.json.tmp"
 cat > "${'$'}MANIFEST_TMP" <<EOF
 {
-  "version": 2,
+  "version": 3,
   "updatedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "reason": "${'$'}REASON",
   "host": "$(hostname 2>/dev/null || echo codespace)",
@@ -423,7 +517,7 @@ mv -f "${'$'}MANIFEST_TMP" "${'$'}PERSIST_DIR/manifest.json"
 # 9. Commit & push safely to remote if inside a git repo (never abort or wipe on offline error)
 cd "${'$'}REPO_ROOT"
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  git add -f .persist/core.tar.gz .persist/manifest.json .persist/.gitignore .persist/README.md 2>/dev/null || true
+  git add -f .persist/home .persist/core.tar.gz .persist/manifest.json .persist/.gitignore .persist/README.md 2>/dev/null || true
   if [ -f ".persist/secrets.enc" ]; then
     git add -f .persist/secrets.enc 2>/dev/null || true
   fi
@@ -463,8 +557,28 @@ log() {
 SCRIPT_DIR="$(cd "$(dirname "${'$'}{BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${'$'}SCRIPT_DIR/.." && pwd)"
 PERSIST_DIR="${'$'}REPO_ROOT/.persist"
+PERSIST_HOME="${'$'}PERSIST_DIR/home"
 
-if [ ! -f "${'$'}PERSIST_DIR/core.tar.gz" ]; then
+# 0. Immediately restore SSH authorized_keys & start sshd so Android SSH tunnel never hangs
+mkdir -p "${'$'}HOME/.ssh"
+chmod 700 "${'$'}HOME/.ssh"
+if [ -f "${'$'}PERSIST_HOME/.ssh/authorized_keys" ] && [ -s "${'$'}PERSIST_HOME/.ssh/authorized_keys" ]; then
+  touch "${'$'}HOME/.ssh/authorized_keys"
+  while IFS= read -r keyline || [ -n "${'$'}keyline" ]; do
+    [ -n "${'$'}keyline" ] || continue
+    grep -Fqx "${'$'}keyline" "${'$'}HOME/.ssh/authorized_keys" 2>/dev/null || printf '%s\n' "${'$'}keyline" >> "${'$'}HOME/.ssh/authorized_keys"
+  done < "${'$'}PERSIST_HOME/.ssh/authorized_keys"
+fi
+[ -f "${'$'}HOME/.ssh/authorized_keys" ] && chmod 600 "${'$'}HOME/.ssh/authorized_keys" || true
+
+if command -v sshd >/dev/null 2>&1 || [ -x /usr/sbin/sshd ]; then
+  if ! pgrep -x sshd >/dev/null 2>&1; then
+    mkdir -p /var/run/sshd 2>/dev/null || sudo mkdir -p /var/run/sshd 2>/dev/null || true
+    /usr/sbin/sshd 2>/dev/null || sudo /usr/sbin/sshd 2>/dev/null || service ssh start 2>/dev/null || sudo service ssh start 2>/dev/null || true
+  fi
+fi
+
+if [ ! -d "${'$'}PERSIST_HOME" ] && [ ! -f "${'$'}PERSIST_DIR/core.tar.gz" ]; then
   log "No backup found yet in ${'$'}PERSIST_DIR (skipping)."
   exit 0
 fi
@@ -478,10 +592,10 @@ if [ "${'$'}STARTUP" -eq 1 ] && [ "${'$'}FORCE" -eq 0 ] && [ -f "${'$'}STAMP_FIL
   fi
 fi
 
-LOCK_FILE="/tmp/codespace-persist.lock"
+LOCK_FILE="/tmp/persist-backup.lock"
 exec 9>"${'$'}LOCK_FILE"
 if ! flock -n 9; then
-  log "Another sync is already running; skipping restore."
+  log "Another backup/restore sync is active; skipping restore."
   exit 0
 fi
 
@@ -489,36 +603,57 @@ STAGE="$(mktemp -d /tmp/codespace-persist-restore.XXXXXX)"
 cleanup() {
   rm -rf "${'$'}STAGE" 2>/dev/null || true
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
-# Verify archive integrity before touching HOME
-if ! tar -tzf "${'$'}PERSIST_DIR/core.tar.gz" >/dev/null 2>&1; then
-  log "ERROR: core.tar.gz failed integrity check; aborting restore without modifying HOME."
-  exit 1
-fi
-
-if [ -f "${'$'}PERSIST_DIR/manifest.json" ] && command -v python3 >/dev/null 2>&1; then
-  EXPECTED_SHA="$(python3 -c "import json; print(json.load(open('${'$'}PERSIST_DIR/manifest.json')).get('coreSha256',''))" 2>/dev/null || true)"
-  ACTUAL_SHA="$(sha256sum "${'$'}PERSIST_DIR/core.tar.gz" | awk '{print ${'$'}1}')"
-  if [ -n "${'$'}EXPECTED_SHA" ] && [ "${'$'}EXPECTED_SHA" != "${'$'}ACTUAL_SHA" ]; then
-    log "ERROR: core.tar.gz SHA-256 mismatch; aborting restore."
-    exit 1
-  fi
-fi
-
-# Keep safety copy of pre-restore configs once per boot
+# Keep one safety copy of container default shell configs per boot
 if [ ! -d "/tmp/persist-pre-restore.bak" ]; then
   mkdir -p /tmp/persist-pre-restore.bak
   cp -a "${'$'}HOME/.bashrc" "${'$'}HOME/.profile" /tmp/persist-pre-restore.bak/ 2>/dev/null || true
 fi
 
-mkdir -p "${'$'}STAGE/core"
-tar -xzf "${'$'}PERSIST_DIR/core.tar.gz" -C "${'$'}STAGE/core"
-if [ -d "${'$'}STAGE/core/home" ]; then
-  cp -a "${'$'}STAGE/core/home/." "${'$'}HOME/"
+SRC_HOME=""
+if [ -d "${'$'}PERSIST_HOME" ] && [ -n "${'$'}(ls -A "${'$'}PERSIST_HOME" 2>/dev/null)" ]; then
+  SRC_HOME="${'$'}PERSIST_HOME"
+elif [ -f "${'$'}PERSIST_DIR/core.tar.gz" ]; then
+  if ! tar -tzf "${'$'}PERSIST_DIR/core.tar.gz" >/dev/null 2>&1; then
+    log "ERROR: core.tar.gz failed integrity check; aborting restore."
+    exit 1
+  fi
+  if [ -f "${'$'}PERSIST_DIR/manifest.json" ] && command -v python3 >/dev/null 2>&1; then
+    EXPECTED_SHA="$(python3 -c "import json; print(json.load(open('${'$'}PERSIST_DIR/manifest.json')).get('coreSha256',''))" 2>/dev/null || true)"
+    ACTUAL_SHA="$(sha256sum "${'$'}PERSIST_DIR/core.tar.gz" | awk '{print ${'$'}1}')"
+    if [ -n "${'$'}EXPECTED_SHA" ] && [ "${'$'}EXPECTED_SHA" != "${'$'}ACTUAL_SHA" ]; then
+      log "ERROR: core.tar.gz SHA-256 mismatch; aborting restore."
+      exit 1
+    fi
+  fi
+  mkdir -p "${'$'}STAGE/core"
+  tar -xzf "${'$'}PERSIST_DIR/core.tar.gz" -C "${'$'}STAGE/core"
+  [ -d "${'$'}STAGE/core/home" ] && SRC_HOME="${'$'}STAGE/core/home"
 fi
 
-# Decrypt and restore secrets if key is configured
+merge_tree() {
+  local src="${'$'}1"
+  local dst="${'$'}2"
+  [ -d "${'$'}src" ] || return 0
+  mkdir -p "${'$'}dst"
+  if command -v rsync >/dev/null 2>&1; then
+    # Ignore vanishing files & never overwrite non-empty target files with 0-byte placeholders
+    rsync -a --min-size=1 "${'$'}src/" "${'$'}dst/" 2>/dev/null || true
+  else
+    cp -a "${'$'}src/." "${'$'}dst/" 2>/dev/null || true
+  fi
+}
+
+if [ -n "${'$'}SRC_HOME" ]; then
+  # Clean SQLite WAL/SHM before replacing opencode.db from clean snapshot
+  if [ -f "${'$'}SRC_HOME/.local/share/opencode/opencode.db" ] && [ -s "${'$'}SRC_HOME/.local/share/opencode/opencode.db" ]; then
+    rm -f "${'$'}HOME/.local/share/opencode/opencode.db-wal" "${'$'}HOME/.local/share/opencode/opencode.db-shm" 2>/dev/null || true
+  fi
+  merge_tree "${'$'}SRC_HOME" "${'$'}HOME"
+fi
+
+# Decrypt and restore secrets if CODESPACE_PERSIST_KEY is configured
 KEY_FILE="${'$'}HOME/.config/codespace-persist/key"
 PASSKEY="${'$'}{CODESPACE_PERSIST_KEY:-}"
 if [ -z "${'$'}PASSKEY" ] && [ -r "${'$'}KEY_FILE" ]; then
@@ -534,7 +669,7 @@ if [ -f "${'$'}PERSIST_DIR/secrets.enc" ]; then
        tar -tzf "${'$'}STAGE/secrets.tar.gz" >/dev/null 2>&1; then
       tar -xzf "${'$'}STAGE/secrets.tar.gz" -C "${'$'}STAGE/secrets"
       if [ -d "${'$'}STAGE/secrets/home" ]; then
-        cp -a "${'$'}STAGE/secrets/home/." "${'$'}HOME/"
+        merge_tree "${'$'}STAGE/secrets/home" "${'$'}HOME"
         SECRETS_RESTORED="true"
       fi
     else
@@ -545,6 +680,24 @@ if [ -f "${'$'}PERSIST_DIR/secrets.enc" ]; then
     log "Notice: secrets.enc exists; configure CODESPACE_PERSIST_KEY to restore auth/SSH credentials."
   fi
 fi
+
+# Re-ensure shell hook sourcing even after restoring .bashrc / .profile
+HOOK_MARKER="# >>> codespace-persist >>>"
+HOOK_END="# <<< codespace-persist <<<"
+HOOK_BLOCK="${'$'}(cat <<EOF
+${'$'}HOOK_MARKER
+if [ -f "${'$'}REPO_ROOT/.devcontainer/shell-hook.sh" ]; then
+  source "${'$'}REPO_ROOT/.devcontainer/shell-hook.sh"
+fi
+${'$'}HOOK_END
+EOF
+)"
+for rc_file in "${'$'}HOME/.bashrc" "${'$'}HOME/.profile"; do
+  touch "${'$'}rc_file"
+  if ! grep -Fq "${'$'}HOOK_MARKER" "${'$'}rc_file" 2>/dev/null; then
+    printf '\n%s\n' "${'$'}HOOK_BLOCK" >> "${'$'}rc_file"
+  fi
+done
 
 if [ -d "${'$'}HOME/.ssh" ]; then
   chmod 700 "${'$'}HOME/.ssh" 2>/dev/null || true
@@ -559,9 +712,11 @@ fi
 
 for authfile in \
   "${'$'}HOME/.local/share/opencode/auth.json" \
+  "${'$'}HOME/.config/opencode/auth.json" \
   "${'$'}HOME/.codex/auth.json" \
   "${'$'}HOME/.gemini/oauth_creds.json" \
   "${'$'}HOME/.claude/.credentials.json" \
+  "${'$'}HOME/.claude.json" \
   "${'$'}HOME/.config/gh/hosts.yml"; do
   [ -f "${'$'}authfile" ] && chmod 600 "${'$'}authfile" 2>/dev/null || true
 done
