@@ -6,7 +6,7 @@ import java.nio.CharBuffer
 import java.nio.charset.CodingErrorAction
 
 data class TermCell(
-    val ch: Char = ' ',
+    val codePoint: Int = ' '.code,
     val fg: Int = DEFAULT_FG,
     val bg: Int = DEFAULT_BG,
     val bold: Boolean = false,
@@ -15,6 +15,16 @@ data class TermCell(
     val underline: Boolean = false,
     val inverse: Boolean = false
 ) {
+    fun appendTo(sb: StringBuilder) {
+        if (codePoint <= 0xFFFF) {
+            sb.append(codePoint.toChar())
+        } else {
+            sb.append(Character.toChars(codePoint))
+        }
+    }
+
+    fun isBlankSpace(): Boolean = codePoint == ' '.code
+
     companion object {
         const val DEFAULT_FG = 0xFFF1F5F9.toInt()
         const val DEFAULT_BG = 0x00000000
@@ -24,7 +34,13 @@ data class TermCell(
 
 data class TerminalLineSnapshot(
     val cells: List<TermCell>
-)
+) {
+    fun toTrimmedString(): String {
+        val sb = StringBuilder(cells.size)
+        cells.forEach { it.appendTo(sb) }
+        return sb.toString().trimEnd()
+    }
+}
 
 data class TerminalSnapshot(
     val cols: Int,
@@ -59,6 +75,7 @@ class TerminalEmulator(
     private var cursorRow = 0
     private var cursorCol = 0
     private var pendingWrap = false
+    private var pendingHighSurrogate: Char = '\u0000'
     private var savedCursorRow = 0
     private var savedCursorCol = 0
     private var savedAltCursorRow = 0
@@ -67,7 +84,7 @@ class TerminalEmulator(
     private var applicationCursorKeys = false
     private var isAltScreen = false
     private var bracketedPasteMode = false
-    private var mouseTrackingMask = 0 // bit 0=1000, bit 1=1002, bit 2=1003
+    private var mouseTrackingMask = 0 // bit 0=1000, bit 1=1002, bit 2=1003, bit 3=9
     private var mouseSgrMode = false
     private var windowTitle = "codespace"
 
@@ -199,15 +216,33 @@ class TerminalEmulator(
     fun dumpPlainText(): String = synchronized(lock) {
         val sb = StringBuilder()
         for (line in scrollback) {
-            sb.appendLine(line.cells.joinToString("") { it.ch.toString() }.trimEnd())
+            sb.appendLine(line.toTrimmedString())
         }
         for (row in grid) {
-            sb.appendLine(row.joinToString("") { it.ch.toString() }.trimEnd())
+            sb.appendLine(TerminalLineSnapshot(row.toList()).toTrimmedString())
         }
         sb.toString().trimEnd()
     }
 
     private fun processChar(ch: Char, replies: MutableList<ByteArray>) {
+        if (pendingHighSurrogate != '\u0000') {
+            val high = pendingHighSurrogate
+            pendingHighSurrogate = '\u0000'
+            if (Character.isLowSurrogate(ch)) {
+                val cp = Character.toCodePoint(high, ch)
+                if (parseState == ParseState.NORMAL) {
+                    putCodePoint(cp)
+                } else if (parseState == ParseState.OSC && oscBuffer.length < 2048) {
+                    oscBuffer.append(high).append(ch)
+                }
+                return
+            }
+        }
+        if (Character.isHighSurrogate(ch)) {
+            pendingHighSurrogate = ch
+            return
+        }
+
         when (parseState) {
             ParseState.NORMAL -> when (ch) {
                 '\u001b' -> parseState = ParseState.ESC
@@ -246,7 +281,7 @@ class TerminalEmulator(
                 '\u0007', '\u0000', '\u000e', '\u000f', '\u0018', '\u001a' -> Unit
                 else -> {
                     if (ch >= ' ') {
-                        putChar(ch)
+                        putCodePoint(ch.code)
                     }
                 }
             }
@@ -348,14 +383,23 @@ class TerminalEmulator(
         }
     }
 
-    private fun putChar(ch: Char) {
+    private fun isZeroWidthCodePoint(cp: Int): Boolean {
+        if (cp in 0xFE00..0xFE0F || cp in 0x200B..0x200F || cp in 0xE0100..0xE01EF) return true
+        val type = Character.getType(cp)
+        return type == Character.NON_SPACING_MARK.toInt() ||
+            type == Character.ENCLOSING_MARK.toInt() ||
+            type == Character.FORMAT.toInt()
+    }
+
+    private fun putCodePoint(cp: Int) {
+        if (isZeroWidthCodePoint(cp)) return
         if (pendingWrap) {
             cursorCol = 0
             pendingWrap = false
             lineFeed()
         }
         val cell = TermCell(
-            ch = ch,
+            codePoint = cp,
             fg = curFg,
             bg = curBg,
             bold = curBold,
@@ -422,11 +466,9 @@ class TerminalEmulator(
         when (code) {
             0, 2 -> if (arg.isNotEmpty()) windowTitle = arg
             10 -> if (arg == "?") {
-                // Report default foreground (#F1F5F9) for dark-mode TUI detection
                 replies.add("\u001b]10;rgb:f1f1/f5f5/f9f9$terminator".toByteArray(Charsets.US_ASCII))
             }
             11 -> if (arg == "?") {
-                // Report OLED dark background (#0A0E14) so OpenCode/BubbleTea immediately uses dark theme
                 replies.add("\u001b]11;rgb:0a0a/0e0e/1414$terminator".toByteArray(Charsets.US_ASCII))
             }
         }
@@ -456,6 +498,7 @@ class TerminalEmulator(
                 'h' -> params.forEach { mode ->
                     when (mode) {
                         1 -> applicationCursorKeys = true
+                        9 -> mouseTrackingMask = mouseTrackingMask or 8
                         25 -> cursorVisible = true
                         47, 1047, 1049 -> enterAltScreen()
                         1000 -> mouseTrackingMask = mouseTrackingMask or 1
@@ -468,6 +511,7 @@ class TerminalEmulator(
                 'l' -> params.forEach { mode ->
                     when (mode) {
                         1 -> applicationCursorKeys = false
+                        9 -> mouseTrackingMask = mouseTrackingMask and 8.inv()
                         25 -> cursorVisible = false
                         47, 1047, 1049 -> exitAltScreen()
                         1000 -> mouseTrackingMask = mouseTrackingMask and 1.inv()
@@ -481,7 +525,6 @@ class TerminalEmulator(
             return
         }
 
-        // Ignore intermediate modifier CSIs like DECSCUSR ("2 q")
         if (clean.endsWith(" ")) return
 
         if (cmd == 'm') {
@@ -495,7 +538,6 @@ class TerminalEmulator(
 
         when (cmd) {
             'c' -> if (pZero(0) == 0) {
-                // Primary Device Attributes: VT220 with ANSI color
                 replies.add("\u001b[?62;22c".toByteArray(Charsets.US_ASCII))
             }
             'n' -> when (pZero(0)) {
@@ -698,7 +740,6 @@ class TerminalEmulator(
                     val color = xterm256Color(idx)
                     if (isFg) curFg = color else curBg = color
                 } else if (mode == 2) {
-                    // Format can be 38:2:r:g:b or 38:2:colorspace:r:g:b (e.g. 38:2::r:g:b)
                     val hasColorSpace = parts.size >= 6
                     val offset = if (hasColorSpace) 3 else 2
                     val r = (parts.getOrNull(offset)?.toIntOrNull() ?: 0).coerceIn(0, 255)
@@ -763,7 +804,7 @@ class TerminalEmulator(
     }
 
     private fun blankCellWithBce(): TermCell =
-        if (curBg == TermCell.DEFAULT_BG) TermCell.EMPTY else TermCell(ch = ' ', fg = curFg, bg = curBg)
+        if (curBg == TermCell.DEFAULT_BG) TermCell.EMPTY else TermCell(codePoint = ' '.code, fg = curFg, bg = curBg)
 
     private fun clearRowRange(row: Int, startCol: Int, endCol: Int) {
         if (row !in 0 until rows) return
@@ -814,5 +855,60 @@ class TerminalEmulator(
         }
 
         fun resolveComposeColor(argb: Int): Color = Color(argb)
+
+        fun findWordBounds(line: TerminalLineSnapshot, col: Int): Pair<Int, Int> {
+            val cells = line.cells
+            if (cells.isEmpty()) return 0 to 0
+            val idx = col.coerceIn(0, cells.lastIndex)
+            val centerCp = cells[idx].codePoint
+            if (centerCp == ' '.code) return idx to idx
+
+            fun isWordChar(cp: Int): Boolean =
+                cp != ' '.code && cp != '\t'.code && cp != '\u0000'.code
+
+            var start = idx
+            while (start > 0 && isWordChar(cells[start - 1].codePoint)) {
+                start--
+            }
+            var end = idx
+            while (end < cells.lastIndex && isWordChar(cells[end + 1].codePoint)) {
+                end++
+            }
+            return start to end
+        }
+
+        fun extractSelection(
+            lines: List<TerminalLineSnapshot>,
+            startRow: Int,
+            startCol: Int,
+            endRow: Int,
+            endCol: Int
+        ): String {
+            if (lines.isEmpty()) return ""
+            val (sr, sc, er, ec) = if (startRow < endRow || (startRow == endRow && startCol <= endCol)) {
+                listOf(startRow, startCol, endRow, endCol)
+            } else {
+                listOf(endRow, endCol, startRow, startCol)
+            }
+            val clampedSr = sr.coerceIn(0, lines.lastIndex)
+            val clampedEr = er.coerceIn(clampedSr, lines.lastIndex)
+            val out = StringBuilder()
+            for (r in clampedSr..clampedEr) {
+                val cells = lines[r].cells
+                if (cells.isEmpty()) {
+                    if (r < clampedEr) out.append('\n')
+                    continue
+                }
+                val from = if (r == clampedSr) sc.coerceIn(0, cells.lastIndex) else 0
+                val to = if (r == clampedEr) ec.coerceIn(from, cells.lastIndex) else cells.lastIndex
+                val rowSb = StringBuilder(to - from + 1)
+                for (c in from..to) {
+                    cells[c].appendTo(rowSb)
+                }
+                out.append(rowSb.toString().trimEnd())
+                if (r < clampedEr) out.append('\n')
+            }
+            return out.toString()
+        }
     }
 }

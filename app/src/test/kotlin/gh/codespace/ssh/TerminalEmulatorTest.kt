@@ -55,12 +55,30 @@ class TerminalEmulatorTest {
         assertTrue(snap.mouseSgrMode)
         assertTrue(snap.bracketedPasteMode)
         assertEquals(0xFF22D3EE.toInt(), snap.screen[0].cells[0].fg)
-        assertEquals('S', snap.screen[1].cells[0].ch)
+        assertEquals('S'.code, snap.screen[1].cells[0].codePoint)
         assertEquals(1, snap.cursorRow)
         assertEquals(6, snap.cursorCol)
         assertEquals(0xFF38BDF8.toInt(), snap.screen[1].cells[10].bg)
 
         assertTrue("Expected CPR reply, got: $replies", replies.any { it == "\u001b[2;7R" })
         assertTrue("Expected OSC 11 dark bg reply, got: $replies", replies.any { it.startsWith("\u001b]11;rgb:") })
+    }
+
+    @Test
+    fun surrogateEmojiWordBoundsAndMultiLineSelectionWorkCleanly() {
+        val emulator = TerminalEmulator(initialCols = 40, initialRows = 6)
+        val input = "echo 🚀 opencode\r\n/workspaces/codespace-ssh".toByteArray(Charsets.UTF_8)
+        emulator.feed(input, input.size)
+
+        val snap = emulator.snapshot()
+        // 🚀 (U+1F680) should occupy 1 codePoint cell at col 5, space at col 6, 'o' at col 7
+        assertEquals(0x1F680, snap.screen[0].cells[5].codePoint)
+        assertEquals('o'.code, snap.screen[0].cells[7].codePoint)
+
+        val (ws, we) = TerminalEmulator.findWordBounds(snap.screen[0], 10)
+        assertEquals("opencode", TerminalEmulator.extractSelection(snap.screen, 0, ws, 0, we))
+
+        val multi = TerminalEmulator.extractSelection(snap.screen, 0, ws, 1, 10)
+        assertEquals("opencode\n/workspaces", multi)
     }
 }

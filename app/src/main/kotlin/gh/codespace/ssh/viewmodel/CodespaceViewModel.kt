@@ -847,9 +847,7 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         val session = sessions[name] ?: return
         val snap = session.emulator.snapshot()
         val lines = if (snap.isAltScreen) snap.screen else (snap.scrollback + snap.screen)
-        val text = lines.joinToString("\n") { row ->
-            buildString { row.cells.forEach { append(it.ch) } }.trimEnd()
-        }.trim()
+        val text = lines.joinToString("\n") { it.toTrimmedString() }.trim()
         copyToClipboard("Terminal Output", text)
     }
 
