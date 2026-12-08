@@ -72,6 +72,25 @@ class SecureCredentialStore(context: Context) {
         prefs.edit().putString(KEY_LOCAL_TREE_URI, uriString).apply()
     }
 
+    fun getOrCreatePersistKey(): String {
+        val existing = prefs.getString(KEY_PERSIST_PASSPHRASE, "") ?: ""
+        if (existing.isNotBlank()) return existing
+        val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+        val rnd = java.security.SecureRandom()
+        val generated = buildString(32) {
+            repeat(32) { append(alphabet[rnd.nextInt(alphabet.length)]) }
+        }
+        prefs.edit().putString(KEY_PERSIST_PASSPHRASE, generated).apply()
+        return generated
+    }
+
+    fun savePersistKey(key: String) {
+        val cleaned = key.trim()
+        if (cleaned.isNotEmpty()) {
+            prefs.edit().putString(KEY_PERSIST_PASSPHRASE, cleaned).apply()
+        }
+    }
+
     companion object {
         private const val KEY_GITHUB_TOKEN = "github_oauth_token"
         private const val KEY_USER_LOGIN = "github_user_login"
@@ -79,5 +98,6 @@ class SecureCredentialStore(context: Context) {
         private const val KEY_USER_AVATAR = "github_user_avatar"
         private const val KEY_ACTIVE_CODESPACE = "active_codespace"
         private const val KEY_LOCAL_TREE_URI = "local_tree_uri"
+        private const val KEY_PERSIST_PASSPHRASE = "codespace_persist_passkey"
     }
 }

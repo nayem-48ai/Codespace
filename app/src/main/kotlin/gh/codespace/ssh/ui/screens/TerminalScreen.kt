@@ -1,10 +1,12 @@
 package gh.codespace.ssh.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -23,18 +25,25 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.Restore
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -44,9 +53,11 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedIconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -240,6 +251,15 @@ fun TerminalScreen(
                 },
                 onAutoFit = {
                     userAdjustedFont = false
+                },
+                onInjectPersistence = {
+                    viewModel.injectPersistenceInActiveWorkspace()
+                },
+                onBackupNow = {
+                    viewModel.backupActiveCodespaceNow()
+                },
+                onRestoreNow = {
+                    viewModel.restoreActiveCodespaceNow()
                 },
                 onSendCommand = { cmd ->
                     viewModel.sendPtyText("$cmd\r")
@@ -723,6 +743,9 @@ private fun TerminalDrawerContent(
     onDecreaseFont: () -> Unit,
     onIncreaseFont: () -> Unit,
     onAutoFit: () -> Unit,
+    onInjectPersistence: () -> Unit,
+    onBackupNow: () -> Unit,
+    onRestoreNow: () -> Unit,
     onSendCommand: (String) -> Unit,
     onCopyBuffer: () -> Unit,
     onClear: () -> Unit,
@@ -730,9 +753,14 @@ private fun TerminalDrawerContent(
     onSwitchCodespaces: () -> Unit
 ) {
     val activeSession = uiState.activeSession
+    val activeCs = uiState.codespaces.firstOrNull { it.name == uiState.activeSessionName }
+    val isPublicRepo = activeCs?.repoPrivate == false
+    val isConnected = activeSession?.isConnected == true
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -740,10 +768,10 @@ private fun TerminalDrawerContent(
 
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "Font ${String.format("%.1f", fontSizeSp)}sp ($cols cols)",
                     style = MaterialTheme.typography.bodyLarge
@@ -754,13 +782,134 @@ private fun TerminalDrawerContent(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = onAutoFit) { Text("Auto") }
-                IconButton(onClick = onDecreaseFont) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    onClick = onAutoFit,
+                    contentPadding = PaddingValues(horizontal = 8.dp),
+                    modifier = Modifier.testTag("drawer_font_auto")
+                ) {
+                    Text("Auto")
+                }
+                OutlinedIconButton(
+                    onClick = onDecreaseFont,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier
+                        .size(40.dp)
+                        .testTag("drawer_font_decrease")
+                ) {
                     Icon(Icons.Filled.Remove, contentDescription = "Decrease font")
                 }
-                IconButton(onClick = onIncreaseFont) {
+                OutlinedIconButton(
+                    onClick = onIncreaseFont,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier
+                        .size(40.dp)
+                        .testTag("drawer_font_increase")
+                ) {
                     Icon(Icons.Filled.Add, contentDescription = "Increase font")
+                }
+            }
+        }
+
+        // Workspace Backup & Restore (.devcontainer + .persist)
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(
+                1.dp,
+                if (isPublicRepo) AmberGlow.copy(alpha = 0.6f) else MaterialTheme.colorScheme.outline
+            ),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Codespace Persistence (.persist)",
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = if (isPublicRepo) Icons.Filled.Warning else Icons.Filled.Lock,
+                            contentDescription = null,
+                            tint = if (isPublicRepo) AmberGlow else EmeraldMint,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = if (isPublicRepo) "Public repo" else "Private repo",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isPublicRepo) AmberGlow else EmeraldMint
+                        )
+                    }
+                }
+                Text(
+                    text = if (isPublicRepo) {
+                        "Public repository: sensitive auth & SSH keys are AES-256 encrypted via CODESPACE_PERSIST_KEY (skipped if key missing)."
+                    } else {
+                        "Preserves shell, opencode, codex, gemini, claude & gh config safely across rebuilds."
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (uiState.isPersistSyncing) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+                if (uiState.persistStatusMessage.isNotBlank()) {
+                    Text(
+                        text = uiState.persistStatusMessage,
+                        fontFamily = MonoFontFamily,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilledTonalButton(
+                        onClick = onBackupNow,
+                        enabled = isConnected && !uiState.isPersistSyncing,
+                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("drawer_persist_backup_button")
+                    ) {
+                        Icon(Icons.Filled.Backup, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Backup Now", maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = onRestoreNow,
+                        enabled = isConnected && !uiState.isPersistSyncing,
+                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("drawer_persist_restore_button")
+                    ) {
+                        Icon(Icons.Filled.Restore, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Restore", maxLines = 1)
+                    }
+                }
+                OutlinedButton(
+                    onClick = onInjectPersistence,
+                    enabled = activeSession != null && !uiState.isPersistSyncing,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("drawer_persist_inject_button")
+                ) {
+                    Icon(Icons.Filled.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Install / Sync .devcontainer Scripts")
                 }
             }
         }

@@ -18,19 +18,30 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -41,11 +52,13 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -56,7 +69,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import gh.codespace.ssh.data.CodespaceInfo
@@ -88,9 +103,24 @@ fun CodespacesScreen(
         CreateCodespaceDialog(
             uiState = uiState,
             onDismiss = onDismissCreateDialog,
-            onCreate = { repo, branch ->
+            onCreateExisting = { repo, branch, autoInjectPersist ->
                 onDismissCreateDialog()
-                viewModel.createCodespace(repo, branch, autoConnect = true)
+                viewModel.createCodespace(
+                    repoFullName = repo,
+                    branch = branch,
+                    autoInjectPersist = autoInjectPersist,
+                    autoConnect = true
+                )
+                onOpenTerminal()
+            },
+            onCreateNewRepo = { repoName, isPrivate, autoInjectPersist ->
+                onDismissCreateDialog()
+                viewModel.createRepoAndCodespace(
+                    repoName = repoName,
+                    isPrivate = isPrivate,
+                    autoInjectPersist = autoInjectPersist,
+                    autoConnect = true
+                )
                 onOpenTerminal()
             }
         )
@@ -103,6 +133,8 @@ fun CodespacesScreen(
         ) {
             AccountEnvironmentSheet(
                 uiState = uiState,
+                initialPersistKey = remember(showAccountSheet) { viewModel.getPersistKey() },
+                onSavePersistKey = { newKey -> viewModel.savePersistKey(newKey) },
                 onRebootstrap = {
                     onDismissAccountSheet()
                     viewModel.runBootstrapAndRestore(forceReinstall = true)
@@ -227,6 +259,10 @@ fun CodespacesScreen(
                                 }
                             }
                         },
+                        onInjectPersist = {
+                            viewModel.injectPersistenceForRepo(cs.repoFullName, cs.branch)
+                        },
+                        isPersistBusy = uiState.isPersistSyncing,
                         modifier = Modifier.animateItem()
                     )
                 }
@@ -314,6 +350,8 @@ private fun CodespaceCard(
     onStart: () -> Unit,
     onStop: () -> Unit,
     onOpenFiles: () -> Unit,
+    onInjectPersist: () -> Unit,
+    isPersistBusy: Boolean,
     modifier: Modifier = Modifier
 ) {
     val stateColor = when (cs.state) {
@@ -351,16 +389,27 @@ private fun CodespaceCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                Surface(
-                    color = stateColor.copy(alpha = 0.16f),
-                    shape = MaterialTheme.shapes.small
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = sessionTab?.takeIf { it.isPtyRunning }?.let { "Live" } ?: cs.state.label,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = stateColor,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    Icon(
+                        imageVector = if (cs.repoPrivate) Icons.Filled.Lock else Icons.Filled.Public,
+                        contentDescription = if (cs.repoPrivate) "Private repository" else "Public repository",
+                        tint = if (cs.repoPrivate) EmeraldMint else AmberGlow,
+                        modifier = Modifier.size(15.dp)
                     )
+                    Surface(
+                        color = stateColor.copy(alpha = 0.16f),
+                        shape = MaterialTheme.shapes.small
+                    ) {
+                        Text(
+                            text = sessionTab?.takeIf { it.isPtyRunning }?.let { "Live" } ?: cs.state.label,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = stateColor,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
                 }
             }
 
@@ -412,6 +461,18 @@ private fun CodespaceCard(
                     Icon(Icons.Filled.FolderOpen, contentDescription = "SFTP files", modifier = Modifier.size(18.dp))
                 }
 
+                if (cs.repoFullName.contains("/")) {
+                    OutlinedButton(
+                        onClick = onInjectPersist,
+                        enabled = !isPersistBusy,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("inject_persist_cs_${cs.name}")
+                    ) {
+                        Icon(Icons.Filled.Sync, contentDescription = "Inject persistence backup scripts", modifier = Modifier.size(18.dp))
+                    }
+                }
+
                 if (cs.state == CodespaceState.AVAILABLE) {
                     OutlinedButton(
                         onClick = onStop,
@@ -436,52 +497,183 @@ private fun CodespaceCard(
 private fun CreateCodespaceDialog(
     uiState: CodespaceUiState,
     onDismiss: () -> Unit,
-    onCreate: (repoFullName: String, branch: String?) -> Unit
+    onCreateExisting: (repoFullName: String, branch: String?, autoInjectPersist: Boolean) -> Unit,
+    onCreateNewRepo: (repoName: String, isPrivate: Boolean, autoInjectPersist: Boolean) -> Unit
 ) {
+    var createNewRepoMode by remember { mutableStateOf(false) }
     var repoText by remember { mutableStateOf("") }
     var branchText by remember { mutableStateOf("") }
+    var newRepoName by remember { mutableStateOf("") }
+    var newRepoPrivate by remember { mutableStateOf(true) }
+    var autoInjectPersist by remember { mutableStateOf(true) }
+
+    val selectedRepoInfo = remember(uiState.repositories, repoText) {
+        uiState.repositories.firstOrNull { it.fullName.equals(repoText.trim(), ignoreCase = true) }
+    }
+    val showPublicRepoWarning = autoInjectPersist && (
+        (createNewRepoMode && !newRepoPrivate) || (!createNewRepoMode && selectedRepoInfo?.isPrivate == false)
+    )
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("New GitHub Codespace") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(
-                    value = repoText,
-                    onValueChange = { repoText = it },
-                    label = { Text("Repository (owner/repo)") },
-                    placeholder = { Text("owner/repository") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = branchText,
-                    onValueChange = { branchText = it },
-                    label = { Text("Branch (optional)") },
-                    placeholder = { Text("default branch") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                if (uiState.isLoadingRepos) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = !createNewRepoMode,
+                        onClick = { createNewRepoMode = false },
+                        label = { Text("Existing Repo") },
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilterChip(
+                        selected = createNewRepoMode,
+                        onClick = { createNewRepoMode = true },
+                        label = { Text("New Repo") },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                if (createNewRepoMode) {
+                    OutlinedTextField(
+                        value = newRepoName,
+                        onValueChange = { newRepoName = it },
+                        label = { Text("New Repository Name") },
+                        placeholder = { Text("my-codespace-workspace") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                     Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
-                        Text("Loading repositories...", style = MaterialTheme.typography.bodySmall)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (newRepoPrivate) "Private Repository (Recommended)" else "Public Repository",
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            Text(
+                                text = if (newRepoPrivate) "Keeps workspace history private." else "Anyone on GitHub can view repo files.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = newRepoPrivate,
+                            onCheckedChange = { newRepoPrivate = it }
+                        )
                     }
-                } else if (uiState.repositories.isNotEmpty()) {
-                    Text("Your Repositories", style = MaterialTheme.typography.labelLarge)
-                    LazyColumn(modifier = Modifier.height(180.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        items(uiState.repositories, key = { it.fullName }) { repo ->
-                            FilterChip(
-                                selected = repoText == repo.fullName,
-                                onClick = {
-                                    repoText = repo.fullName
-                                    branchText = repo.defaultBranch
-                                },
-                                label = { Text(repo.fullName, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                modifier = Modifier.fillMaxWidth()
+                } else {
+                    OutlinedTextField(
+                        value = repoText,
+                        onValueChange = { repoText = it },
+                        label = { Text("Repository (owner/repo)") },
+                        placeholder = { Text("owner/repository") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = branchText,
+                        onValueChange = { branchText = it },
+                        label = { Text("Branch (optional)") },
+                        placeholder = { Text("default branch") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (uiState.isLoadingRepos) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                            Text("Loading repositories...", style = MaterialTheme.typography.bodySmall)
+                        }
+                    } else if (uiState.repositories.isNotEmpty()) {
+                        Text("Your Repositories", style = MaterialTheme.typography.labelLarge)
+                        LazyColumn(
+                            modifier = Modifier.height(140.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            items(uiState.repositories, key = { it.fullName }) { repo ->
+                                FilterChip(
+                                    selected = repoText == repo.fullName,
+                                    onClick = {
+                                        repoText = repo.fullName
+                                        branchText = repo.defaultBranch
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = if (repo.isPrivate) Icons.Filled.Lock else Icons.Filled.Public,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    },
+                                    label = { Text(repo.fullName, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                text = "Auto-inject .devcontainer + .persist",
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                            Text(
+                                text = "Crash-safe backup & restore for bash, SSH, opencode, codex, gemini & claude.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = autoInjectPersist,
+                            onCheckedChange = { autoInjectPersist = it },
+                            modifier = Modifier.testTag("create_auto_inject_switch")
+                        )
+                    }
+                }
+
+                if (showPublicRepoWarning) {
+                    Surface(
+                        color = AmberGlow.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, AmberGlow.copy(alpha = 0.6f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Warning,
+                                contentDescription = null,
+                                tint = AmberGlow,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Public repo warning: Auth tokens & SSH keys are AES-256 encrypted using CODESPACE_PERSIST_KEY (or skipped automatically if no key is configured). Prefer Private repos when possible.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurface
                             )
                         }
                     }
@@ -489,9 +681,20 @@ private fun CreateCodespaceDialog(
             }
         },
         confirmButton = {
+            val canConfirm = if (createNewRepoMode) {
+                newRepoName.trim().isNotEmpty() && !newRepoName.contains("/") && !newRepoName.contains(" ")
+            } else {
+                repoText.contains("/")
+            }
             Button(
-                onClick = { onCreate(repoText, branchText.ifBlank { null }) },
-                enabled = repoText.contains("/") && !uiState.isCreatingCodespace
+                onClick = {
+                    if (createNewRepoMode) {
+                        onCreateNewRepo(newRepoName.trim(), newRepoPrivate, autoInjectPersist)
+                    } else {
+                        onCreateExisting(repoText.trim(), branchText.ifBlank { null }, autoInjectPersist)
+                    }
+                },
+                enabled = canConfirm && !uiState.isCreatingCodespace
             ) {
                 Text("Create & Connect")
             }
@@ -505,12 +708,19 @@ private fun CreateCodespaceDialog(
 @Composable
 private fun AccountEnvironmentSheet(
     uiState: CodespaceUiState,
+    initialPersistKey: String,
+    onSavePersistKey: (String) -> Unit,
     onRebootstrap: () -> Unit,
     onSignOut: () -> Unit
 ) {
+    val clipboardManager = LocalClipboardManager.current
+    var showKey by remember { mutableStateOf(false) }
+    var passkeyText by remember(initialPersistKey) { mutableStateOf(initialPersistKey) }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -537,6 +747,70 @@ private fun AccountEnvironmentSheet(
                         style = MaterialTheme.typography.bodySmall
                     )
                 }
+            }
+        }
+
+        // CODESPACE_PERSIST_KEY management for cross-device encrypted secret recovery
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+            shape = MaterialTheme.shapes.medium,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Filled.Key, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                    Text("Backup Passkey (CODESPACE_PERSIST_KEY)", style = MaterialTheme.typography.titleSmall)
+                }
+                Text(
+                    text = "Used automatically on connect to encrypt/decrypt auth.json, .ssh & CLI credentials in .persist/secrets.enc. Copy this key to restore secrets on another phone.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = if (showKey) passkeyText else "•".repeat(passkeyText.length.coerceAtMost(28)),
+                    onValueChange = { if (showKey) passkeyText = it },
+                    readOnly = !showKey,
+                    singleLine = true,
+                    label = { Text("AES-256 Passkey") },
+                    trailingIcon = {
+                        Row {
+                            IconButton(onClick = { showKey = !showKey }) {
+                                Icon(
+                                    imageVector = if (showKey) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                    contentDescription = if (showKey) "Hide passkey" else "Show passkey"
+                                )
+                            }
+                            IconButton(onClick = { clipboardManager.setText(AnnotatedString(passkeyText)) }) {
+                                Icon(Icons.Filled.ContentCopy, contentDescription = "Copy passkey")
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (showKey && passkeyText.trim() != initialPersistKey) {
+                    Button(
+                        onClick = { onSavePersistKey(passkeyText) },
+                        enabled = passkeyText.trim().length >= 8,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Save Passkey")
+                    }
+                }
+            }
+        }
+
+        if (uiState.isPersistSyncing || uiState.persistStatusMessage.isNotBlank()) {
+            if (uiState.isPersistSyncing) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+            if (uiState.persistStatusMessage.isNotBlank()) {
+                Text(
+                    text = uiState.persistStatusMessage,
+                    fontFamily = MonoFontFamily,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
             }
         }
 

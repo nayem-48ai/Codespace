@@ -3,7 +3,9 @@ package gh.codespace.ssh.network
 import gh.codespace.ssh.data.CodespaceInfo
 import gh.codespace.ssh.data.CodespaceState
 import gh.codespace.ssh.data.GitHubUser
+import gh.codespace.ssh.data.PersistenceInjectSummary
 import gh.codespace.ssh.data.RepoSummary
+import gh.codespace.ssh.persistence.CodespacePersistenceTemplates
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -12,6 +14,7 @@ import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.Base64
 
 sealed class ApiResult<out T> {
     data class Success<T>(val data: T) : ApiResult<T>()
@@ -271,6 +274,168 @@ object GitHubCodespacesClient {
         }
     }
 
+    suspend fun getRepository(token: String, repoFullName: String): ApiResult<RepoSummary> =
+        withContext(Dispatchers.IO) {
+            val parts = repoFullName.trim().split("/")
+            if (parts.size != 2 || parts[0].isBlank() || parts[1].isBlank()) {
+                return@withContext ApiResult.Error("Repository must be owner/repo")
+            }
+            when (val res = request("GET", "/repos/${parts[0]}/${parts[1]}", token)) {
+                is ApiResult.Error -> res
+                is ApiResult.Success -> {
+                    val o = JSONObject(res.data)
+                    ApiResult.Success(
+                        RepoSummary(
+                            fullName = o.optString("full_name", repoFullName),
+                            defaultBranch = o.optString("default_branch", "main"),
+                            isPrivate = o.optBoolean("private", false),
+                            description = o.optString("description", "")
+                        )
+                    )
+                }
+            }
+        }
+
+    suspend fun createRepository(
+        token: String,
+        repoName: String,
+        isPrivate: Boolean = true,
+        description: String = "Persistent Codespace workspace"
+    ): ApiResult<RepoSummary> = withContext(Dispatchers.IO) {
+        val cleanName = repoName.trim().substringAfterLast('/')
+        if (cleanName.isBlank()) {
+            return@withContext ApiResult.Error("Repository name cannot be empty")
+        }
+        val payload = JSONObject()
+            .put("name", cleanName)
+            .put("private", isPrivate)
+            .put("auto_init", true)
+            .put("description", description)
+            .toString()
+        when (val res = request("POST", "/user/repos", token, payload)) {
+            is ApiResult.Error -> res
+            is ApiResult.Success -> {
+                val o = JSONObject(res.data)
+                ApiResult.Success(
+                    RepoSummary(
+                        fullName = o.optString("full_name", ""),
+                        defaultBranch = o.optString("default_branch", "main"),
+                        isPrivate = o.optBoolean("private", isPrivate),
+                        description = o.optString("description", "")
+                    )
+                )
+            }
+        }
+    }
+
+    suspend fun injectPersistenceIntoRepo(
+        token: String,
+        repoFullName: String,
+        targetBranch: String? = null,
+        onStep: (String) -> Unit = {}
+    ): ApiResult<PersistenceInjectSummary> = withContext(Dispatchers.IO) {
+        val repoInfo = when (val r = getRepository(token, repoFullName)) {
+            is ApiResult.Error -> return@withContext r
+            is ApiResult.Success -> r.data
+        }
+        val branch = targetBranch?.takeIf { it.isNotBlank() } ?: repoInfo.defaultBranch.ifBlank { "main" }
+        onStep("Checking existing .devcontainer config on ${repoInfo.fullName} ($branch)...")
+
+        val existingDevcontainer = getRepoFileContentAndSha(
+            token = token,
+            repoFullName = repoInfo.fullName,
+            branch = branch,
+            filePath = ".devcontainer/devcontainer.json"
+        )
+        val existingText = (existingDevcontainer as? ApiResult.Success)?.data?.first
+        val templates = CodespacePersistenceTemplates.buildTemplateFiles(
+            existingDevcontainerJson = existingText,
+            isPrivateRepo = repoInfo.isPrivate
+        )
+
+        var updatedCount = 0
+        for (file in templates) {
+            onStep("Injecting ${file.path}...")
+            val current = getRepoFileContentAndSha(token, repoInfo.fullName, branch, file.path)
+            val existingContent = (current as? ApiResult.Success)?.data?.first
+            val existingSha = (current as? ApiResult.Success)?.data?.second
+            if (existingContent == file.content) {
+                continue
+            }
+            when (
+                val putRes = upsertRepoFile(
+                    token = token,
+                    repoFullName = repoInfo.fullName,
+                    branch = branch,
+                    filePath = file.path,
+                    content = file.content,
+                    commitMessage = "chore(persist): configure ${file.path}",
+                    existingSha = existingSha
+                )
+            ) {
+                is ApiResult.Error -> return@withContext putRes
+                is ApiResult.Success -> updatedCount++
+            }
+        }
+
+        ApiResult.Success(
+            PersistenceInjectSummary(
+                repoFullName = repoInfo.fullName,
+                branch = branch,
+                isPrivate = repoInfo.isPrivate,
+                filesUpdated = updatedCount
+            )
+        )
+    }
+
+    private fun getRepoFileContentAndSha(
+        token: String,
+        repoFullName: String,
+        branch: String,
+        filePath: String
+    ): ApiResult<Pair<String?, String?>> {
+        val encodedRef = encode(branch)
+        val encodedPath = filePath.split("/").joinToString("/") { encode(it) }
+        return when (val res = request("GET", "/repos/$repoFullName/contents/$encodedPath?ref=$encodedRef", token)) {
+            is ApiResult.Error -> {
+                if (res.code == 404) ApiResult.Success(null to null) else res
+            }
+            is ApiResult.Success -> {
+                val obj = JSONObject(res.data)
+                val sha = obj.optString("sha", "").ifBlank { null }
+                val rawB64 = obj.optString("content", "").replace("\n", "").replace("\r", "")
+                val decoded = if (rawB64.isNotBlank()) {
+                    runCatching { String(Base64.getDecoder().decode(rawB64), Charsets.UTF_8) }.getOrNull()
+                } else null
+                ApiResult.Success(decoded to sha)
+            }
+        }
+    }
+
+    private fun upsertRepoFile(
+        token: String,
+        repoFullName: String,
+        branch: String,
+        filePath: String,
+        content: String,
+        commitMessage: String,
+        existingSha: String?
+    ): ApiResult<Unit> {
+        val encodedPath = filePath.split("/").joinToString("/") { encode(it) }
+        val b64 = Base64.getEncoder().encodeToString(content.toByteArray(Charsets.UTF_8))
+        val body = JSONObject()
+            .put("message", commitMessage)
+            .put("content", b64)
+            .put("branch", branch)
+        if (!existingSha.isNullOrBlank()) {
+            body.put("sha", existingSha)
+        }
+        return when (val res = request("PUT", "/repos/$repoFullName/contents/$encodedPath", token, body.toString())) {
+            is ApiResult.Error -> res
+            is ApiResult.Success -> ApiResult.Success(Unit)
+        }
+    }
+
     private fun parseCodespace(obj: JSONObject): CodespaceInfo {
         val repoObj = obj.optJSONObject("repository")
         val gitObj = obj.optJSONObject("git_status")
@@ -291,7 +456,8 @@ object GitHubCodespacesClient {
             storageGb = (storageBytes / (1024L * 1024L * 1024L)).toInt().coerceAtLeast(1),
             webUrl = obj.optString("web_url", ""),
             idleTimeoutMinutes = obj.optInt("idle_timeout_minutes", 30),
-            lastUsedAt = obj.optString("last_used_at", "")
+            lastUsedAt = obj.optString("last_used_at", ""),
+            repoPrivate = repoObj?.optBoolean("private", true) ?: true
         )
     }
 

@@ -27,6 +27,7 @@ import gh.codespace.ssh.network.ApiResult
 import gh.codespace.ssh.network.DeviceCodeResponse
 import gh.codespace.ssh.network.GitHubCodespacesClient
 import gh.codespace.ssh.network.TokenPollResult
+import gh.codespace.ssh.persistence.CodespacePersistenceTemplates
 import gh.codespace.ssh.ssh.CodespaceKeepAliveService
 import gh.codespace.ssh.ssh.InternalTunnelManager
 import gh.codespace.ssh.ssh.SshBridgeManager
@@ -42,6 +43,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -84,6 +87,8 @@ data class CodespaceUiState(
     val repositories: List<RepoSummary> = emptyList(),
     val isLoadingRepos: Boolean = false,
     val isCreatingCodespace: Boolean = false,
+    val isPersistSyncing: Boolean = false,
+    val persistStatusMessage: String = "",
     val sessionTabs: List<SessionTabSummary> = emptyList(),
     val activeSessionName: String? = null,
     val remotePath: String = "/workspaces",
@@ -518,20 +523,99 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun createCodespace(repoFullName: String, branch: String? = null, autoConnect: Boolean = true) {
+    fun getPersistKey(): String = store.getOrCreatePersistKey()
+
+    fun savePersistKey(newKey: String) {
+        if (newKey.trim().length < 8) {
+            _uiState.update { it.copy(errorBanner = "Backup passkey must be at least 8 characters") }
+            return
+        }
+        store.savePersistKey(newKey)
+        _uiState.update { it.copy(statusBanner = "Updated encrypted backup passkey") }
+    }
+
+    fun injectPersistenceForRepo(repoFullName: String, branch: String? = null) {
+        val token = _uiState.value.auth.token
+        if (token.isBlank()) return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(isPersistSyncing = true, persistStatusMessage = "Injecting .devcontainer & .persist into $repoFullName...")
+            }
+            when (
+                val res = GitHubCodespacesClient.injectPersistenceIntoRepo(
+                    token = token,
+                    repoFullName = repoFullName,
+                    targetBranch = branch,
+                    onStep = { step ->
+                        _uiState.update { it.copy(persistStatusMessage = step) }
+                    }
+                )
+            ) {
+                is ApiResult.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            isPersistSyncing = false,
+                            persistStatusMessage = "",
+                            errorBanner = "Persistence inject failed: ${res.message}"
+                        )
+                    }
+                }
+                is ApiResult.Success -> {
+                    val summary = res.data
+                    val visNote = if (summary.isPrivate) "Private repo" else "Public repo (AES-256 secret guard active)"
+                    appendDiag("Injected persistence (${summary.filesUpdated} files) into ${summary.repoFullName}@${summary.branch} [$visNote]")
+                    _uiState.update {
+                        it.copy(
+                            isPersistSyncing = false,
+                            persistStatusMessage = "Ready on ${summary.repoFullName} ($visNote)",
+                            statusBanner = "Injected .devcontainer & .persist into ${summary.repoFullName}"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun createCodespace(
+        repoFullName: String,
+        branch: String? = null,
+        autoInjectPersist: Boolean = true,
+        autoConnect: Boolean = true
+    ) {
         val token = _uiState.value.auth.token
         if (token.isBlank()) return
         viewModelScope.launch {
             _uiState.update { it.copy(isCreatingCodespace = true) }
+
+            if (autoInjectPersist) {
+                _uiState.update { it.copy(persistStatusMessage = "Injecting .devcontainer & .persist...") }
+                when (val inj = GitHubCodespacesClient.injectPersistenceIntoRepo(token, repoFullName, branch)) {
+                    is ApiResult.Error -> {
+                        appendDiag("Persistence pre-inject skipped for $repoFullName: ${inj.message}")
+                    }
+                    is ApiResult.Success -> {
+                        val s = inj.data
+                        appendDiag("Auto-injected ${s.filesUpdated} persistence files into ${s.repoFullName}@${s.branch}")
+                    }
+                }
+            }
+
             when (val res = GitHubCodespacesClient.createCodespace(token, repoFullName, branch)) {
                 is ApiResult.Error -> {
-                    _uiState.update { it.copy(isCreatingCodespace = false, errorBanner = res.message) }
+                    _uiState.update {
+                        it.copy(
+                            isCreatingCodespace = false,
+                            persistStatusMessage = "",
+                            errorBanner = res.message
+                        )
+                    }
                 }
                 is ApiResult.Success -> {
                     val created = res.data
                     _uiState.update {
                         it.copy(
                             isCreatingCodespace = false,
+                            persistStatusMessage = "",
                             statusBanner = "Created ${created.displayName} (${created.repoShortName})"
                         )
                     }
@@ -539,6 +623,38 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                     if (autoConnect) {
                         connectToCodespace(created)
                     }
+                }
+            }
+        }
+    }
+
+    fun createRepoAndCodespace(
+        repoName: String,
+        isPrivate: Boolean = true,
+        autoInjectPersist: Boolean = true,
+        autoConnect: Boolean = true
+    ) {
+        val token = _uiState.value.auth.token
+        if (token.isBlank()) return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(isCreatingCodespace = true, persistStatusMessage = "Creating GitHub repository $repoName...")
+            }
+            when (val repoRes = GitHubCodespacesClient.createRepository(token, repoName, isPrivate)) {
+                is ApiResult.Error -> {
+                    _uiState.update {
+                        it.copy(isCreatingCodespace = false, persistStatusMessage = "", errorBanner = repoRes.message)
+                    }
+                }
+                is ApiResult.Success -> {
+                    val repo = repoRes.data
+                    loadRepositoriesForCreation()
+                    createCodespace(
+                        repoFullName = repo.fullName,
+                        branch = repo.defaultBranch,
+                        autoInjectPersist = autoInjectPersist,
+                        autoConnect = autoConnect
+                    )
                 }
             }
         }
@@ -694,10 +810,13 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 store.saveLastActiveCodespace(current.name)
                 publishSessionTabs()
 
-                // 3. Start live interactive xterm-256color PTY shell
+                // 3. Provision encryption key & startup restore if persistence is present
+                provisionPersistKeyAndStartupSync(session)
+
+                // 4. Start live interactive xterm-256color PTY shell
                 startPtyForSession(session)
 
-                // 4. Preload remote workspace files for SFTP tab
+                // 5. Preload remote workspace files for SFTP tab
                 loadRemoteDirectoryForSession(session, session.remoteWorkspacePath, fallbackToHome = true)
             } catch (e: Exception) {
                 session.isConnecting = false
@@ -728,6 +847,14 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         val removed = sessions.remove(codespaceName) ?: return
         synchronized(sessionOrder) { sessionOrder.remove(codespaceName) }
         viewModelScope.launch {
+            if (removed.sshBridge.isConnected) {
+                withTimeoutOrNull(7_000L) {
+                    val ws = shellQuote(removed.remoteWorkspacePath)
+                    removed.sshBridge.executeCommand(
+                        "if [ -x $ws/.devcontainer/backup.sh ]; then bash $ws/.devcontainer/backup.sh --quiet --reason=disconnect; fi"
+                    ) { _, _ -> }
+                }
+            }
             removed.sshBridge.disconnect()
         }
         val nextActive = synchronized(sessionOrder) { sessionOrder.lastOrNull() }
@@ -744,6 +871,227 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
             publishSessionTabs()
         }
     }
+
+    private suspend fun provisionPersistKeyAndStartupSync(session: ManagedSession) {
+        if (!session.sshBridge.isConnected) return
+        val passkeyB64 = Base64.getEncoder().encodeToString(
+            store.getOrCreatePersistKey().toByteArray(Charsets.UTF_8)
+        )
+        val ws = shellQuote(session.remoteWorkspacePath)
+        val cmd = buildString {
+            append("umask 077 && mkdir -p ~/.config/codespace-persist && ")
+            append("printf '%s' '$passkeyB64' | base64 -d > ~/.config/codespace-persist/key && ")
+            append("chmod 600 ~/.config/codespace-persist/key && ")
+            append("if [ -f $ws/.devcontainer/post-start.sh ]; then bash $ws/.devcontainer/post-start.sh >/tmp/codespace-post-start.log 2>&1 || true; fi")
+        }
+        withTimeoutOrNull(12_000L) {
+            session.sshBridge.executeCommand(cmd) { _, _ -> }
+        }
+    }
+
+    fun injectPersistenceInActiveWorkspace() {
+        val name = _uiState.value.activeSessionName ?: return
+        val session = sessions[name] ?: return
+        if (!session.isConnected) {
+            injectPersistenceForRepo(session.codespace.repoFullName, session.codespace.branch)
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(isPersistSyncing = true, persistStatusMessage = "Installing .devcontainer & .persist scripts...")
+            }
+            val result = injectPersistenceInActiveWorkspaceSuspend(session, runStartupSync = true)
+            if (result.isSuccess) {
+                appendDiag("[${session.codespace.repoShortName}] Persistence installed & armed")
+                session.emulator.feedLocalText("\r\n\u001b[32m[Persistence installed: .devcontainer + .persist armed]\u001b[0m\r\n")
+                if (_uiState.value.activeSessionName == session.codespace.name) {
+                    _terminalSnapshot.value = session.emulator.snapshot()
+                }
+                _uiState.update {
+                    it.copy(
+                        isPersistSyncing = false,
+                        persistStatusMessage = "Installed & active",
+                        statusBanner = "Backup/restore installed in ${session.codespace.repoShortName}"
+                    )
+                }
+            } else {
+                val msg = result.exceptionOrNull()?.message ?: "Write failed"
+                _uiState.update {
+                    it.copy(
+                        isPersistSyncing = false,
+                        persistStatusMessage = "",
+                        errorBanner = "Workspace inject failed: $msg"
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun injectPersistenceInActiveWorkspaceSuspend(
+        session: ManagedSession,
+        runStartupSync: Boolean
+    ): Result<Unit> {
+        val token = _uiState.value.auth.token
+        val repoFull = session.codespace.repoFullName
+        if (token.isNotBlank() && repoFull.contains("/")) {
+            GitHubCodespacesClient.injectPersistenceIntoRepo(
+                token = token,
+                repoFullName = repoFull,
+                targetBranch = session.codespace.branch
+            )
+        }
+
+        val ws = session.remoteWorkspacePath
+        val existingRes = mutableListOf<String>()
+        session.sshBridge.executeCommand(
+            "if [ -f ${shellQuote("$ws/.devcontainer/devcontainer.json")} ]; then cat ${shellQuote("$ws/.devcontainer/devcontainer.json")}; fi"
+        ) { line, isErr -> if (!isErr) existingRes.add(line) }
+        val existingJson = existingRes.joinToString("\n").ifBlank { null }
+        val files = CodespacePersistenceTemplates.buildTemplateFiles(
+            existingDevcontainerJson = existingJson,
+            isPrivateRepo = session.codespace.repoPrivate
+        )
+        for (file in files) {
+            val targetPath = "$ws/${file.path}"
+            val b64 = Base64.getEncoder().encodeToString(file.content.toByteArray(Charsets.UTF_8))
+            val parent = shellQuote(targetPath.substringBeforeLast('/'))
+            val quotedTarget = shellQuote(targetPath)
+            val chmodPart = if (file.path.endsWith(".sh")) " && chmod +x $quotedTarget" else ""
+            val writeCmd = "mkdir -p $parent && printf '%s' '$b64' | base64 -d > $quotedTarget$chmodPart"
+            var errLine: String? = null
+            val execRes = session.sshBridge.executeCommand(writeCmd) { line, isErr ->
+                if (isErr && errLine == null) errLine = line
+            }
+            if (execRes.isFailure) {
+                return Result.failure(IllegalStateException(execRes.exceptionOrNull()?.message ?: errLine ?: "Write failed"))
+            }
+        }
+        if (runStartupSync) {
+            provisionPersistKeyAndStartupSync(session)
+        } else {
+            provisionPersistKeyOnly(session)
+        }
+        return Result.success(Unit)
+    }
+
+    fun backupActiveCodespaceNow() {
+        val name = _uiState.value.activeSessionName ?: return
+        val session = sessions[name] ?: return
+        if (!session.isConnected) {
+            _uiState.update { it.copy(errorBanner = "Connect to the Codespace first") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(isPersistSyncing = true, persistStatusMessage = "Running atomic backup...")
+            }
+            provisionPersistKeyOnly(session)
+            val ws = session.remoteWorkspacePath
+            val hasScript = checkRemoteFileExists(session, "$ws/.devcontainer/backup.sh")
+            if (!hasScript) {
+                val injectRes = injectPersistenceInActiveWorkspaceSuspend(session, runStartupSync = false)
+                if (injectRes.isFailure) {
+                    val msg = injectRes.exceptionOrNull()?.message ?: "Script setup failed"
+                    _uiState.update {
+                        it.copy(
+                            isPersistSyncing = false,
+                            persistStatusMessage = "",
+                            errorBanner = "Backup failed: $msg"
+                        )
+                    }
+                    return@launch
+                }
+            }
+            val lines = mutableListOf<String>()
+            val cmd = "bash ${shellQuote("$ws/.devcontainer/backup.sh")} --reason=manual"
+            val res = session.sshBridge.executeCommand(cmd) { line, _ ->
+                lines.add(line)
+            }
+            val ok = res.isSuccess && res.getOrDefault(-1) == 0
+            val summary = lines.lastOrNull { it.isNotBlank() } ?: if (ok) "Backup complete" else "Backup failed"
+            appendDiag("[${session.codespace.repoShortName}] $summary")
+            session.emulator.feedLocalText("\r\n\u001b[36m$summary\u001b[0m\r\n")
+            if (_uiState.value.activeSessionName == session.codespace.name) {
+                _terminalSnapshot.value = session.emulator.snapshot()
+            }
+            _uiState.update {
+                it.copy(
+                    isPersistSyncing = false,
+                    persistStatusMessage = summary,
+                    statusBanner = if (ok) summary else null,
+                    errorBanner = if (!ok) summary else null
+                )
+            }
+        }
+    }
+
+    fun restoreActiveCodespaceNow() {
+        val name = _uiState.value.activeSessionName ?: return
+        val session = sessions[name] ?: return
+        if (!session.isConnected) {
+            _uiState.update { it.copy(errorBanner = "Connect to the Codespace first") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(isPersistSyncing = true, persistStatusMessage = "Verifying & restoring backup...")
+            }
+            provisionPersistKeyOnly(session)
+            val ws = session.remoteWorkspacePath
+            val hasScript = checkRemoteFileExists(session, "$ws/.devcontainer/restore.sh")
+            if (!hasScript) {
+                val injectRes = injectPersistenceInActiveWorkspaceSuspend(session, runStartupSync = false)
+                if (injectRes.isFailure) {
+                    val msg = injectRes.exceptionOrNull()?.message ?: "Script setup failed"
+                    _uiState.update {
+                        it.copy(
+                            isPersistSyncing = false,
+                            persistStatusMessage = "",
+                            errorBanner = "Restore failed: $msg"
+                        )
+                    }
+                    return@launch
+                }
+            }
+            val lines = mutableListOf<String>()
+            val cmd = "bash ${shellQuote("$ws/.devcontainer/restore.sh")} --force"
+            val res = session.sshBridge.executeCommand(cmd) { line, _ ->
+                lines.add(line)
+            }
+            val ok = res.isSuccess && res.getOrDefault(-1) == 0
+            val summary = lines.lastOrNull { it.isNotBlank() } ?: if (ok) "Restore complete" else "Restore failed"
+            appendDiag("[${session.codespace.repoShortName}] $summary")
+            session.emulator.feedLocalText("\r\n\u001b[36m$summary\u001b[0m\r\n")
+            if (_uiState.value.activeSessionName == session.codespace.name) {
+                _terminalSnapshot.value = session.emulator.snapshot()
+            }
+            _uiState.update {
+                it.copy(
+                    isPersistSyncing = false,
+                    persistStatusMessage = summary,
+                    statusBanner = if (ok) summary else null,
+                    errorBanner = if (!ok) summary else null
+                )
+            }
+        }
+    }
+
+    private suspend fun provisionPersistKeyOnly(session: ManagedSession) {
+        val passkeyB64 = Base64.getEncoder().encodeToString(
+            store.getOrCreatePersistKey().toByteArray(Charsets.UTF_8)
+        )
+        session.sshBridge.executeCommand(
+            "umask 077 && mkdir -p ~/.config/codespace-persist && printf '%s' '$passkeyB64' | base64 -d > ~/.config/codespace-persist/key && chmod 600 ~/.config/codespace-persist/key"
+        ) { _, _ -> }
+    }
+
+    private suspend fun checkRemoteFileExists(session: ManagedSession, path: String): Boolean {
+        val out = mutableListOf<String>()
+        session.sshBridge.executeCommand("if [ -f ${shellQuote(path)} ]; then echo YES; fi") { l, _ -> out.add(l) }
+        return out.any { it.trim() == "YES" }
+    }
+
+    private fun shellQuote(arg: String): String = "'" + arg.replace("'", "'\"'\"'") + "'"
 
     private fun updateSessionStatus(session: ManagedSession, detail: String) {
         session.statusDetail = detail

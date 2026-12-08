@@ -1,3 +1,0 @@
-#!/system/bin/sh
-# apt-mark safe compatibility stub
-exit 0

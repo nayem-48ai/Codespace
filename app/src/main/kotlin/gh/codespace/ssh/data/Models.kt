@@ -35,6 +35,13 @@ data class RepoSummary(
     val description: String
 )
 
+data class PersistenceInjectSummary(
+    val repoFullName: String,
+    val branch: String,
+    val isPrivate: Boolean,
+    val filesUpdated: Int
+)
+
 data class CodespaceInfo(
     val id: Long,
     val name: String,
@@ -48,7 +55,8 @@ data class CodespaceInfo(
     val storageGb: Int,
     val webUrl: String,
     val idleTimeoutMinutes: Int,
-    val lastUsedAt: String
+    val lastUsedAt: String,
+    val repoPrivate: Boolean = true
 ) {
     val repoShortName: String
         get() = repoFullName.substringAfterLast('/').ifBlank { name }

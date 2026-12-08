@@ -43,6 +43,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -217,11 +218,14 @@ fun TerminalViewport(
             return lineIdx to col
         }
 
+        val latestFontSizeSp by rememberUpdatedState(fontSizeSp)
+        val latestOnFontSizeChange by rememberUpdatedState(onFontSizeChange)
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 // Two-finger pinch-to-zoom
-                .pointerInput(fontSizeSp) {
+                .pointerInput(Unit) {
                     awaitEachGesture {
                         awaitFirstDown(requireUnconsumed = false)
                         do {
@@ -229,8 +233,8 @@ fun TerminalViewport(
                             if (event.changes.count { it.pressed } >= 2) {
                                 val zoom = event.calculateZoom()
                                 if (zoom != 1f) {
-                                    val updated = (fontSizeSp * zoom).coerceIn(6.5f, 18.0f)
-                                    onFontSizeChange(updated, true)
+                                    val updated = (latestFontSizeSp * zoom).coerceIn(6.5f, 18.0f)
+                                    latestOnFontSizeChange(updated, true)
                                     showZoomPill = true
                                     event.changes.forEach { it.consume() }
                                 }
