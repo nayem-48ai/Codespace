@@ -1,21 +1,25 @@
 package gh.codespace.ssh.viewmodel
 
+import android.Manifest
 import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import java.io.File
 import kotlinx.coroutines.CancellationException
 import gh.codespace.ssh.bootstrap.BootstrapManager
 import gh.codespace.ssh.data.CodespaceInfo
@@ -107,7 +111,12 @@ data class CodespaceUiState(
     val localFolderName: String = "No Android folder selected",
     val localFolderWritable: Boolean = true,
     val localPickedOnlyMode: Boolean = false,
+    val hasAllFilesAccess: Boolean = false,
+    val localDirectoryPath: String = "",
     val localItems: List<LocalDocumentItem> = emptyList(),
+    val terminalFontSizeSp: Float = SecureCredentialStore.DEFAULT_TERMINAL_FONT_SIZE_SP,
+    val terminalAutoFit: Boolean = true,
+    val terminalTextColorArgb: Int = SecureCredentialStore.DEFAULT_TERMINAL_TEXT_COLOR_ARGB,
     val transfers: List<TransferRecord> = emptyList(),
     val diagnostics: List<String> = emptyList(),
     val statusBanner: String? = null,
@@ -160,6 +169,10 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         val savedToken = store.getGitHubToken()
         val cachedUser = store.getCachedUser()
         val savedTreeUri = store.getLocalFolderUri()
+        val savedFontSize = store.getTerminalFontSizeSp()
+        val savedAutoFit = store.getTerminalAutoFit()
+        val savedTextColor = store.getTerminalTextColorArgb()
+        val storageGranted = hasAllFilesStorageAccess()
 
         _uiState.update {
             it.copy(
@@ -168,11 +181,17 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                     token = savedToken,
                     user = cachedUser
                 ),
-                localFolderUri = savedTreeUri
+                localFolderUri = savedTreeUri,
+                hasAllFilesAccess = storageGranted,
+                terminalFontSizeSp = savedFontSize,
+                terminalAutoFit = savedAutoFit,
+                terminalTextColorArgb = savedTextColor
             )
         }
 
-        if (savedTreeUri.isNotBlank()) {
+        if (storageGranted) {
+            jumpToLocalDownloads()
+        } else if (savedTreeUri.isNotBlank()) {
             loadLocalFolder(Uri.parse(savedTreeUri))
         }
 
@@ -760,6 +779,51 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun deleteCodespace(codespaceName: String) {
+        val token = _uiState.value.auth.token
+        if (token.isBlank()) return
+        val existingCs = _uiState.value.codespaces.firstOrNull { it.name == codespaceName }
+        disconnectSession(codespaceName)
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(statusBanner = "Deleting ${existingCs?.displayName ?: codespaceName}...")
+            }
+            when (val res = GitHubCodespacesClient.deleteCodespace(token, codespaceName)) {
+                is ApiResult.Error -> {
+                    _uiState.update { it.copy(errorBanner = "Delete failed: ${res.message}") }
+                }
+                is ApiResult.Success -> {
+                    _uiState.update { state ->
+                        state.copy(
+                            codespaces = state.codespaces.filterNot { cs -> cs.name == codespaceName },
+                            statusBanner = "Deleted ${existingCs?.displayName ?: codespaceName}"
+                        )
+                    }
+                    refreshCodespaces()
+                }
+            }
+        }
+    }
+
+    fun updateTerminalFontPreferences(fontSizeSp: Float, autoFit: Boolean) {
+        val clamped = fontSizeSp.coerceIn(6.5f, 18.0f)
+        store.saveTerminalFontSizeSp(clamped)
+        store.saveTerminalAutoFit(autoFit)
+        _uiState.update {
+            it.copy(
+                terminalFontSizeSp = clamped,
+                terminalAutoFit = autoFit
+            )
+        }
+    }
+
+    fun updateTerminalTextColor(argb: Int) {
+        store.saveTerminalTextColorArgb(argb)
+        _uiState.update {
+            it.copy(terminalTextColorArgb = argb)
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Zero-Manual Multi-Codespace Tunnel + PTY Session Manager
     // -------------------------------------------------------------------------
@@ -1037,6 +1101,7 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         activeSession.isConnected = false
         activeSession.isConnecting = true
         activeSession.connectElapsedSec = 0
+        activeSession.shellGeneration++
         activeSession.statusDetail = "Restarting Codespace container..."
         switchActiveSession(cs.name)
 
@@ -1044,21 +1109,31 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
             try {
                 activeSession.sshBridge.disconnect()
                 val latestRes = GitHubCodespacesClient.getCodespace(token, cs.name)
-                val latest = (latestRes as? ApiResult.Success)?.data ?: cs
+                var latest = (latestRes as? ApiResult.Success)?.data ?: cs
                 if (latest.state != CodespaceState.SHUTDOWN) {
                     updateSessionStatus(activeSession, "Stopping container before restart...")
                     GitHubCodespacesClient.stopCodespace(token, cs.name)
-                    repeat(20) {
+                    repeat(30) {
                         if (!isActive) return@launch
                         delay(2_000L)
                         val poll = GitHubCodespacesClient.getCodespace(token, cs.name)
-                        if (poll is ApiResult.Success && poll.data.state == CodespaceState.SHUTDOWN) {
-                            return@repeat
+                        if (poll is ApiResult.Success) {
+                            latest = poll.data
+                            activeSession.codespace = latest
+                            if (latest.state == CodespaceState.SHUTDOWN) {
+                                return@repeat
+                            }
                         }
                     }
+                    refreshCodespaces()
                 }
                 updateSessionStatus(activeSession, "Starting fresh container...")
-                GitHubCodespacesClient.startCodespace(token, cs.name)
+                val startRes = GitHubCodespacesClient.startCodespace(token, cs.name)
+                if (startRes is ApiResult.Success) {
+                    latest = startRes.data
+                    activeSession.codespace = latest
+                }
+                refreshCodespaces()
                 delay(1_500L)
                 connectToCodespace(latest, forceReconnect = true, skipStateWait = false)
             } catch (_: CancellationException) {
@@ -1839,9 +1914,120 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun hasAllFilesStorageAccess(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            val readGranted = ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.READ_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+            val writeGranted = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ||
+                ContextCompat.checkSelfPermission(
+                    appContext,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE
+                ) == PackageManager.PERMISSION_GRANTED
+            readGranted && writeGranted
+        }
+    }
+
+    fun refreshAllFilesPermissionState() {
+        val granted = hasAllFilesStorageAccess()
+        val prevGranted = _uiState.value.hasAllFilesAccess
+        _uiState.update { it.copy(hasAllFilesAccess = granted) }
+        if (granted && (!prevGranted || (_uiState.value.localDirectoryPath.isBlank() && !_uiState.value.localPickedOnlyMode))) {
+            jumpToLocalDownloads()
+        }
+    }
+
+    fun loadLocalFilePath(path: String) {
+        if (!hasAllFilesStorageAccess()) {
+            _uiState.update { it.copy(hasAllFilesAccess = false) }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val dir = File(path)
+            if (!dir.exists() || !dir.isDirectory || !dir.canRead()) {
+                val fallback = Environment.getExternalStorageDirectory()
+                if (fallback.exists() && fallback.canRead() && path != fallback.absolutePath) {
+                    loadLocalFilePath(fallback.absolutePath)
+                } else {
+                    _uiState.update {
+                        it.copy(errorBanner = "Cannot open folder: $path")
+                    }
+                }
+                return@launch
+            }
+            val writable = dir.canWrite()
+            val children = (dir.listFiles() ?: emptyArray())
+                .map { file ->
+                    LocalDocumentItem(
+                        uri = Uri.fromFile(file),
+                        name = file.name,
+                        sizeBytes = if (file.isDirectory) 0L else file.length(),
+                        mimeType = if (file.isDirectory) "resource/folder" else guessMimeType(file.name),
+                        isDirectory = file.isDirectory
+                    )
+                }
+                .sortedWith(compareByDescending<LocalDocumentItem> { it.isDirectory }.thenBy { it.name.lowercase() })
+
+            val rootPath = Environment.getExternalStorageDirectory().absolutePath
+            val displayLabel = when {
+                dir.absolutePath == rootPath -> "/storage/emulated/0"
+                dir.absolutePath.startsWith(rootPath) -> dir.absolutePath.removePrefix(rootPath).ifBlank { "/" }
+                else -> dir.absolutePath
+            }
+
+            _uiState.update {
+                it.copy(
+                    hasAllFilesAccess = true,
+                    localDirectoryPath = dir.absolutePath,
+                    localFolderUri = Uri.fromFile(dir).toString(),
+                    localFolderName = displayLabel,
+                    localFolderWritable = writable,
+                    localPickedOnlyMode = false,
+                    localItems = children
+                )
+            }
+        }
+    }
+
+    fun navigateLocalUp() {
+        val current = _uiState.value.localDirectoryPath
+        if (current.isBlank()) return
+        val rootPath = Environment.getExternalStorageDirectory().absolutePath
+        if (current == rootPath) return
+        val parent = File(current).parentFile ?: return
+        if (parent.absolutePath.length >= rootPath.length || parent.canRead()) {
+            loadLocalFilePath(parent.absolutePath)
+        }
+    }
+
+    fun jumpToLocalInternalStorage() {
+        val root = Environment.getExternalStorageDirectory()
+        loadLocalFilePath(root.absolutePath)
+    }
+
+    fun jumpToLocalDownloads() {
+        val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val target = if (downloads.exists() && downloads.canRead()) downloads else Environment.getExternalStorageDirectory()
+        loadLocalFilePath(target.absolutePath)
+    }
+
+    fun jumpToLocalDocuments() {
+        val docs = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+        val target = if (docs.exists() && docs.canRead()) docs else Environment.getExternalStorageDirectory()
+        loadLocalFilePath(target.absolutePath)
+    }
+
     fun refreshLocalFolder() {
-        val uriStr = _uiState.value.localFolderUri
-        if (uriStr.isNotBlank() && !_uiState.value.localPickedOnlyMode) {
+        val state = _uiState.value
+        if (state.hasAllFilesAccess && state.localDirectoryPath.isNotBlank() && !state.localPickedOnlyMode) {
+            loadLocalFilePath(state.localDirectoryPath)
+            return
+        }
+        val uriStr = state.localFolderUri
+        if (uriStr.isNotBlank() && !state.localPickedOnlyMode) {
             loadLocalFolder(Uri.parse(uriStr))
         }
     }
@@ -1931,7 +2117,12 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
     fun uploadFolderUri(treeUri: Uri) {
         val name = _uiState.value.activeSessionName ?: return
         val session = sessions[name] ?: return
-        val doc = DocumentFile.fromTreeUri(appContext, treeUri) ?: return
+        val doc = if (treeUri.scheme == "file") {
+            val filePath = treeUri.path ?: return
+            DocumentFile.fromFile(File(filePath))
+        } else {
+            DocumentFile.fromTreeUri(appContext, treeUri)
+        } ?: return
         val folderName = doc.name ?: "folder"
         val remoteDir = session.currentRemotePath
         val transferId = UUID.randomUUID().toString()
@@ -1978,6 +2169,7 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 updateTransferProgress(transferId, transferred)
             }.onSuccess { total ->
                 completeTransfer(transferId, total, "Saved ${entry.name} to Android storage")
+                refreshLocalFolder()
             }.onFailure { err ->
                 failTransfer(transferId, err.message ?: "Download failed")
             }
@@ -1992,16 +2184,61 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun downloadRemoteEntriesToLocalFolder(entries: List<RemoteEntry>) {
-        val uriStr = _uiState.value.localFolderUri
-        if (uriStr.isBlank() || !_uiState.value.localFolderWritable) {
+        val state = _uiState.value
+        if (state.hasAllFilesAccess && state.localDirectoryPath.isNotBlank() && !state.localPickedOnlyMode) {
+            downloadMultipleToFileDirectory(entries, state.localDirectoryPath)
+            return
+        }
+        val uriStr = state.localFolderUri
+        if (uriStr.isBlank() || !state.localFolderWritable) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 downloadRemoteEntriesToDownloadsPublic(entries)
             } else {
-                _uiState.update { it.copy(errorBanner = "Choose a writable Android subfolder first") }
+                _uiState.update { it.copy(errorBanner = "Grant storage access or choose a writable Android folder first") }
             }
             return
         }
         downloadMultipleToTreeUri(entries, Uri.parse(uriStr))
+    }
+
+    private fun downloadMultipleToFileDirectory(entries: List<RemoteEntry>, dirPath: String) {
+        val name = _uiState.value.activeSessionName ?: return
+        val session = sessions[name] ?: return
+        val fileEntries = entries.filter { !it.isDirectory }
+        if (fileEntries.isEmpty()) {
+            _uiState.update { it.copy(errorBanner = "Select one or more files to download") }
+            return
+        }
+        viewModelScope.launch {
+            val dir = File(dirPath)
+            if (!dir.exists() || !dir.isDirectory || !dir.canWrite()) {
+                _uiState.update { it.copy(errorBanner = "Local directory is not writable: $dirPath") }
+                return@launch
+            }
+            for (entry in fileEntries) {
+                val transferId = UUID.randomUUID().toString()
+                upsertTransfer(
+                    TransferRecord(
+                        id = transferId,
+                        fileName = entry.name,
+                        remotePath = entry.fullPath,
+                        direction = TransferDirection.DOWNLOAD,
+                        bytesTransferred = 0L,
+                        totalBytes = entry.sizeBytes,
+                        status = TransferStatus.IN_PROGRESS
+                    )
+                )
+                val destFile = File(dir, entry.name)
+                session.sshBridge.downloadToUri(appContext, entry.fullPath, Uri.fromFile(destFile)) { transferred ->
+                    updateTransferProgress(transferId, transferred)
+                }.onSuccess { total ->
+                    completeTransfer(transferId, total, "Saved ${entry.name} to ${dir.name}")
+                }.onFailure { err ->
+                    failTransfer(transferId, err.message ?: "Download failed")
+                }
+            }
+            loadLocalFilePath(dirPath)
+        }
     }
 
     fun downloadRemoteEntriesToDownloadsPublic(entries: List<RemoteEntry>) {
@@ -2179,6 +2416,9 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun resolveDisplayName(uri: Uri): String {
+        if (uri.scheme == "file") {
+            return File(uri.path ?: "").name.ifBlank { "upload.bin" }
+        }
         appContext.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
             val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
             if (idx >= 0 && cursor.moveToFirst()) {
@@ -2190,6 +2430,9 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun resolveFileSize(uri: Uri): Long {
+        if (uri.scheme == "file") {
+            return File(uri.path ?: "").takeIf { it.exists() }?.length() ?: 0L
+        }
         appContext.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
             val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
             if (idx >= 0 && cursor.moveToFirst()) return cursor.getLong(idx)

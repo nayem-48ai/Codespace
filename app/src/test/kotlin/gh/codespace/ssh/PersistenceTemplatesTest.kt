@@ -72,8 +72,12 @@ class PersistenceTemplatesTest {
         val postStartSh = files.getValue(".devcontainer/post-start.sh").content
         assertTrue("Expected synchronous setup-ssh call", postStartSh.contains("setup-ssh.sh"))
         assertTrue("Expected detached non-blocking restore", postStartSh.contains("nohup bash") && postStartSh.contains("persist-boot.log"))
+        assertTrue("Expected non-interactive git credential helper in post-start.sh",
+            postStartSh.contains("GIT_TERMINAL_PROMPT=0") && postStartSh.contains("x-access-token") && postStartSh.contains("GITHUB_TOKEN"))
 
         assertTrue("Expected timeout-guarded git sync", backupSh.contains("timeout 25 git"))
+        assertTrue("Expected non-interactive git credential helper in backup.sh",
+            backupSh.contains("GIT_TERMINAL_PROMPT=0") && backupSh.contains("x-access-token") && backupSh.contains("GITHUB_TOKEN"))
 
         val restoreSh = files.getValue(".devcontainer/restore.sh").content
         assertTrue("Expected immediate ssh setup call", restoreSh.contains("setup-ssh.sh"))

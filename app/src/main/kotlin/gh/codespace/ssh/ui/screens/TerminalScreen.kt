@@ -2,6 +2,7 @@ package gh.codespace.ssh.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -35,6 +36,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Backup
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -62,19 +64,21 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedIconButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -101,8 +105,9 @@ fun TerminalScreen(
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current
-    var fontSizeSp by remember { mutableFloatStateOf(9.0f) }
-    var userAdjustedFont by remember { mutableStateOf(false) }
+    val fontSizeSp = uiState.terminalFontSizeSp
+    val userAdjustedFont = !uiState.terminalAutoFit
+    val defaultFgColor = Color(uiState.terminalTextColorArgb)
     var ctrlActive by remember { mutableStateOf(false) }
     var altActive by remember { mutableStateOf(false) }
     var shiftActive by remember { mutableStateOf(false) }
@@ -246,16 +251,20 @@ fun TerminalScreen(
                 isConnecting = isConnecting,
                 fontSizeSp = fontSizeSp,
                 cols = snapshot.cols,
+                selectedColorArgb = uiState.terminalTextColorArgb,
                 onDecreaseFont = {
-                    userAdjustedFont = true
-                    fontSizeSp = (fontSizeSp - 0.5f).coerceAtLeast(6.5f)
+                    val next = (fontSizeSp - 0.5f).coerceAtLeast(6.5f)
+                    viewModel.updateTerminalFontPreferences(next, autoFit = false)
                 },
                 onIncreaseFont = {
-                    userAdjustedFont = true
-                    fontSizeSp = (fontSizeSp + 0.5f).coerceAtMost(18.0f)
+                    val next = (fontSizeSp + 0.5f).coerceAtMost(18.0f)
+                    viewModel.updateTerminalFontPreferences(next, autoFit = false)
                 },
                 onAutoFit = {
-                    userAdjustedFont = false
+                    viewModel.updateTerminalFontPreferences(fontSizeSp, autoFit = true)
+                },
+                onSelectTextColor = { argb ->
+                    viewModel.updateTerminalTextColor(argb)
                 },
                 onInjectPersistence = {
                     viewModel.injectPersistenceInActiveWorkspace()
@@ -285,14 +294,6 @@ fun TerminalScreen(
                 onSwitchCodespaces = {
                     showDrawer = false
                     onOpenCodespaces()
-                },
-                onRestartContainer = {
-                    showDrawer = false
-                    viewModel.restartCodespaceAndConnect()
-                },
-                onRecreateContainer = {
-                    showDrawer = false
-                    showRecreateConfirm = true
                 }
             )
         }
@@ -685,9 +686,12 @@ fun TerminalScreen(
                     isPtyRunning = isPtyRunning,
                     fontSizeSp = fontSizeSp,
                     userAdjustedFont = userAdjustedFont,
+                    defaultFgColor = defaultFgColor,
                     onFontSizeChange = { updated, fromUser ->
-                        fontSizeSp = updated
-                        if (fromUser) userAdjustedFont = true
+                        viewModel.updateTerminalFontPreferences(
+                            fontSizeSp = updated,
+                            autoFit = if (fromUser) false else uiState.terminalAutoFit
+                        )
                     },
                     onGridSizeChanged = { cols, rows, wPx, hPx ->
                         viewModel.resizePty(
@@ -855,6 +859,14 @@ private fun ExtraKeyButton(
     }
 }
 
+private val TERMINAL_TEXT_COLOR_PRESETS = listOf(
+    "White" to 0xFFE6EDF3.toInt(),
+    "Green" to 0xFF00E676.toInt(),
+    "Cyan" to 0xFF00E5FF.toInt(),
+    "Amber" to 0xFFFFD54F.toInt(),
+    "Pink" to 0xFFFF80AB.toInt()
+)
+
 @Composable
 private fun TerminalDrawerContent(
     uiState: CodespaceUiState,
@@ -862,9 +874,11 @@ private fun TerminalDrawerContent(
     isConnecting: Boolean,
     fontSizeSp: Float,
     cols: Int,
+    selectedColorArgb: Int,
     onDecreaseFont: () -> Unit,
     onIncreaseFont: () -> Unit,
     onAutoFit: () -> Unit,
+    onSelectTextColor: (Int) -> Unit,
     onInjectPersistence: () -> Unit,
     onBackupNow: () -> Unit,
     onRestoreNow: () -> Unit,
@@ -872,14 +886,15 @@ private fun TerminalDrawerContent(
     onCopyBuffer: () -> Unit,
     onClear: () -> Unit,
     onRestartShell: () -> Unit,
-    onSwitchCodespaces: () -> Unit,
-    onRestartContainer: () -> Unit,
-    onRecreateContainer: () -> Unit
+    onSwitchCodespaces: () -> Unit
 ) {
     val activeSession = uiState.activeSession
     val activeCs = uiState.codespaces.firstOrNull { it.name == uiState.activeSessionName }
     val isPublicRepo = activeCs?.repoPrivate == false
     val isConnected = activeSession?.isConnected == true
+    var customHexInput by remember(selectedColorArgb) {
+        mutableStateOf(String.format("#%06X", selectedColorArgb and 0xFFFFFF))
+    }
 
     Column(
         modifier = Modifier
@@ -915,7 +930,7 @@ private fun TerminalDrawerContent(
                     contentPadding = PaddingValues(horizontal = 8.dp),
                     modifier = Modifier.testTag("drawer_font_auto")
                 ) {
-                    Text("Auto")
+                    Text(if (uiState.terminalAutoFit) "Auto ✓" else "Auto")
                 }
                 OutlinedIconButton(
                     onClick = onDecreaseFont,
@@ -935,6 +950,64 @@ private fun TerminalDrawerContent(
                 ) {
                     Icon(Icons.Filled.Add, contentDescription = "Increase font")
                 }
+            }
+        }
+
+        // Terminal Text Color Presets + Custom Hex Selector
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text = "Terminal Text Color",
+                style = MaterialTheme.typography.labelLarge
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TERMINAL_TEXT_COLOR_PRESETS.forEach { (label, argb) ->
+                    val isSelected = selectedColorArgb == argb
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(Color(argb), CircleShape)
+                            .border(
+                                width = if (isSelected) 2.5.dp else 1.dp,
+                                color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                                shape = CircleShape
+                            )
+                            .clickable { onSelectTextColor(argb) }
+                            .testTag("terminal_color_preset_${label.lowercase()}")
+                    ) {
+                        if (isSelected) {
+                            Icon(
+                                imageVector = Icons.Filled.Check,
+                                contentDescription = "$label selected",
+                                tint = Color.Black,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = customHexInput,
+                    onValueChange = { raw ->
+                        val cleaned = raw.uppercase().filter { it == '#' || it in '0'..'9' || it in 'A'..'F' }.take(7)
+                        customHexInput = cleaned
+                        val hexDigits = cleaned.removePrefix("#")
+                        if (hexDigits.length == 6) {
+                            hexDigits.toIntOrNull(16)?.let { rgb ->
+                                onSelectTextColor((0xFF shl 24) or rgb)
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    placeholder = { Text("#E6EDF3", fontFamily = MonoFontFamily, fontSize = 12.sp) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("terminal_color_hex_input")
+                )
             }
         }
 
@@ -1111,22 +1184,6 @@ private fun TerminalDrawerContent(
                     .testTag("drawer_switch_codespace_button")
             ) {
                 Text("Switch Codespace")
-            }
-        }
-        if (activeSession != null) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                    onClick = onRestartContainer,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("Restart Container", maxLines = 1)
-                }
-                OutlinedButton(
-                    onClick = onRecreateContainer,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("Recreate", maxLines = 1)
-                }
             }
         }
         Spacer(Modifier.height(12.dp))

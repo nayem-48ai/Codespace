@@ -91,7 +91,31 @@ class SecureCredentialStore(context: Context) {
         }
     }
 
+    fun getTerminalFontSizeSp(): Float =
+        prefs.getFloat(KEY_TERMINAL_FONT_SIZE_SP, DEFAULT_TERMINAL_FONT_SIZE_SP).coerceIn(6.5f, 18.0f)
+
+    fun saveTerminalFontSizeSp(sizeSp: Float) {
+        prefs.edit().putFloat(KEY_TERMINAL_FONT_SIZE_SP, sizeSp.coerceIn(6.5f, 18.0f)).apply()
+    }
+
+    fun getTerminalAutoFit(): Boolean =
+        prefs.getBoolean(KEY_TERMINAL_AUTO_FIT, true)
+
+    fun saveTerminalAutoFit(autoFit: Boolean) {
+        prefs.edit().putBoolean(KEY_TERMINAL_AUTO_FIT, autoFit).apply()
+    }
+
+    fun getTerminalTextColorArgb(): Int =
+        prefs.getInt(KEY_TERMINAL_TEXT_COLOR_ARGB, DEFAULT_TERMINAL_TEXT_COLOR_ARGB)
+
+    fun saveTerminalTextColorArgb(argb: Int) {
+        prefs.edit().putInt(KEY_TERMINAL_TEXT_COLOR_ARGB, argb).apply()
+    }
+
     companion object {
+        const val DEFAULT_TERMINAL_FONT_SIZE_SP = 9.0f
+        const val DEFAULT_TERMINAL_TEXT_COLOR_ARGB = 0xFFE6EDF3.toInt()
+
         private const val KEY_GITHUB_TOKEN = "github_oauth_token"
         private const val KEY_USER_LOGIN = "github_user_login"
         private const val KEY_USER_NAME = "github_user_name"
@@ -99,5 +123,8 @@ class SecureCredentialStore(context: Context) {
         private const val KEY_ACTIVE_CODESPACE = "active_codespace"
         private const val KEY_LOCAL_TREE_URI = "local_tree_uri"
         private const val KEY_PERSIST_PASSPHRASE = "codespace_persist_passkey"
+        private const val KEY_TERMINAL_FONT_SIZE_SP = "terminal_font_size_sp"
+        private const val KEY_TERMINAL_AUTO_FIT = "terminal_auto_fit"
+        private const val KEY_TERMINAL_TEXT_COLOR_ARGB = "terminal_text_color_argb"
     }
 }

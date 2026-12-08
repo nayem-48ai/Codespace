@@ -96,6 +96,7 @@ fun TerminalViewport(
     isPtyRunning: Boolean,
     fontSizeSp: Float,
     userAdjustedFont: Boolean,
+    defaultFgColor: Color,
     onFontSizeChange: (newSize: Float, fromUser: Boolean) -> Unit,
     onGridSizeChanged: (cols: Int, rows: Int, widthPx: Int, heightPx: Int) -> Unit,
     onTapShowKeyboard: () -> Unit,
@@ -129,6 +130,7 @@ fun TerminalViewport(
     val selectionFillArgb = selectionFillColor.toArgb()
     val scrollbarArgb = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f).toArgb()
     val termBgArgb = termBgColor.toArgb()
+    val defaultFgArgb = defaultFgColor.toArgb()
     val cursorBgArgb = cursorColor.toArgb()
 
     var scrollFromBottomRows by remember { mutableFloatStateOf(0f) }
@@ -344,7 +346,7 @@ fun TerminalViewport(
                             val bgArgb = when {
                                 isSelected -> selectionFillArgb
                                 isCursor -> cursorBgArgb
-                                cell.inverse -> cell.fg
+                                cell.inverse -> if (cell.fg == TermCell.DEFAULT_FG) defaultFgArgb else cell.fg
                                 cell.bg != TermCell.DEFAULT_BG -> cell.bg
                                 else -> 0
                             }
@@ -362,7 +364,7 @@ fun TerminalViewport(
                             val isCursor = snapshot.cursorVisible && screenRow == snapshot.cursorRow && c == snapshot.cursorCol
                             val cp = cell.codePoint
 
-                            val fgArgb = resolveCellForeground(cell, isCursor, termBgArgb)
+                            val fgArgb = resolveCellForeground(cell, isCursor, termBgArgb, defaultFgArgb)
 
                             if (cp in 0x2580..0x259F) {
                                 bgPaint.color = fgArgb
@@ -669,10 +671,16 @@ private fun isCellSelected(row: Int, col: Int, sel: GridSelection): Boolean {
     return true
 }
 
-private fun resolveCellForeground(cell: TermCell, isCursor: Boolean, termBgArgb: Int): Int {
+private fun resolveCellForeground(
+    cell: TermCell,
+    isCursor: Boolean,
+    termBgArgb: Int,
+    defaultFgArgb: Int
+): Int {
     val base = when {
         isCursor -> termBgArgb
         cell.inverse -> if (cell.bg == TermCell.DEFAULT_BG) termBgArgb else cell.bg
+        cell.fg == TermCell.DEFAULT_FG -> defaultFgArgb
         else -> cell.fg
     }
     if (!cell.dim || isCursor) return base

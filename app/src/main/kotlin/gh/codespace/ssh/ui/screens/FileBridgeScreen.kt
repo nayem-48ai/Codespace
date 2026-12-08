@@ -1,9 +1,11 @@
 package gh.codespace.ssh.ui.screens
 
+import android.Manifest
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.DocumentsContract
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -201,14 +203,48 @@ fun FileBridgeScreen(
         }
     }
 
+    val manageAllFilesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        viewModel.refreshAllFilesPermissionState()
+    }
+
+    val legacyStoragePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        viewModel.refreshAllFilesPermissionState()
+    }
+
     val localFolderPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { treeUri: Uri? ->
         if (treeUri != null) {
             val ok = viewModel.setLocalFolderUri(treeUri)
             if (!ok) showFolderAccessHelper = true
+        }
+    }
+
+    fun requestStorageAccess() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val appSettingsIntent = Intent(
+                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.parse("package:${context.packageName}")
+            )
+            val fallbackIntent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+            val resolved = runCatching {
+                manageAllFilesLauncher.launch(appSettingsIntent)
+            }
+            if (resolved.isFailure) {
+                runCatching { manageAllFilesLauncher.launch(fallbackIntent) }
+            }
         } else {
-            showFolderAccessHelper = true
+            val perms = buildList {
+                add(Manifest.permission.READ_EXTERNAL_STORAGE)
+                if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+                    add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                }
+            }.toTypedArray()
+            legacyStoragePermissionLauncher.launch(perms)
         }
     }
 
@@ -230,7 +266,9 @@ fun FileBridgeScreen(
     fun triggerSmartDownload(entries: List<RemoteEntry>) {
         val files = entries.filter { !it.isDirectory }
         if (files.isEmpty()) return
-        if (uiState.localFolderUri.isNotBlank() && uiState.localFolderWritable) {
+        val canWriteLocalPane = (uiState.hasAllFilesAccess && uiState.localDirectoryPath.isNotBlank() && !uiState.localPickedOnlyMode) ||
+            (uiState.localFolderUri.isNotBlank() && uiState.localFolderWritable && !uiState.localPickedOnlyMode)
+        if (canWriteLocalPane) {
             viewModel.downloadRemoteEntriesToLocalFolder(files)
             selectedRemotePaths = emptySet()
         } else if (files.size == 1) {
@@ -358,12 +396,10 @@ fun FileBridgeScreen(
     if (showFolderAccessHelper) {
         AlertDialog(
             onDismissRequest = { showFolderAccessHelper = false },
-            title = { Text("Restricted Android Folder") },
+            title = { Text("Enable Storage Access") },
             text = {
                 Text(
-                    "Android blocks apps from selecting the root Downloads or Documents folder directly. " +
-                        "To browse a folder, create or open a subfolder (e.g. Downloads/Codespace) in the system picker, " +
-                        "or pick files directly from Downloads without choosing a folder."
+                    "Grant All Files Access to browse /storage/emulated/0, Downloads, and Documents directly, or pick individual files using the system picker."
                 )
             },
             confirmButton = {
@@ -377,9 +413,9 @@ fun FileBridgeScreen(
                     Button(
                         onClick = {
                             showFolderAccessHelper = false
-                            launchSmartFolderPicker()
+                            requestStorageAccess()
                         }
-                    ) { Text("Pick Subfolder") }
+                    ) { Text("Grant Storage Access") }
                 }
             },
             dismissButton = {
@@ -393,9 +429,12 @@ fun FileBridgeScreen(
             onDismissRequest = { activeActionEntry = null },
             containerColor = MaterialTheme.colorScheme.surface
         ) {
+            val hasWritableLocalTarget =
+                (uiState.hasAllFilesAccess && uiState.localDirectoryPath.isNotBlank() && !uiState.localPickedOnlyMode) ||
+                    (uiState.localFolderUri.isNotBlank() && uiState.localFolderWritable && !uiState.localPickedOnlyMode)
             RemoteEntryActionSheet(
                 entry = entry,
-                hasLocalFolder = uiState.localFolderUri.isNotBlank() && uiState.localFolderWritable && !uiState.localPickedOnlyMode,
+                hasLocalFolder = hasWritableLocalTarget,
                 localFolderName = uiState.localFolderName,
                 onDownloadToPane = {
                     activeActionEntry = null
@@ -633,6 +672,7 @@ fun FileBridgeScreen(
                             },
                             onClearSelection = { selectedLocalUris = emptySet() },
                             viewModel = viewModel,
+                            onGrantStorageAccess = { requestStorageAccess() },
                             onPickFolder = { launchSmartFolderPicker() },
                             onPickFiles = { stageFilesPicker.launch(arrayOf("*/*")) },
                             modifier = Modifier
@@ -686,6 +726,7 @@ fun FileBridgeScreen(
                             },
                             onClearSelection = { selectedLocalUris = emptySet() },
                             viewModel = viewModel,
+                            onGrantStorageAccess = { requestStorageAccess() },
                             onPickFolder = { launchSmartFolderPicker() },
                             onPickFiles = { stageFilesPicker.launch(arrayOf("*/*")) },
                             modifier = Modifier
@@ -759,6 +800,7 @@ fun FileBridgeScreen(
                             },
                             onClearSelection = { selectedLocalUris = emptySet() },
                             viewModel = viewModel,
+                            onGrantStorageAccess = { requestStorageAccess() },
                             onPickFolder = { launchSmartFolderPicker() },
                             onPickFiles = { stageFilesPicker.launch(arrayOf("*/*")) },
                             modifier = Modifier
@@ -1122,6 +1164,7 @@ private fun LocalAndroidPane(
     onSelectAll: () -> Unit,
     onClearSelection: () -> Unit,
     viewModel: CodespaceViewModel,
+    onGrantStorageAccess: () -> Unit,
     onPickFolder: () -> Unit,
     onPickFiles: () -> Unit,
     modifier: Modifier = Modifier
@@ -1129,6 +1172,7 @@ private fun LocalAndroidPane(
     val selectedItems = remember(uiState.localItems, selectedUris) {
         uiState.localItems.filter { it.uri.toString() in selectedUris }
     }
+    val hasDirectAccess = uiState.hasAllFilesAccess
 
     Column(modifier = modifier.background(MaterialTheme.colorScheme.background)) {
         // Slim 38dp Local Folder Bar
@@ -1141,18 +1185,35 @@ private fun LocalAndroidPane(
             Row(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 8.dp),
+                    .padding(horizontal = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Filled.FolderOpen,
-                    contentDescription = null,
-                    tint = EmeraldMint,
-                    modifier = Modifier.size(17.dp)
-                )
+                if (hasDirectAccess && !uiState.localPickedOnlyMode && uiState.localDirectoryPath.isNotBlank()) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .sizeIn(minWidth = 34.dp, minHeight = 36.dp)
+                            .clickable { viewModel.navigateLocalUp() }
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Parent Android directory",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+                } else {
+                    Icon(
+                        imageVector = Icons.Filled.FolderOpen,
+                        contentDescription = null,
+                        tint = EmeraldMint,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
+
                 Text(
-                    text = "Android: ${uiState.localFolderName}",
+                    text = if (hasDirectAccess) uiState.localFolderName else "Android: ${uiState.localFolderName}",
                     fontFamily = MonoFontFamily,
                     fontSize = 11.5.sp,
                     color = MaterialTheme.colorScheme.onSurface,
@@ -1160,30 +1221,53 @@ private fun LocalAndroidPane(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
-                QuickJumpChip(
-                    label = "Files",
-                    enabled = true,
-                    modifier = Modifier.testTag("pick_local_files_button"),
-                    onClick = onPickFiles
-                )
-                QuickJumpChip(
-                    label = "Folder",
-                    enabled = true,
-                    modifier = Modifier.testTag("pick_local_folder_button"),
-                    onClick = onPickFolder
-                )
+
+                if (hasDirectAccess) {
+                    QuickJumpChip(
+                        label = "Downloads",
+                        enabled = true,
+                        modifier = Modifier.testTag("local_jump_downloads"),
+                        onClick = { viewModel.jumpToLocalDownloads() }
+                    )
+                    QuickJumpChip(
+                        label = "Documents",
+                        enabled = true,
+                        modifier = Modifier.testTag("local_jump_documents"),
+                        onClick = { viewModel.jumpToLocalDocuments() }
+                    )
+                    QuickJumpChip(
+                        label = "Internal",
+                        enabled = true,
+                        modifier = Modifier.testTag("local_jump_internal"),
+                        onClick = { viewModel.jumpToLocalInternalStorage() }
+                    )
+                } else {
+                    QuickJumpChip(
+                        label = "Access",
+                        enabled = true,
+                        modifier = Modifier.testTag("grant_storage_chip"),
+                        onClick = onGrantStorageAccess
+                    )
+                    QuickJumpChip(
+                        label = "Files",
+                        enabled = true,
+                        modifier = Modifier.testTag("pick_local_files_button"),
+                        onClick = onPickFiles
+                    )
+                }
+
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .sizeIn(minWidth = 34.dp, minHeight = 36.dp)
-                        .clickable(enabled = uiState.localFolderUri.isNotBlank() && !uiState.localPickedOnlyMode) {
+                        .clickable(enabled = (hasDirectAccess || uiState.localFolderUri.isNotBlank()) && !uiState.localPickedOnlyMode) {
                             viewModel.refreshLocalFolder()
                         }
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Refresh,
                         contentDescription = "Refresh local folder",
-                        tint = if (uiState.localFolderUri.isNotBlank() && !uiState.localPickedOnlyMode) MaterialTheme.colorScheme.onSurfaceVariant
+                        tint = if ((hasDirectAccess || uiState.localFolderUri.isNotBlank()) && !uiState.localPickedOnlyMode) MaterialTheme.colorScheme.onSurfaceVariant
                         else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
                         modifier = Modifier.size(17.dp)
                     )
@@ -1193,7 +1277,41 @@ private fun LocalAndroidPane(
         HorizontalDivider(color = MaterialTheme.colorScheme.outline)
 
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            if (uiState.localItems.isEmpty()) {
+            if (!hasDirectAccess && uiState.localItems.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(16.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "Grant full storage access to browse /storage/emulated/0, Downloads, and Documents directly.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = onGrantStorageAccess,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("grant_storage_access_button")
+                            ) {
+                                Text("Grant Storage Access")
+                            }
+                            TextButton(
+                                onClick = onPickFiles,
+                                modifier = Modifier.minimumInteractiveComponentSize()
+                            ) {
+                                Text("Pick Files")
+                            }
+                        }
+                    }
+                }
+            } else if (uiState.localItems.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -1205,22 +1323,14 @@ private fun LocalAndroidPane(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = if (uiState.localFolderUri.isBlank() && !uiState.localPickedOnlyMode) {
-                                "Choose a subfolder (e.g. Downloads/Codespace) or pick files directly from Downloads/Documents"
-                            } else {
-                                "Selected Android folder is empty"
-                            },
+                            text = "Directory is empty (${uiState.localFolderName})",
+                            fontFamily = MonoFontFamily,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        if (uiState.localFolderUri.isBlank() && !uiState.localPickedOnlyMode) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(onClick = onPickFiles, modifier = Modifier.minimumInteractiveComponentSize()) {
-                                    Text("Pick Files")
-                                }
-                                Button(onClick = onPickFolder, modifier = Modifier.minimumInteractiveComponentSize()) {
-                                    Text("Pick Subfolder")
-                                }
+                        if (!hasDirectAccess) {
+                            TextButton(onClick = onPickFolder) {
+                                Text("Switch SAF Folder")
                             }
                         }
                     }
@@ -1245,6 +1355,10 @@ private fun LocalAndroidPane(
                                     onClick = {
                                         if (selectedUris.isNotEmpty()) {
                                             onToggleSelect(uriStr)
+                                        } else if (item.isDirectory && item.uri.scheme == "file") {
+                                            item.uri.path?.let { path ->
+                                                viewModel.loadLocalFilePath(path)
+                                            }
                                         } else if (isSshConnected) {
                                             if (item.isDirectory) viewModel.uploadFolderUri(item.uri)
                                             else viewModel.uploadUriToRemote(item.uri)

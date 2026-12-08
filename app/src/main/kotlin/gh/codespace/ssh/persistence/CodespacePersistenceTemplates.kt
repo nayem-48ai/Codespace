@@ -197,6 +197,12 @@ chmod +x "${'$'}SCRIPT_DIR"/*.sh 2>/dev/null || true
 # 1. Start SSH daemon & authorized_keys immediately (<100ms, never blocks container readiness)
 bash "${'$'}SCRIPT_DIR/setup-ssh.sh" >/dev/null 2>&1 || true
 
+# 1b. Configure non-interactive git credential helper using GITHUB_TOKEN so background backups never prompt
+export GIT_TERMINAL_PROMPT=0
+if command -v git >/dev/null 2>&1; then
+  git config --global credential.helper '!f() { [ -n "${'$'}{GITHUB_TOKEN:-}" ] && { echo "username=x-access-token"; echo "password=${'$'}{GITHUB_TOKEN}"; }; }; f' 2>/dev/null || true
+fi
+
 # 2. Wire interactive shell exit, PROMPT_COMMAND & CLI aliases idempotently
 HOOK_MARKER="# >>> codespace-persist >>>"
 HOOK_END="# <<< codespace-persist <<<"
@@ -549,9 +555,14 @@ cat > "${'$'}MANIFEST_TMP" <<EOF
 EOF
 mv -f "${'$'}MANIFEST_TMP" "${'$'}PERSIST_DIR/manifest.json"
 
-# 9. Commit & push safely to remote if inside a git repo (never abort or wipe on offline error)
+# 9. Commit & push safely to remote if inside a git repo (never abort, prompt, or wipe on offline error)
 cd "${'$'}REPO_ROOT"
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  export GIT_TERMINAL_PROMPT=0
+  export GCM_INTERACTIVE=never
+  if [ -n "${'$'}{GITHUB_TOKEN:-}" ]; then
+    git config --global credential.helper '!f() { [ -n "${'$'}{GITHUB_TOKEN:-}" ] && { echo "username=x-access-token"; echo "password=${'$'}{GITHUB_TOKEN}"; }; }; f' 2>/dev/null || true
+  fi
   git add -f .persist/home .persist/core.tar.gz .persist/manifest.json .persist/.gitignore .persist/README.md 2>/dev/null || true
   if [ -f ".persist/secrets.enc" ]; then
     git add -f .persist/secrets.enc 2>/dev/null || true
@@ -560,14 +571,14 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     git add -A -- ':!node_modules' ':!*/node_modules' ':!.gradle' ':!build' ':!*/build' ':!dist' ':!.next' ':!target' ':!.persist/.tmp' ':!.persist/raw-secrets' 2>/dev/null || true
   fi
   if ! git diff --cached --quiet; then
-    git -c user.name="Codespace Persist" -c user.email="persist@codespace.local" commit -m "chore(persist): sync snapshot (${'$'}REASON)" --no-verify >/dev/null 2>&1 || true
+    git -c user.name="Codespace Persist" -c user.email="persist@codespace.local" commit -m "chore(persist): sync snapshot (${'$'}REASON)" --no-verify </dev/null >/dev/null 2>&1 || true
   fi
   if git remote get-url origin >/dev/null 2>&1; then
     run_git_net() {
       if command -v timeout >/dev/null 2>&1; then
-        timeout 25 git "${'$'}@" >/dev/null 2>&1
+        GIT_TERMINAL_PROMPT=0 timeout 25 git -c credential.helper='!f() { [ -n "${'$'}{GITHUB_TOKEN:-}" ] && { echo "username=x-access-token"; echo "password=${'$'}{GITHUB_TOKEN}"; }; }; f' "${'$'}@" </dev/null >/dev/null 2>&1
       else
-        git "${'$'}@" >/dev/null 2>&1
+        GIT_TERMINAL_PROMPT=0 git -c credential.helper='!f() { [ -n "${'$'}{GITHUB_TOKEN:-}" ] && { echo "username=x-access-token"; echo "password=${'$'}{GITHUB_TOKEN}"; }; }; f' "${'$'}@" </dev/null >/dev/null 2>&1
       fi
     }
     if ! run_git_net push origin HEAD; then

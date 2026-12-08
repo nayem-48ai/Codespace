@@ -477,8 +477,13 @@ class SshBridgeManager {
             try {
                 sftp.connect(10_000)
                 val targetPath = "${normalizePath(remoteDir)}/${fileName.trim()}"
-                val inputStream = context.contentResolver.openInputStream(localUri)
-                    ?: error("Cannot open selected Android file")
+                val inputStream = if (localUri.scheme == "file") {
+                    val path = localUri.path ?: error("Invalid file path")
+                    java.io.File(path).inputStream()
+                } else {
+                    context.contentResolver.openInputStream(localUri)
+                        ?: error("Cannot open selected Android file")
+                }
                 inputStream.use { stream ->
                     sftp.put(stream, targetPath, object : SftpProgressMonitor {
                         private var transferred = 0L
@@ -520,7 +525,12 @@ class SshBridgeManager {
                         if (child.isDirectory) {
                             uploadRecursive(child, "$currentRemoteDir/$name")
                         } else {
-                            val stream = context.contentResolver.openInputStream(child.uri) ?: continue
+                            val childUri = child.uri
+                            val stream = if (childUri.scheme == "file") {
+                                childUri.path?.let { java.io.File(it).inputStream() }
+                            } else {
+                                context.contentResolver.openInputStream(childUri)
+                            } ?: continue
                             stream.use { input ->
                                 sftp.put(input, "$currentRemoteDir/$name", object : SftpProgressMonitor {
                                     override fun init(op: Int, src: String?, dest: String?, max: Long) {}
@@ -555,8 +565,14 @@ class SshBridgeManager {
             val sftp = activeSession.openChannel("sftp") as ChannelSftp
             try {
                 sftp.connect(10_000)
-                val outStream = context.contentResolver.openOutputStream(destinationUri, "w")
-                    ?: error("Cannot open destination URI for writing")
+                val outStream = if (destinationUri.scheme == "file") {
+                    val destFile = java.io.File(destinationUri.path ?: error("Invalid destination file path"))
+                    destFile.parentFile?.mkdirs()
+                    destFile.outputStream()
+                } else {
+                    context.contentResolver.openOutputStream(destinationUri, "w")
+                        ?: error("Cannot open destination URI for writing")
+                }
                 var total = 0L
                 outStream.use { out ->
                     sftp.get(remoteFilePath, out, object : SftpProgressMonitor {

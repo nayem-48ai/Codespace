@@ -29,12 +29,15 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Sync
@@ -44,12 +47,16 @@ import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -98,6 +105,33 @@ fun CodespacesScreen(
     modifier: Modifier = Modifier
 ) {
     var searchQuery by remember { mutableStateOf("") }
+    var deleteConfirmTarget by remember { mutableStateOf<CodespaceInfo?>(null) }
+
+    deleteConfirmTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteConfirmTarget = null },
+            title = { Text("Delete Codespace?") },
+            text = {
+                Text(
+                    "Permanently delete ${target.displayName} (${target.repoFullName.ifBlank { target.name }}) from GitHub? Any uncommitted container changes not synced to Git or .persist will be lost."
+                )
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    onClick = {
+                        deleteConfirmTarget = null
+                        viewModel.deleteCodespace(target.name)
+                    }
+                ) {
+                    Text("Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteConfirmTarget = null }) { Text("Cancel") }
+            }
+        )
+    }
 
     if (showCreateDialog) {
         CreateCodespaceDialog(
@@ -256,6 +290,8 @@ fun CodespacesScreen(
                         },
                         onStart = { viewModel.startCodespaceOnly(cs.name) },
                         onStop = { viewModel.stopCodespace(cs.name) },
+                        onRestart = { viewModel.restartCodespaceAndConnect(cs.name) },
+                        onDelete = { deleteConfirmTarget = cs },
                         onOpenFiles = {
                             if (sessionTab?.isConnected == true) {
                                 viewModel.switchActiveSession(cs.name)
@@ -356,11 +392,15 @@ private fun CodespaceCard(
     onConnect: () -> Unit,
     onStart: () -> Unit,
     onStop: () -> Unit,
+    onRestart: () -> Unit,
+    onDelete: () -> Unit,
     onOpenFiles: () -> Unit,
     onInjectPersist: () -> Unit,
     isPersistBusy: Boolean,
     modifier: Modifier = Modifier
 ) {
+    var showOverflowMenu by remember { mutableStateOf(false) }
+
     val stateColor = when (cs.state) {
         CodespaceState.AVAILABLE -> EmeraldMint
         CodespaceState.STARTING, CodespaceState.REBUILDING -> AmberGlow
@@ -397,7 +437,7 @@ private fun CodespaceCard(
                     )
                 }
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
@@ -416,6 +456,73 @@ private fun CodespaceCard(
                             color = stateColor,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                         )
+                    }
+                    Box {
+                        IconButton(
+                            onClick = { showOverflowMenu = true },
+                            modifier = Modifier
+                                .size(36.dp)
+                                .testTag("codespace_menu_${cs.name}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.MoreVert,
+                                contentDescription = "Container actions for ${cs.displayName}",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showOverflowMenu,
+                            onDismissRequest = { showOverflowMenu = false }
+                        ) {
+                            if (cs.state == CodespaceState.SHUTDOWN) {
+                                DropdownMenuItem(
+                                    text = { Text("Start Codespace") },
+                                    leadingIcon = { Icon(Icons.Filled.PlayArrow, contentDescription = null) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onStart()
+                                    }
+                                )
+                            } else if (cs.state == CodespaceState.AVAILABLE || cs.state == CodespaceState.STARTING) {
+                                DropdownMenuItem(
+                                    text = { Text("Stop Codespace") },
+                                    leadingIcon = { Icon(Icons.Filled.Stop, contentDescription = null) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onStop()
+                                    }
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = { Text("Restart Container") },
+                                leadingIcon = { Icon(Icons.Filled.RestartAlt, contentDescription = null) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onRestart()
+                                }
+                            )
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = "Delete Codespace",
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Filled.DeleteOutline,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.error
+                                    )
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onDelete()
+                                }
+                            )
+                        }
                     }
                 }
             }
