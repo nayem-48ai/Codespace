@@ -875,21 +875,32 @@ private fun ChangeMachineTypeDialog(
                                     )
                                     Column(modifier = Modifier.weight(1f)) {
                                         Row(
+                                            modifier = Modifier.fillMaxWidth(),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                                         ) {
                                             Text(
                                                 text = machine.displayName,
                                                 style = MaterialTheme.typography.titleSmall,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
                                             )
                                             if (isCurrent) {
-                                                Text(
-                                                    text = "(Current)",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = EmeraldMint
-                                                )
+                                                Surface(
+                                                    color = EmeraldMint.copy(alpha = 0.16f),
+                                                    shape = RoundedCornerShape(999.dp),
+                                                    border = BorderStroke(1.dp, EmeraldMint.copy(alpha = 0.45f))
+                                                ) {
+                                                    Text(
+                                                        text = "Current",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = EmeraldMint,
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                                    )
+                                                }
                                             }
                                         }
                                         Text(

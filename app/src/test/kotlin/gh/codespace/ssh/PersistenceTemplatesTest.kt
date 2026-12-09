@@ -97,6 +97,8 @@ class PersistenceTemplatesTest {
         assertTrue("Expected 0700 and 0600 permissions", setupSshSh.contains("chmod 700 \"\$target_home/.ssh\"") && setupSshSh.contains("chmod 600 \"\$AUTH_FILE\""))
         assertTrue("Expected public github .keys sync and CODESPACE_SSH_PUBLIC_KEY", setupSshSh.contains(".keys") && setupSshSh.contains("CODESPACE_SSH_PUBLIC_KEY"))
         assertTrue("Expected sshd_config PubkeyAuthentication guard", setupSshSh.contains("PubkeyAuthentication yes"))
+        assertTrue("Expected sudoers & doas root helper and safe /root 755",
+            setupSshSh.contains("99-codespace-nopasswd") && setupSshSh.contains("doas") && setupSshSh.contains("chmod 755 /root") && setupSshSh.contains("chmod 700 /root/.ssh"))
 
         val requiredPaths = listOf(
             ".devcontainer/devcontainer.json",
@@ -128,9 +130,19 @@ class PersistenceTemplatesTest {
 
         val restoreSh = files.getValue(".devcontainer/restore.sh").content
         assertTrue("Expected immediate ssh setup call", restoreSh.contains("setup-ssh.sh"))
-        assertTrue("Expected StrictModes HOME chmod go-w on restore", restoreSh.contains("chmod go-w \"\$HOME\""))
+        assertTrue("Expected StrictModes target_home chmod go-w on restore", restoreSh.contains("chmod go-w \"\$target_home\""))
         assertTrue("Expected WAL/SHM cleanup on restore", restoreSh.contains("opencode.db-wal"))
         assertTrue("Expected secret key chmod 600 enforcement", restoreSh.contains("chmod 600"))
+        assertTrue("Expected opencode-backup support on restore",
+            restoreSh.contains("OPENCODE_BACKUP_DIR") &&
+                restoreSh.contains("auth.json") &&
+                restoreSh.contains("sessions.json") &&
+                restoreSh.contains("session_messages.jsonl") &&
+                restoreSh.contains("WORK_HISTORY.md") &&
+                restoreSh.contains("restore-opencode.sh")
+        )
+        assertTrue("Expected ephemeral /tmp boot stamp & non-destructive --update merge",
+            restoreSh.contains("/tmp/codespace-persist-restored.") && restoreSh.contains("--update"))
 
         val shellHook = files.getValue(".devcontainer/shell-hook.sh").content
         assertTrue("Never attach auto-backup to PROMPT_COMMAND", !shellHook.contains("PROMPT_COMMAND"))
@@ -201,5 +213,49 @@ class PersistenceTemplatesTest {
         assertEquals("standardLinux32gb", parsed[1].name)
         assertEquals(4, parsed[1].cpus)
         assertEquals(16, parsed[1].memoryGb)
+    }
+
+    @Test
+    fun terminalCommandHelperCoversAgentsOsFallbackRootAndDiagnostics() {
+        val ws = "/workspaces/my-repo"
+        val openCodeCmd = TerminalCommandHelper.buildAgentLaunchCommand("opencode", ws)
+        assertTrue(openCodeCmd.contains(".opencode/bin") && openCodeCmd.contains("opencode-backup") && openCodeCmd.contains("opencode.ai/install"))
+        assertTrue(openCodeCmd.contains("apk add --no-cache") && openCodeCmd.contains("apt-get update"))
+
+        val codexCmd = TerminalCommandHelper.buildAgentLaunchCommand("codex", ws)
+        assertTrue(codexCmd.contains("@openai/codex") && codexCmd.contains(".npm-global"))
+
+        val claudeCmd = TerminalCommandHelper.buildAgentLaunchCommand("claude", ws)
+        assertTrue(claudeCmd.contains("@anthropic-ai/claude-code"))
+
+        val geminiCmd = TerminalCommandHelper.buildAgentLaunchCommand("gemini", ws)
+        assertTrue(geminiCmd.contains("@google/gemini-cli"))
+
+        val installAllCmd = TerminalCommandHelper.buildAgentLaunchCommand("install_all", ws)
+        assertTrue(
+            installAllCmd.contains("@openai/codex") &&
+                installAllCmd.contains("@anthropic-ai/claude-code") &&
+                installAllCmd.contains("@google/gemini-cli") &&
+                installAllCmd.contains("opencode")
+        )
+
+        val rootCmd = TerminalCommandHelper.buildCdRootCommand()
+        assertTrue(rootCmd.contains("cd /root") && rootCmd.contains("sudo -i") && rootCmd.contains("doas sh -l"))
+
+        val androidMissingDiag = TerminalCommandHelper.formatGhSshProbeDiagnostic(
+            success = false,
+            exitCode = 1,
+            output = "",
+            errorMessage = "failed to execute ssh: exec: \"ssh\": executable file not found in \$PATH"
+        )
+        assertTrue(androidMissingDiag.contains("not in Android \$PATH") && androidMissingDiag.contains("JSch"))
+
+        val okDiag = TerminalCommandHelper.formatGhSshProbeDiagnostic(
+            success = true,
+            exitCode = 0,
+            output = "OK",
+            errorMessage = null
+        )
+        assertTrue(okDiag.contains("exit=0: OK"))
     }
 }

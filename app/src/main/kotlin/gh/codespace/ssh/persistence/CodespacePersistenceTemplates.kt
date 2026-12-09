@@ -223,6 +223,47 @@ for target_home in "${'$'}HOME" /home/codespace /home/vscode /home/node /root; d
   chmod 600 "${'$'}AUTH_FILE" 2>/dev/null || true
 done
 
+# 5. Ensure seamless passwordless sudo/doas and safe /root traversal (keeping /root/.ssh 0700 StrictModes intact)
+configure_root_helper() {
+  if [ -d /etc/sudoers.d ]; then
+    for u in codespace vscode node "${'$'}(id -un 2>/dev/null || true)"; do
+      [ -n "${'$'}u" ] && [ "${'$'}u" != "root" ] && id "${'$'}u" >/dev/null 2>&1 || continue
+      SUDO_DROPIN="/etc/sudoers.d/99-codespace-nopasswd"
+      if [ ! -f "${'$'}SUDO_DROPIN" ] || ! grep -Fq "${'$'}u ALL=(ALL) NOPASSWD:ALL" "${'$'}SUDO_DROPIN" 2>/dev/null; then
+        printf '%s ALL=(ALL) NOPASSWD:ALL\n' "${'$'}u" >> "${'$'}SUDO_DROPIN" 2>/dev/null || true
+        chmod 440 "${'$'}SUDO_DROPIN" 2>/dev/null || true
+      fi
+    done
+  fi
+  if [ -d /etc/doas.d ] || [ -f /etc/doas.conf ]; then
+    for u in codespace vscode node "${'$'}(id -un 2>/dev/null || true)"; do
+      [ -n "${'$'}u" ] && [ "${'$'}u" != "root" ] && id "${'$'}u" >/dev/null 2>&1 || continue
+      if [ -d /etc/doas.d ]; then
+        grep -Fq "permit nopass ${'$'}u" /etc/doas.d/*.conf 2>/dev/null || printf 'permit nopass %s\n' "${'$'}u" >> /etc/doas.d/codespace.conf 2>/dev/null || true
+      elif [ -w /etc/doas.conf ]; then
+        grep -Fq "permit nopass ${'$'}u" /etc/doas.conf 2>/dev/null || printf 'permit nopass %s\n' "${'$'}u" >> /etc/doas.conf 2>/dev/null || true
+      fi
+    done
+  fi
+  if [ -d /root ]; then
+    chmod 755 /root 2>/dev/null || true
+    if [ -d /root/.ssh ]; then
+      chmod 700 /root/.ssh 2>/dev/null || true
+      [ -f /root/.ssh/authorized_keys ] && chmod 600 /root/.ssh/authorized_keys 2>/dev/null || true
+    fi
+  fi
+}
+
+if [ "${'$'}(id -u)" -eq 0 ]; then
+  configure_root_helper
+elif command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+  sudo -n chmod 755 /root 2>/dev/null || true
+  sudo -n chmod 700 /root/.ssh 2>/dev/null || true
+elif command -v doas >/dev/null 2>&1 && doas true >/dev/null 2>&1; then
+  doas chmod 755 /root 2>/dev/null || true
+  doas chmod 700 /root/.ssh 2>/dev/null || true
+fi
+
 # Ensure SSH server config allows publickey auth and sshd is running
 if [ -f /etc/ssh/sshd_config ] && [ -w /etc/ssh/sshd_config ]; then
   grep -q '^PubkeyAuthentication' /etc/ssh/sshd_config || echo 'PubkeyAuthentication yes' >> /etc/ssh/sshd_config
@@ -639,20 +680,30 @@ SCRIPT_DIR="$(cd "$(dirname "${'$'}{BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${'$'}SCRIPT_DIR/.." && pwd)"
 PERSIST_DIR="${'$'}REPO_ROOT/.persist"
 PERSIST_HOME="${'$'}PERSIST_DIR/home"
+OPENCODE_BACKUP_DIR="${'$'}REPO_ROOT/opencode-backup"
 
-# 0. Immediately restore SSH authorized_keys & start sshd so Android SSH tunnel never hangs
+# 0. Immediately restore SSH authorized_keys, sudo/doas /root access, & start sshd
 bash "${'$'}SCRIPT_DIR/setup-ssh.sh" >/dev/null 2>&1 || true
 
-if [ ! -d "${'$'}PERSIST_HOME" ] && [ ! -f "${'$'}PERSIST_DIR/core.tar.gz" ]; then
-  log "No backup found yet in ${'$'}PERSIST_DIR (skipping)."
+HAS_PERSIST=0
+if [ -d "${'$'}PERSIST_HOME" ] || [ -f "${'$'}PERSIST_DIR/core.tar.gz" ] || [ -f "${'$'}PERSIST_DIR/secrets.enc" ] || [ -d "${'$'}PERSIST_DIR/workspace" ]; then
+  HAS_PERSIST=1
+fi
+HAS_OPENCODE_BACKUP=0
+if [ -d "${'$'}OPENCODE_BACKUP_DIR" ]; then
+  HAS_OPENCODE_BACKUP=1
+fi
+
+if [ "${'$'}HAS_PERSIST" -eq 0 ] && [ "${'$'}HAS_OPENCODE_BACKUP" -eq 0 ]; then
+  log "No backup found yet in ${'$'}PERSIST_DIR or ${'$'}OPENCODE_BACKUP_DIR (skipping)."
   exit 0
 fi
 
-BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo 'boot')"
-STAMP_DIR="${'$'}HOME/.cache"
-STAMP_FILE="${'$'}STAMP_DIR/codespace-persist-restored"
+# Per-container-boot stamp in ephemeral /tmp so container reboots/restarts always re-run restore cleanly
+BOOT_SIG="$(hostname 2>/dev/null || echo 'cs'):$(stat -c '%Y' /proc/1 2>/dev/null || echo '0')"
+STAMP_FILE="/tmp/codespace-persist-restored.${'$'}(id -u)"
 if [ "${'$'}STARTUP" -eq 1 ] && [ "${'$'}FORCE" -eq 0 ] && [ -f "${'$'}STAMP_FILE" ]; then
-  if [ "$(cat "${'$'}STAMP_FILE" 2>/dev/null || true)" = "${'$'}BOOT_ID" ]; then
+  if [ "$(cat "${'$'}STAMP_FILE" 2>/dev/null || true)" = "${'$'}BOOT_SIG" ]; then
     exit 0
   fi
 fi
@@ -703,22 +754,75 @@ merge_tree() {
   [ -d "${'$'}src" ] || return 0
   mkdir -p "${'$'}dst"
   if command -v rsync >/dev/null 2>&1; then
-    # Ignore vanishing files & never overwrite non-empty target files with 0-byte placeholders
-    rsync -a --min-size=1 "${'$'}src/" "${'$'}dst/" 2>/dev/null || true
+    # Ignore vanishing/empty files; preserve newer local changes unless --force is passed
+    if [ "${'$'}FORCE" -eq 1 ]; then
+      rsync -a --min-size=1 "${'$'}src/" "${'$'}dst/" 2>/dev/null || true
+    else
+      rsync -a --update --min-size=1 "${'$'}src/" "${'$'}dst/" 2>/dev/null || true
+    fi
   else
-    cp -a "${'$'}src/." "${'$'}dst/" 2>/dev/null || true
+    if [ "${'$'}FORCE" -eq 1 ]; then
+      cp -a "${'$'}src/." "${'$'}dst/" 2>/dev/null || true
+    else
+      cp -au "${'$'}src/." "${'$'}dst/" 2>/dev/null || cp -a "${'$'}src/." "${'$'}dst/" 2>/dev/null || true
+    fi
   fi
 }
 
-if [ -n "${'$'}SRC_HOME" ]; then
-  # Clean SQLite WAL/SHM before replacing opencode.db from clean snapshot
-  if [ -f "${'$'}SRC_HOME/.local/share/opencode/opencode.db" ] && [ -s "${'$'}SRC_HOME/.local/share/opencode/opencode.db" ]; then
-    rm -f "${'$'}HOME/.local/share/opencode/opencode.db-wal" "${'$'}HOME/.local/share/opencode/opencode.db-shm" 2>/dev/null || true
+copy_file_safe() {
+  local src="${'$'}1"
+  local dst="${'$'}2"
+  [ -f "${'$'}src" ] && [ -s "${'$'}src" ] || return 0
+  mkdir -p "${'$'}(dirname "${'$'}dst")"
+  if [ "${'$'}FORCE" -eq 1 ] || [ ! -f "${'$'}dst" ] || [ ! -s "${'$'}dst" ] || [ "${'$'}src" -nt "${'$'}dst" ]; then
+    cp -a "${'$'}src" "${'$'}dst" 2>/dev/null || true
   fi
-  merge_tree "${'$'}SRC_HOME" "${'$'}HOME"
-fi
+}
 
-# Decrypt and restore secrets if CODESPACE_PERSIST_KEY is configured
+restore_opencode_backup_to_home() {
+  local target_home="${'$'}1"
+  [ -d "${'$'}OPENCODE_BACKUP_DIR" ] || return 0
+  local oc_share="${'$'}target_home/.local/share/opencode"
+  local oc_cfg="${'$'}target_home/.config/opencode"
+  mkdir -p "${'$'}oc_share" "${'$'}oc_cfg" "${'$'}target_home/.local/state/opencode"
+
+  if [ -d "${'$'}OPENCODE_BACKUP_DIR/config" ]; then
+    merge_tree "${'$'}OPENCODE_BACKUP_DIR/config" "${'$'}oc_cfg"
+  fi
+  for f in opencode.json tui.json cli.json service.json config.json; do
+    copy_file_safe "${'$'}OPENCODE_BACKUP_DIR/${'$'}f" "${'$'}oc_cfg/${'$'}f"
+  done
+  if [ -f "${'$'}OPENCODE_BACKUP_DIR/auth.json" ] && [ -s "${'$'}OPENCODE_BACKUP_DIR/auth.json" ]; then
+    copy_file_safe "${'$'}OPENCODE_BACKUP_DIR/auth.json" "${'$'}oc_share/auth.json"
+    copy_file_safe "${'$'}OPENCODE_BACKUP_DIR/auth.json" "${'$'}oc_cfg/auth.json"
+    chmod 600 "${'$'}oc_share/auth.json" "${'$'}oc_cfg/auth.json" 2>/dev/null || true
+  fi
+  if [ -f "${'$'}OPENCODE_BACKUP_DIR/opencode.db" ] && [ -s "${'$'}OPENCODE_BACKUP_DIR/opencode.db" ]; then
+    if [ "${'$'}FORCE" -eq 1 ] || [ ! -f "${'$'}oc_share/opencode.db" ] || [ ! -s "${'$'}oc_share/opencode.db" ] || [ "${'$'}OPENCODE_BACKUP_DIR/opencode.db" -nt "${'$'}oc_share/opencode.db" ]; then
+      rm -f "${'$'}oc_share/opencode.db-wal" "${'$'}oc_share/opencode.db-shm" 2>/dev/null || true
+      copy_file_safe "${'$'}OPENCODE_BACKUP_DIR/opencode.db" "${'$'}oc_share/opencode.db"
+    fi
+  fi
+  for sub in storage snapshot project shell; do
+    if [ -d "${'$'}OPENCODE_BACKUP_DIR/${'$'}sub" ]; then
+      merge_tree "${'$'}OPENCODE_BACKUP_DIR/${'$'}sub" "${'$'}oc_share/${'$'}sub"
+    fi
+  done
+  for extra in sessions.json session_messages.jsonl WORK_HISTORY.md; do
+    copy_file_safe "${'$'}OPENCODE_BACKUP_DIR/${'$'}extra" "${'$'}oc_share/${'$'}extra"
+  done
+  copy_file_safe "${'$'}OPENCODE_BACKUP_DIR/WORK_HISTORY.md" "${'$'}target_home/WORK_HISTORY.md"
+
+  if [ -f "${'$'}OPENCODE_BACKUP_DIR/restore-opencode.sh" ]; then
+    if [ "${'$'}FORCE" -eq 1 ] || [ ! -s "${'$'}oc_share/opencode.db" ]; then
+      chmod +x "${'$'}OPENCODE_BACKUP_DIR/restore-opencode.sh" 2>/dev/null || true
+      HOME="${'$'}target_home" CODESPACE_PERSIST_REPO_ROOT="${'$'}REPO_ROOT" OPENCODE_BACKUP_DIR="${'$'}OPENCODE_BACKUP_DIR" \
+        bash "${'$'}OPENCODE_BACKUP_DIR/restore-opencode.sh" </dev/null >/tmp/persist-opencode-restore.log 2>&1 || true
+    fi
+  fi
+}
+
+# Decrypt secrets once into staging if CODESPACE_PERSIST_KEY is configured
 KEY_FILE="${'$'}HOME/.config/codespace-persist/key"
 PASSKEY="${'$'}{CODESPACE_PERSIST_KEY:-}"
 if [ -z "${'$'}PASSKEY" ] && [ -r "${'$'}KEY_FILE" ]; then
@@ -726,6 +830,7 @@ if [ -z "${'$'}PASSKEY" ] && [ -r "${'$'}KEY_FILE" ]; then
 fi
 
 SECRETS_RESTORED="false"
+SECRET_STAGE_HOME=""
 if [ -f "${'$'}PERSIST_DIR/secrets.enc" ]; then
   if [ -n "${'$'}PASSKEY" ] && command -v openssl >/dev/null 2>&1; then
     mkdir -p "${'$'}STAGE/secrets"
@@ -734,7 +839,7 @@ if [ -f "${'$'}PERSIST_DIR/secrets.enc" ]; then
        tar -tzf "${'$'}STAGE/secrets.tar.gz" >/dev/null 2>&1; then
       tar -xzf "${'$'}STAGE/secrets.tar.gz" -C "${'$'}STAGE/secrets"
       if [ -d "${'$'}STAGE/secrets/home" ]; then
-        merge_tree "${'$'}STAGE/secrets/home" "${'$'}HOME"
+        SECRET_STAGE_HOME="${'$'}STAGE/secrets/home"
         SECRETS_RESTORED="true"
       fi
     else
@@ -746,7 +851,22 @@ if [ -f "${'$'}PERSIST_DIR/secrets.enc" ]; then
   fi
 fi
 
-# Re-ensure shell hook sourcing even after restoring .bashrc / .profile
+# Restore any persisted workspace overlay files cleanly
+if [ -d "${'$'}PERSIST_DIR/workspace" ]; then
+  merge_tree "${'$'}PERSIST_DIR/workspace" "${'$'}REPO_ROOT"
+fi
+
+# Determine target user homes: always current ${'$'}HOME, plus devcontainer user home if launched as root
+TARGET_HOMES=("${'$'}HOME")
+if [ "${'$'}(id -u)" -eq 0 ]; then
+  for u in codespace vscode node; do
+    uh="/home/${'$'}u"
+    if [ -d "${'$'}uh" ] && [ "${'$'}uh" != "${'$'}HOME" ]; then
+      TARGET_HOMES+=("${'$'}uh")
+    fi
+  done
+fi
+
 HOOK_MARKER="# >>> codespace-persist >>>"
 HOOK_END="# <<< codespace-persist <<<"
 HOOK_BLOCK="${'$'}(cat <<EOF
@@ -757,39 +877,72 @@ fi
 ${'$'}HOOK_END
 EOF
 )"
-for rc_file in "${'$'}HOME/.bashrc" "${'$'}HOME/.profile"; do
-  touch "${'$'}rc_file"
-  if ! grep -Fq "${'$'}HOOK_MARKER" "${'$'}rc_file" 2>/dev/null; then
-    printf '\n%s\n' "${'$'}HOOK_BLOCK" >> "${'$'}rc_file"
+
+for target_home in "${'$'}{TARGET_HOMES[@]}"; do
+  [ -d "${'$'}target_home" ] || continue
+  [ -w "${'$'}target_home" ] || continue
+
+  if [ -n "${'$'}SRC_HOME" ]; then
+    if [ -f "${'$'}SRC_HOME/.local/share/opencode/opencode.db" ] && [ -s "${'$'}SRC_HOME/.local/share/opencode/opencode.db" ]; then
+      if [ "${'$'}FORCE" -eq 1 ] || [ ! -f "${'$'}target_home/.local/share/opencode/opencode.db" ] || [ "${'$'}SRC_HOME/.local/share/opencode/opencode.db" -nt "${'$'}target_home/.local/share/opencode/opencode.db" ]; then
+        rm -f "${'$'}target_home/.local/share/opencode/opencode.db-wal" "${'$'}target_home/.local/share/opencode/opencode.db-shm" 2>/dev/null || true
+      fi
+    fi
+    merge_tree "${'$'}SRC_HOME" "${'$'}target_home"
+  fi
+
+  if [ -n "${'$'}SECRET_STAGE_HOME" ]; then
+    merge_tree "${'$'}SECRET_STAGE_HOME" "${'$'}target_home"
+  fi
+
+  restore_opencode_backup_to_home "${'$'}target_home"
+
+  # Re-ensure shell hook sourcing even after restoring .bashrc / .profile
+  for rc_file in "${'$'}target_home/.bashrc" "${'$'}target_home/.profile"; do
+    touch "${'$'}rc_file"
+    if ! grep -Fq "${'$'}HOOK_MARKER" "${'$'}rc_file" 2>/dev/null; then
+      printf '\n%s\n' "${'$'}HOOK_BLOCK" >> "${'$'}rc_file"
+    fi
+  done
+
+  if [ -d "${'$'}target_home/.ssh" ]; then
+    chmod go-w "${'$'}target_home" 2>/dev/null || true
+    chmod 700 "${'$'}target_home/.ssh" 2>/dev/null || true
+    for f in "${'$'}target_home/.ssh"/*; do
+      [ -f "${'$'}f" ] || continue
+      case "${'$'}(basename "${'$'}f")" in
+        *.pub|known_hosts) chmod 644 "${'$'}f" 2>/dev/null || true ;;
+        *) chmod 600 "${'$'}f" 2>/dev/null || true ;;
+      esac
+    done
+  fi
+
+  for authfile in \
+    "${'$'}target_home/.local/share/opencode/auth.json" \
+    "${'$'}target_home/.config/opencode/auth.json" \
+    "${'$'}target_home/.codex/auth.json" \
+    "${'$'}target_home/.gemini/oauth_creds.json" \
+    "${'$'}target_home/.claude/.credentials.json" \
+    "${'$'}target_home/.claude.json" \
+    "${'$'}target_home/.config/gh/hosts.yml"; do
+    [ -f "${'$'}authfile" ] && chmod 600 "${'$'}authfile" 2>/dev/null || true
+  done
+
+  if [ "${'$'}(id -u)" -eq 0 ] && [ "${'$'}target_home" != "/root" ]; then
+    target_user="${'$'}(basename "${'$'}target_home")"
+    if id "${'$'}target_user" >/dev/null 2>&1; then
+      chown -R "${'$'}target_user:${'$'}target_user" \
+        "${'$'}target_home/.bashrc" "${'$'}target_home/.profile" "${'$'}target_home/.bash_history" \
+        "${'$'}target_home/.ssh" "${'$'}target_home/.config" "${'$'}target_home/.local" \
+        "${'$'}target_home/.codex" "${'$'}target_home/.gemini" "${'$'}target_home/.claude" \
+        "${'$'}target_home/.agents" "${'$'}target_home/WORK_HISTORY.md" 2>/dev/null || true
+    fi
   fi
 done
 
-if [ -d "${'$'}HOME/.ssh" ]; then
-  chmod go-w "${'$'}HOME" 2>/dev/null || true
-  chmod 700 "${'$'}HOME/.ssh" 2>/dev/null || true
-  for f in "${'$'}HOME/.ssh"/*; do
-    [ -f "${'$'}f" ] || continue
-    case "${'$'}(basename "${'$'}f")" in
-      *.pub|known_hosts) chmod 644 "${'$'}f" 2>/dev/null || true ;;
-      *) chmod 600 "${'$'}f" 2>/dev/null || true ;;
-    esac
-  done
-  bash "${'$'}SCRIPT_DIR/setup-ssh.sh" >/dev/null 2>&1 || true
-fi
+bash "${'$'}SCRIPT_DIR/setup-ssh.sh" >/dev/null 2>&1 || true
 
-for authfile in \
-  "${'$'}HOME/.local/share/opencode/auth.json" \
-  "${'$'}HOME/.config/opencode/auth.json" \
-  "${'$'}HOME/.codex/auth.json" \
-  "${'$'}HOME/.gemini/oauth_creds.json" \
-  "${'$'}HOME/.claude/.credentials.json" \
-  "${'$'}HOME/.claude.json" \
-  "${'$'}HOME/.config/gh/hosts.yml"; do
-  [ -f "${'$'}authfile" ] && chmod 600 "${'$'}authfile" 2>/dev/null || true
-done
-
-mkdir -p "${'$'}STAMP_DIR"
-printf '%s' "${'$'}BOOT_ID" > "${'$'}STAMP_FILE"
-log "Restore complete (secrets=${'$'}SECRETS_RESTORED)"
+printf '%s' "${'$'}BOOT_SIG" > "${'$'}STAMP_FILE" 2>/dev/null || true
+log "Restore complete (persist=${'$'}HAS_PERSIST, opencodeBackup=${'$'}HAS_OPENCODE_BACKUP, secrets=${'$'}SECRETS_RESTORED)"
 """
 }

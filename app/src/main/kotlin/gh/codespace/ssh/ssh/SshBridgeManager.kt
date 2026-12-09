@@ -11,6 +11,7 @@ import com.jcraft.jsch.HostKeyRepository
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
 import com.jcraft.jsch.SftpATTRS
+import com.jcraft.jsch.SftpException
 import com.jcraft.jsch.SftpProgressMonitor
 import com.jcraft.jsch.UserInfo
 import gh.codespace.ssh.data.RemoteEntry
@@ -629,30 +630,102 @@ class SshBridgeManager {
     suspend fun listDirectory(remotePath: String): Result<List<RemoteEntry>> = withContext(Dispatchers.IO) {
         runCatching {
             val activeSession = requireSession()
-            val sftp = activeSession.openChannel("sftp") as ChannelSftp
+            val normalized = normalizePath(remotePath)
             try {
-                sftp.connect(10_000)
-                val normalized = normalizePath(remotePath)
-                @Suppress("UNCHECKED_CAST")
-                val entries = sftp.ls(normalized) as Vector<ChannelSftp.LsEntry>
-                entries
-                    .filter { it.filename != "." && it.filename != ".." }
-                    .map { item ->
-                        val attrs: SftpATTRS = item.attrs
-                        val full = if (normalized == "/") "/${item.filename}" else "$normalized/${item.filename}"
-                        RemoteEntry(
-                            name = item.filename,
-                            fullPath = full,
-                            isDirectory = attrs.isDir,
-                            sizeBytes = attrs.size,
-                            permissions = attrs.permissionsString,
-                            modifiedEpochSec = attrs.mTime.toLong()
-                        )
-                    }
-                    .sortedWith(compareByDescending<RemoteEntry> { it.isDirectory }.thenBy { it.name.lowercase() })
-            } finally {
-                sftp.disconnect()
+                val sftp = activeSession.openChannel("sftp") as ChannelSftp
+                try {
+                    sftp.connect(10_000)
+                    @Suppress("UNCHECKED_CAST")
+                    val entries = sftp.ls(normalized) as Vector<ChannelSftp.LsEntry>
+                    entries
+                        .filter { it.filename != "." && it.filename != ".." }
+                        .map { item ->
+                            val attrs: SftpATTRS = item.attrs
+                            val full = if (normalized == "/") "/${item.filename}" else "$normalized/${item.filename}"
+                            RemoteEntry(
+                                name = item.filename,
+                                fullPath = full,
+                                isDirectory = attrs.isDir,
+                                sizeBytes = attrs.size,
+                                permissions = attrs.permissionsString,
+                                modifiedEpochSec = attrs.mTime.toLong()
+                            )
+                        }
+                        .sortedWith(compareByDescending<RemoteEntry> { it.isDirectory }.thenBy { it.name.lowercase() })
+                } finally {
+                    sftp.disconnect()
+                }
+            } catch (t: Throwable) {
+                if (!isPermissionDenied(t)) throw t
+                listDirectoryPrivileged(normalized)
             }
+        }
+    }
+
+    private suspend fun listDirectoryPrivileged(normalizedDir: String): List<RemoteEntry> {
+        val body = """
+            DIR="${'$'}1"
+            [ -d "${'$'}DIR" ] || { echo "Not a directory: ${'$'}DIR" >&2; exit 2; }
+            for f in "${'$'}DIR"/.[!.]* "${'$'}DIR"/..?* "${'$'}DIR"/*; do
+              [ -e "${'$'}f" ] || [ -L "${'$'}f" ] || continue
+              NAME=${'$'}(basename "${'$'}f")
+              if [ -d "${'$'}f" ]; then T="d"; else T="f"; fi
+              META=${'$'}(stat -L -c "%s|%Y|%A" "${'$'}f" 2>/dev/null || stat -c "%s|%Y|%A" "${'$'}f" 2>/dev/null || echo "0|0|-rw-r--r--")
+              printf "__ENTRY__|%s|%s|%s\n" "${'$'}T" "${'$'}META" "${'$'}NAME"
+            done
+        """.trimIndent()
+        val lines = mutableListOf<String>()
+        val errLines = mutableListOf<String>()
+        val exitCode = executeCommand(buildPrivilegedShCommand(body, normalizedDir)) { line, isErr ->
+            if (isErr) errLines.add(line) else lines.add(line)
+        }.getOrThrow()
+        if (exitCode != 0) {
+            error(errLines.lastOrNull { it.isNotBlank() } ?: "Cannot list $normalizedDir (exit $exitCode)")
+        }
+        return lines
+            .asSequence()
+            .filter { it.startsWith("__ENTRY__|") }
+            .mapNotNull { line ->
+                val parts = line.split("|", limit = 6)
+                if (parts.size < 6) return@mapNotNull null
+                val isDir = parts[1] == "d"
+                val sizeBytes = parts[2].toLongOrNull() ?: 0L
+                val modified = parts[3].toLongOrNull() ?: 0L
+                val perms = parts[4].ifBlank { if (isDir) "drwxr-xr-x" else "-rw-r--r--" }
+                val name = parts[5]
+                if (name.isEmpty() || name == "." || name == "..") return@mapNotNull null
+                val full = if (normalizedDir == "/") "/$name" else "$normalizedDir/$name"
+                RemoteEntry(
+                    name = name,
+                    fullPath = full,
+                    isDirectory = isDir,
+                    sizeBytes = sizeBytes,
+                    permissions = perms,
+                    modifiedEpochSec = modified
+                )
+            }
+            .sortedWith(compareByDescending<RemoteEntry> { it.isDirectory }.thenBy { it.name.lowercase() })
+            .toList()
+    }
+
+    private fun openLocalInputStream(context: Context, localUri: Uri): InputStream {
+        return if (localUri.scheme == "file") {
+            val path = localUri.path ?: error("Invalid file path")
+            java.io.File(path).inputStream()
+        } else {
+            context.contentResolver.openInputStream(localUri)
+                ?: error("Cannot open selected Android file")
+        }
+    }
+
+    private fun openLocalOutputStream(context: Context, destinationUri: Uri): OutputStream {
+        return if (destinationUri.scheme == "file") {
+            val destFile = java.io.File(destinationUri.path ?: error("Invalid destination file path"))
+            destFile.parentFile?.mkdirs()
+            destFile.outputStream()
+        } else {
+            context.contentResolver.openOutputStream(destinationUri, "w")
+                ?: error("Cannot open destination URI for writing")
         }
     }
 
@@ -665,32 +738,62 @@ class SshBridgeManager {
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val activeSession = requireSession()
-            val sftp = activeSession.openChannel("sftp") as ChannelSftp
+            val targetPath = "${normalizePath(remoteDir)}/${fileName.trim()}"
             try {
-                sftp.connect(10_000)
-                val targetPath = "${normalizePath(remoteDir)}/${fileName.trim()}"
-                val inputStream = if (localUri.scheme == "file") {
-                    val path = localUri.path ?: error("Invalid file path")
-                    java.io.File(path).inputStream()
-                } else {
-                    context.contentResolver.openInputStream(localUri)
-                        ?: error("Cannot open selected Android file")
+                val sftp = activeSession.openChannel("sftp") as ChannelSftp
+                try {
+                    sftp.connect(10_000)
+                    openLocalInputStream(context, localUri).use { stream ->
+                        sftp.put(stream, targetPath, object : SftpProgressMonitor {
+                            private var transferred = 0L
+                            override fun init(op: Int, src: String?, dest: String?, max: Long) {}
+                            override fun count(count: Long): Boolean {
+                                transferred += count
+                                onProgress(transferred)
+                                return true
+                            }
+                            override fun end() {}
+                        }, ChannelSftp.OVERWRITE)
+                    }
+                    targetPath
+                } finally {
+                    sftp.disconnect()
                 }
-                inputStream.use { stream ->
-                    sftp.put(stream, targetPath, object : SftpProgressMonitor {
-                        private var transferred = 0L
-                        override fun init(op: Int, src: String?, dest: String?, max: Long) {}
-                        override fun count(count: Long): Boolean {
-                            transferred += count
-                            onProgress(transferred)
-                            return true
-                        }
-                        override fun end() {}
-                    }, ChannelSftp.OVERWRITE)
+            } catch (t: Throwable) {
+                if (!isPermissionDenied(t)) throw t
+                val stagingPath = "/tmp/.codespace-up-${System.nanoTime()}"
+                val sftpStage = activeSession.openChannel("sftp") as ChannelSftp
+                try {
+                    sftpStage.connect(10_000)
+                    openLocalInputStream(context, localUri).use { stream ->
+                        sftpStage.put(stream, stagingPath, object : SftpProgressMonitor {
+                            private var transferred = 0L
+                            override fun init(op: Int, src: String?, dest: String?, max: Long) {}
+                            override fun count(count: Long): Boolean {
+                                transferred += count
+                                onProgress(transferred)
+                                return true
+                            }
+                            override fun end() {}
+                        }, ChannelSftp.OVERWRITE)
+                    }
+                } finally {
+                    sftpStage.disconnect()
+                }
+                val errLines = mutableListOf<String>()
+                val moveCmd = buildPrivilegedShCommand(
+                    "mkdir -p \"\$(dirname \"\$2\")\" && mv -f \"\$1\" \"\$2\"",
+                    stagingPath,
+                    targetPath
+                )
+                val code = executeCommand(moveCmd) { line, isErr ->
+                    if (isErr) errLines.add(line)
+                }.getOrThrow()
+                if (code != 0) {
+                    executeCommand("rm -f ${shellQuote(stagingPath)}") { _, _ -> }
+                    error(errLines.lastOrNull { it.isNotBlank() } ?: "Privileged upload failed (exit $code)")
                 }
                 targetPath
-            } finally {
-                sftp.disconnect()
             }
         }
     }
@@ -754,32 +857,32 @@ class SshBridgeManager {
     ): Result<Long> = withContext(Dispatchers.IO) {
         runCatching {
             val activeSession = requireSession()
-            val sftp = activeSession.openChannel("sftp") as ChannelSftp
+            val normalized = normalizePath(remoteFilePath)
             try {
-                sftp.connect(10_000)
-                val outStream = if (destinationUri.scheme == "file") {
-                    val destFile = java.io.File(destinationUri.path ?: error("Invalid destination file path"))
-                    destFile.parentFile?.mkdirs()
-                    destFile.outputStream()
-                } else {
-                    context.contentResolver.openOutputStream(destinationUri, "w")
-                        ?: error("Cannot open destination URI for writing")
+                val sftp = activeSession.openChannel("sftp") as ChannelSftp
+                try {
+                    sftp.connect(10_000)
+                    var total = 0L
+                    openLocalOutputStream(context, destinationUri).use { out ->
+                        sftp.get(normalized, out, object : SftpProgressMonitor {
+                            override fun init(op: Int, src: String?, dest: String?, max: Long) {}
+                            override fun count(count: Long): Boolean {
+                                total += count
+                                onProgress(total)
+                                return true
+                            }
+                            override fun end() {}
+                        })
+                    }
+                    total
+                } finally {
+                    sftp.disconnect()
                 }
-                var total = 0L
-                outStream.use { out ->
-                    sftp.get(remoteFilePath, out, object : SftpProgressMonitor {
-                        override fun init(op: Int, src: String?, dest: String?, max: Long) {}
-                        override fun count(count: Long): Boolean {
-                            total += count
-                            onProgress(total)
-                            return true
-                        }
-                        override fun end() {}
-                    })
+            } catch (t: Throwable) {
+                if (!isPermissionDenied(t)) throw t
+                openLocalOutputStream(context, destinationUri).use { out ->
+                    downloadPrivilegedToStream(normalized, out, onProgress)
                 }
-                total
-            } finally {
-                sftp.disconnect()
             }
         }
     }
@@ -791,38 +894,97 @@ class SshBridgeManager {
     ): Result<java.io.File> = withContext(Dispatchers.IO) {
         runCatching {
             val activeSession = requireSession()
-            val sftp = activeSession.openChannel("sftp") as ChannelSftp
+            val normalized = normalizePath(remoteFilePath)
+            destFile.parentFile?.mkdirs()
             try {
-                sftp.connect(10_000)
-                destFile.parentFile?.mkdirs()
-                var total = 0L
+                val sftp = activeSession.openChannel("sftp") as ChannelSftp
+                try {
+                    sftp.connect(10_000)
+                    var total = 0L
+                    destFile.outputStream().use { out ->
+                        sftp.get(normalized, out, object : SftpProgressMonitor {
+                            override fun init(op: Int, src: String?, dest: String?, max: Long) {}
+                            override fun count(count: Long): Boolean {
+                                total += count
+                                onProgress(total)
+                                return true
+                            }
+                            override fun end() {}
+                        })
+                    }
+                    destFile
+                } finally {
+                    sftp.disconnect()
+                }
+            } catch (t: Throwable) {
+                if (!isPermissionDenied(t)) throw t
                 destFile.outputStream().use { out ->
-                    sftp.get(remoteFilePath, out, object : SftpProgressMonitor {
-                        override fun init(op: Int, src: String?, dest: String?, max: Long) {}
-                        override fun count(count: Long): Boolean {
-                            total += count
-                            onProgress(total)
-                            return true
-                        }
-                        override fun end() {}
-                    })
+                    downloadPrivilegedToStream(normalized, out, onProgress)
                 }
                 destFile
-            } finally {
-                sftp.disconnect()
             }
+        }
+    }
+
+    private fun downloadPrivilegedToStream(
+        remoteFilePath: String,
+        out: OutputStream,
+        onProgress: (bytesTransferred: Long) -> Unit
+    ): Long {
+        val activeSession = requireSession()
+        val exec = activeSession.openChannel("exec") as ChannelExec
+        exec.setCommand(buildPrivilegedShCommand("cat -- \"\$1\"", remoteFilePath))
+        exec.inputStream = null
+        val stdout = exec.inputStream
+        val stderr = exec.errStream
+        try {
+            exec.connect(10_000)
+            val buf = ByteArray(16_384)
+            var total = 0L
+            while (true) {
+                val n = stdout.read(buf)
+                if (n < 0) break
+                if (n > 0) {
+                    out.write(buf, 0, n)
+                    total += n
+                    onProgress(total)
+                }
+            }
+            out.flush()
+            while (!exec.isClosed) {
+                Thread.sleep(20)
+            }
+            val errMsg = stderr.bufferedReader(Charsets.UTF_8).readText().trim()
+            if (exec.exitStatus != 0) {
+                error(errMsg.ifBlank { "Privileged download failed (exit ${exec.exitStatus})" })
+            }
+            return total
+        } finally {
+            exec.disconnect()
         }
     }
 
     suspend fun makeDirectory(remotePath: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val activeSession = requireSession()
-            val sftp = activeSession.openChannel("sftp") as ChannelSftp
+            val normalized = normalizePath(remotePath)
             try {
-                sftp.connect(10_000)
-                sftp.mkdir(normalizePath(remotePath))
-            } finally {
-                sftp.disconnect()
+                val sftp = activeSession.openChannel("sftp") as ChannelSftp
+                try {
+                    sftp.connect(10_000)
+                    sftp.mkdir(normalized)
+                } finally {
+                    sftp.disconnect()
+                }
+            } catch (t: Throwable) {
+                if (!isPermissionDenied(t)) throw t
+                val errLines = mutableListOf<String>()
+                val code = executeCommand(buildPrivilegedShCommand("mkdir -p -- \"\$1\"", normalized)) { line, isErr ->
+                    if (isErr) errLines.add(line)
+                }.getOrThrow()
+                if (code != 0) {
+                    error(errLines.lastOrNull { it.isNotBlank() } ?: "Privileged mkdir failed (exit $code)")
+                }
             }
         }
     }
@@ -837,13 +999,27 @@ class SshBridgeManager {
             val parent = normalizedOld.substringBeforeLast('/', "")
             val newFullPath = if (parent.isEmpty()) "/$cleanedName" else "$parent/$cleanedName"
             val activeSession = requireSession()
-            val sftp = activeSession.openChannel("sftp") as ChannelSftp
             try {
-                sftp.connect(10_000)
-                sftp.rename(normalizedOld, newFullPath)
+                val sftp = activeSession.openChannel("sftp") as ChannelSftp
+                try {
+                    sftp.connect(10_000)
+                    sftp.rename(normalizedOld, newFullPath)
+                    newFullPath
+                } finally {
+                    sftp.disconnect()
+                }
+            } catch (t: Throwable) {
+                if (!isPermissionDenied(t)) throw t
+                val errLines = mutableListOf<String>()
+                val code = executeCommand(
+                    buildPrivilegedShCommand("mv -f -- \"\$1\" \"\$2\"", normalizedOld, newFullPath)
+                ) { line, isErr ->
+                    if (isErr) errLines.add(line)
+                }.getOrThrow()
+                if (code != 0) {
+                    error(errLines.lastOrNull { it.isNotBlank() } ?: "Privileged rename failed (exit $code)")
+                }
                 newFullPath
-            } finally {
-                sftp.disconnect()
             }
         }
     }
@@ -851,17 +1027,30 @@ class SshBridgeManager {
     suspend fun deleteEntry(remotePath: String, isDirectory: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val activeSession = requireSession()
-            val sftp = activeSession.openChannel("sftp") as ChannelSftp
+            val target = normalizePath(remotePath)
             try {
-                sftp.connect(10_000)
-                val target = normalizePath(remotePath)
-                if (isDirectory) {
-                    deleteDirectoryRecursive(sftp, target)
-                } else {
-                    sftp.rm(target)
+                val sftp = activeSession.openChannel("sftp") as ChannelSftp
+                try {
+                    sftp.connect(10_000)
+                    if (isDirectory) {
+                        deleteDirectoryRecursive(sftp, target)
+                    } else {
+                        sftp.rm(target)
+                    }
+                } finally {
+                    sftp.disconnect()
                 }
-            } finally {
-                sftp.disconnect()
+            } catch (t: Throwable) {
+                if (!isPermissionDenied(t)) throw t
+                val errLines = mutableListOf<String>()
+                val code = executeCommand(
+                    buildPrivilegedShCommand("rm -rf -- \"\$1\"", target)
+                ) { line, isErr ->
+                    if (isErr) errLines.add(line)
+                }.getOrThrow()
+                if (code != 0) {
+                    error(errLines.lastOrNull { it.isNotBlank() } ?: "Privileged delete failed (exit $code)")
+                }
             }
         }
     }
@@ -880,6 +1069,26 @@ class SshBridgeManager {
             }
         }
         sftp.rmdir(dirPath)
+    }
+
+    private fun isPermissionDenied(t: Throwable): Boolean {
+        if (t is SftpException && t.id == ChannelSftp.SSH_FX_PERMISSION_DENIED) return true
+        val msg = t.message.orEmpty()
+        return msg.contains("permission denied", ignoreCase = true) ||
+            msg.contains("access denied", ignoreCase = true)
+    }
+
+    private fun buildPrivilegedShCommand(shBody: String, vararg args: String): String {
+        val quotedArgs = if (args.isEmpty()) "" else " " + args.joinToString(" ") { shellQuote(it) }
+        val quotedBody = shellQuote(shBody)
+        return buildString {
+            append("PRIV=''; ")
+            append("if [ \"\$(id -u 2>/dev/null || echo 1)\" -eq 0 ]; then PRIV=''; ")
+            append("elif sudo -n true 2>/dev/null; then PRIV='sudo -n'; ")
+            append("elif command -v doas >/dev/null 2>&1 && doas true 2>/dev/null; then PRIV='doas'; ")
+            append("else echo 'Permission denied (passwordless sudo/doas unavailable)' >&2; exit 13; fi; ")
+            append("exec \$PRIV sh -c $quotedBody _$quotedArgs")
+        }
     }
 
     suspend fun compressEntries(
@@ -1012,6 +1221,35 @@ class SshBridgeManager {
         return executeCommand(cmd) { _, _ -> }.map { code ->
             if (code == 0) cleanKeys.size else 0
         }
+    }
+
+    suspend fun ensureRootAccessBestEffort(): Result<Boolean> {
+        val body = """
+            U=$(id -un 2>/dev/null || echo codespace)
+            if command -v sudo >/dev/null 2>&1; then
+              mkdir -p /etc/sudoers.d 2>/dev/null || true
+              printf '%s\n' "codespace ALL=(ALL) NOPASSWD:ALL" "vscode ALL=(ALL) NOPASSWD:ALL" "node ALL=(ALL) NOPASSWD:ALL" "${'$'}U ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/99-codespace-nopasswd 2>/dev/null || true
+              chmod 0440 /etc/sudoers.d/99-codespace-nopasswd 2>/dev/null || true
+            fi
+            if command -v doas >/dev/null 2>&1; then
+              mkdir -p /etc/doas.d 2>/dev/null || true
+              printf '%s\n' "permit nopass codespace as root" "permit nopass vscode as root" "permit nopass node as root" "permit nopass ${'$'}U as root" > /etc/doas.d/codespace.conf 2>/dev/null || true
+              chmod 0600 /etc/doas.d/codespace.conf 2>/dev/null || true
+              if [ ! -f /etc/doas.conf ]; then
+                cp /etc/doas.d/codespace.conf /etc/doas.conf 2>/dev/null || true
+                chmod 0600 /etc/doas.conf 2>/dev/null || true
+              fi
+            fi
+            if [ -d /root ]; then
+              chmod 755 /root 2>/dev/null || true
+              if [ -d /root/.ssh ]; then
+                chmod 700 /root/.ssh 2>/dev/null || true
+                [ -f /root/.ssh/authorized_keys ] && chmod 600 /root/.ssh/authorized_keys 2>/dev/null || true
+              fi
+            fi
+        """.trimIndent()
+        val cmd = buildPrivilegedShCommand(body) + " >/dev/null 2>&1 || true"
+        return executeCommand(cmd) { _, _ -> }.map { it == 0 }
     }
 
     private fun requireSession(): Session {

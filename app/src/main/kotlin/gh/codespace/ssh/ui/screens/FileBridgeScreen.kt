@@ -947,6 +947,9 @@ private fun RemoteSftpPane(
                 QuickJumpChip("WS", enabled = isSshConnected) {
                     viewModel.loadRemoteDirectory(uiState.remoteWorkspacePath)
                 }
+                QuickJumpChip("/root", enabled = isSshConnected) {
+                    viewModel.loadRemoteDirectory("/root")
+                }
 
                 Box(
                     contentAlignment = Alignment.Center,

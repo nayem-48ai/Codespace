@@ -39,6 +39,7 @@ import gh.codespace.ssh.network.DeviceCodeResponse
 import gh.codespace.ssh.network.GitHubCodespacesClient
 import gh.codespace.ssh.network.TokenPollResult
 import gh.codespace.ssh.persistence.CodespacePersistenceTemplates
+import gh.codespace.ssh.persistence.TerminalCommandHelper
 import gh.codespace.ssh.ssh.CodespaceKeepAliveService
 import gh.codespace.ssh.ssh.InternalTunnelManager
 import gh.codespace.ssh.ssh.SshBridgeManager
@@ -1417,9 +1418,10 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 store.saveLastActiveCodespace(current.name)
                 updateSessionStatus(session, "Syncing workspace hooks...")
 
-                // Sync local public keys into container authorized_keys & provision encryption key + startup restore
-                withTimeoutOrNull(6_000L) {
+                // Sync local public keys into container authorized_keys, enable /root sudo/doas helper, & provision backup/restore
+                withTimeoutOrNull(10_000L) {
                     session.sshBridge.authorizeLocalPublicKeysOnRemote(bootstrapManager.readAllPublicKeys())
+                    session.sshBridge.ensureRootAccessBestEffort()
                     provisionPersistKeyAndStartupSync(session)
                 }
 
@@ -1860,13 +1862,15 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
             store.getOrCreatePersistKey().toByteArray(Charsets.UTF_8)
         )
         val ws = shellQuote(session.remoteWorkspacePath)
+        val fallbackRestore = TerminalCommandHelper.buildFallbackBackupRestoreSnippet(session.remoteWorkspacePath)
         val cmd = buildString {
             append("umask 077 && mkdir -p ~/.config/codespace-persist && ")
             append("printf '%s' '$passkeyB64' | base64 -d > ~/.config/codespace-persist/key && ")
             append("chmod 600 ~/.config/codespace-persist/key && ")
-            append("if [ -f $ws/.devcontainer/post-start.sh ]; then bash $ws/.devcontainer/post-start.sh >/tmp/codespace-post-start.log 2>&1 || true; fi")
+            append("if [ -f $ws/.devcontainer/post-start.sh ]; then bash $ws/.devcontainer/post-start.sh >/tmp/codespace-post-start.log 2>&1 || true; fi; ")
+            append(fallbackRestore)
         }
-        withTimeoutOrNull(12_000L) {
+        withTimeoutOrNull(14_000L) {
             session.sshBridge.executeCommand(cmd) { _, _ -> }
         }
     }
@@ -2056,7 +2060,8 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }
             val lines = mutableListOf<String>()
-            val cmd = "bash ${shellQuote("$ws/.devcontainer/restore.sh")} --force"
+            val fallbackRestore = TerminalCommandHelper.buildFallbackBackupRestoreSnippet(ws)
+            val cmd = "bash ${shellQuote("$ws/.devcontainer/restore.sh")} --force && ($fallbackRestore)"
             val res = session.sshBridge.executeCommand(cmd) { line, _ ->
                 lines.add(line)
             }
@@ -3082,12 +3087,29 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                     token = token,
                     timeoutMs = 12_000L
                 )
-                val probeMsg = if (probeRes.success) {
-                    "exit=0: ${probeRes.output.take(160)}"
-                } else {
-                    "exit=${probeRes.exitCode}: ${(probeRes.errorMessage ?: probeRes.output).take(220)}"
+                appendDiag(
+                    TerminalCommandHelper.formatGhSshProbeDiagnostic(
+                        success = probeRes.success,
+                        exitCode = probeRes.exitCode,
+                        output = probeRes.output,
+                        errorMessage = probeRes.errorMessage
+                    )
+                )
+                val liveSession = sessions[codespace.name]
+                if (liveSession?.sshBridge?.isConnected == true) {
+                    val liveLines = mutableListOf<String>()
+                    val liveExit = withTimeoutOrNull(5_000L) {
+                        liveSession.sshBridge.executeCommand("echo OK") { line, _ ->
+                            liveLines.add(line)
+                        }.getOrNull()
+                    }
+                    val liveSummary = if (liveExit == 0) {
+                        "exit=0: ${liveLines.joinToString(" ").ifBlank { "OK" }}"
+                    } else {
+                        "exit=${liveExit ?: "timeout"}"
+                    }
+                    appendDiag("JSch SSH session echo OK: $liveSummary")
                 }
-                appendDiag("gh ssh echo OK: $probeMsg")
                 _uiState.update { it.copy(statusBanner = "Diagnostics completed for ${codespace.repoShortName}") }
             } catch (e: Exception) {
                 appendDiag("Diagnostics error: ${e.message ?: e.javaClass.simpleName}")

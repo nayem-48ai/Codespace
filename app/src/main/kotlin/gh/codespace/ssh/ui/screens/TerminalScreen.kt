@@ -86,6 +86,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import gh.codespace.ssh.persistence.TerminalCommandHelper
 import gh.codespace.ssh.ssh.TerminalSnapshot
 import gh.codespace.ssh.ui.theme.AmberGlow
 import gh.codespace.ssh.ui.theme.CodeSurface
@@ -1285,44 +1286,103 @@ private fun TerminalDrawerContent(
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilledTonalButton(
-                onClick = { onSendCommand("cd ${uiState.remoteWorkspacePath}") },
+                onClick = { onSendCommand("cd ${TerminalCommandHelper.shellQuote(uiState.remoteWorkspacePath)}") },
                 enabled = isPtyRunning,
-                modifier = Modifier.weight(1f)
-            ) { Text("cd /workspaces") }
+                contentPadding = PaddingValues(horizontal = 8.dp),
+                modifier = Modifier
+                    .weight(1.25f)
+                    .minimumInteractiveComponentSize()
+                    .testTag("drawer_nav_workspaces")
+            ) { Text("cd /workspaces", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
             FilledTonalButton(
                 onClick = { onSendCommand("cd ~") },
                 enabled = isPtyRunning,
-                modifier = Modifier.weight(1f)
-            ) { Text("cd ~") }
+                contentPadding = PaddingValues(horizontal = 8.dp),
+                modifier = Modifier
+                    .weight(0.8f)
+                    .minimumInteractiveComponentSize()
+                    .testTag("drawer_nav_home")
+            ) { Text("cd ~", maxLines = 1, softWrap = false) }
+            FilledTonalButton(
+                onClick = { onSendCommand(TerminalCommandHelper.buildCdRootCommand()) },
+                enabled = isPtyRunning,
+                contentPadding = PaddingValues(horizontal = 8.dp),
+                modifier = Modifier
+                    .weight(0.95f)
+                    .minimumInteractiveComponentSize()
+                    .testTag("drawer_nav_root")
+            ) { Text("cd /root", maxLines = 1, softWrap = false) }
         }
 
         Text("Run CLI Agents in Codespace", style = MaterialTheme.typography.labelLarge)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(
-                onClick = { onSendCommand("opencode") },
-                enabled = isPtyRunning,
-                modifier = Modifier.weight(1f)
-            ) { Text("opencode") }
-            OutlinedButton(
-                onClick = { onSendCommand("gemini") },
-                enabled = isPtyRunning,
-                modifier = Modifier.weight(1f)
-            ) { Text("gemini") }
-            OutlinedButton(
-                onClick = { onSendCommand("codex") },
-                enabled = isPtyRunning,
-                modifier = Modifier.weight(1f)
-            ) { Text("codex") }
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = {
+                        onSendCommand(
+                            TerminalCommandHelper.buildAgentLaunchCommand("opencode", uiState.remoteWorkspacePath)
+                        )
+                    },
+                    enabled = isPtyRunning,
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .testTag("drawer_agent_opencode")
+                ) { Text("OpenCode", maxLines = 1, softWrap = false) }
+                OutlinedButton(
+                    onClick = {
+                        onSendCommand(
+                            TerminalCommandHelper.buildAgentLaunchCommand("codex", uiState.remoteWorkspacePath)
+                        )
+                    },
+                    enabled = isPtyRunning,
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .testTag("drawer_agent_codex")
+                ) { Text("Codex", maxLines = 1, softWrap = false) }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = {
+                        onSendCommand(
+                            TerminalCommandHelper.buildAgentLaunchCommand("claude", uiState.remoteWorkspacePath)
+                        )
+                    },
+                    enabled = isPtyRunning,
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .testTag("drawer_agent_claude")
+                ) { Text("Claude", maxLines = 1, softWrap = false) }
+                OutlinedButton(
+                    onClick = {
+                        onSendCommand(
+                            TerminalCommandHelper.buildAgentLaunchCommand("gemini", uiState.remoteWorkspacePath)
+                        )
+                    },
+                    enabled = isPtyRunning,
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .testTag("drawer_agent_gemini")
+                ) { Text("Gemini", maxLines = 1, softWrap = false) }
+            }
         }
 
         FilledTonalButton(
             onClick = {
-                onSendCommand("npm i -g opencode-ai @google/gemini-cli @openai/codex")
+                onSendCommand(
+                    TerminalCommandHelper.buildAgentLaunchCommand("install_all", uiState.remoteWorkspacePath)
+                )
             },
             enabled = isPtyRunning,
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier
+                .fillMaxWidth()
+                .minimumInteractiveComponentSize()
+                .testTag("drawer_agent_install_all")
         ) {
-            Text("Install CLI Agents Inside Codespace")
+            Text("Install CLI Agents Inside Codespace", maxLines = 1, softWrap = false)
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
