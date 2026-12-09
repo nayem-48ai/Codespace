@@ -74,6 +74,9 @@ object CodespacePersistenceTemplates {
 
     internal fun mergeDevcontainerJson(existingJson: String?): String {
         val hookCmd = "bash .devcontainer/post-start.sh"
+        // Install openssh-server in postCreateCommand so SSH daemon exists for gh codespace ssh
+        val installSshCmd = "apt-get update && apt-get install -y --no-install-recommends openssh-server && mkdir -p /var/run/sshd"
+        val postCreateCmd = "$installSshCmd && $hookCmd"
         if (!existingJson.isNullOrBlank()) {
             val stripped = stripJsonLineComments(existingJson)
             val parsed = runCatching { Json.parseToJsonElement(stripped).jsonObject }.getOrNull()
@@ -91,8 +94,17 @@ object CodespacePersistenceTemplates {
                     }
                     mutable["postStartCommand"] = JsonPrimitive(combined)
                 }
-                if (!mutable.containsKey("postCreateCommand")) {
-                    mutable["postCreateCommand"] = JsonPrimitive(hookCmd)
+                val existingCreate = (mutable["postCreateCommand"] as? JsonPrimitive)
+                    ?.contentOrNull
+                    ?.trim()
+                    .orEmpty()
+                if (!existingCreate.contains("openssh-server")) {
+                    val combinedCreate = if (existingCreate.isEmpty()) {
+                        postCreateCmd
+                    } else {
+                        "$existingCreate && $postCreateCmd"
+                    }
+                    mutable["postCreateCommand"] = JsonPrimitive(combinedCreate)
                 }
                 return prettyJson.encodeToString(JsonObject.serializer(), JsonObject(mutable)) + "\n"
             }
@@ -101,7 +113,7 @@ object CodespacePersistenceTemplates {
         val fresh = buildJsonObject {
             put("name", "Codespace Persist")
             put("image", FAST_PREBUILT_IMAGE)
-            put("postCreateCommand", hookCmd)
+            put("postCreateCommand", postCreateCmd)
             put("postStartCommand", hookCmd)
         }
         return prettyJson.encodeToString(JsonObject.serializer(), fresh) + "\n"
