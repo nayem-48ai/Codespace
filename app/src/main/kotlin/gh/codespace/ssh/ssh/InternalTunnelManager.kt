@@ -32,7 +32,10 @@ class GhStdioJschProxy(
             codespaceName,
             "--stdio"
         )
-        pb.environment().putAll(environment)
+        val envMap = pb.environment()
+        envMap.putAll(environment)
+        envMap.remove("SSH_AUTH_SOCK")
+        envMap["GH_HOST"] = "github.com"
         val proc = pb.start()
         process = proc
 
@@ -56,7 +59,7 @@ class GhStdioJschProxy(
         }
 
         // Brief check so immediate startup failures surface clearly instead of opaque EOF
-        Thread.sleep(80)
+        Thread.sleep(100)
         if (!proc.isAlive) {
             val code = runCatching { proc.exitValue() }.getOrDefault(-1)
             val err = recentStderr()
@@ -85,6 +88,7 @@ class GhStdioJschProxy(
         process = null
         runCatching { proc.outputStream?.close() }
         runCatching { proc.inputStream?.close() }
+        runCatching { proc.errorStream?.close() }
         runCatching { proc.destroy() }
         runCatching {
             if (!proc.waitFor(250, TimeUnit.MILLISECONDS) && proc.isAlive) {
@@ -109,10 +113,15 @@ class InternalTunnelManager(
         proxyServer.stop()
     }
 
-    suspend fun resolveRemoteUser(codespaceName: String, token: String): String = withContext(Dispatchers.IO) {
+    suspend fun resolveRemoteUser(
+        codespaceName: String,
+        token: String,
+        timeoutMs: Long = 7_000L
+    ): String = withContext(Dispatchers.IO) {
         val proxyPort = ensureProxyPort()
         val env = bootstrapManager.buildGhEnvironment(token, proxyPort)
-        runCatching {
+        var proc: Process? = null
+        try {
             val pb = ProcessBuilder(
                 bootstrapManager.ghBinary.absolutePath,
                 "codespace",
@@ -122,13 +131,45 @@ class InternalTunnelManager(
                 "--config"
             )
             pb.environment().putAll(env)
+            pb.environment().remove("SSH_AUTH_SOCK")
+            pb.environment()["GH_HOST"] = "github.com"
             pb.redirectErrorStream(true)
-            val proc = pb.start()
-            val out = proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            proc.waitFor(25, TimeUnit.SECONDS)
+            proc = pb.start()
+
+            val activeProc = proc
+            val output = StringBuilder()
+            val readerThread = Thread {
+                runCatching {
+                    activeProc.inputStream.bufferedReader(Charsets.UTF_8).use { r ->
+                        val buf = CharArray(1024)
+                        while (true) {
+                            val n = r.read(buf)
+                            if (n <= 0) break
+                            if (output.length < 16_384) {
+                                output.append(buf, 0, n)
+                            }
+                        }
+                    }
+                }
+            }.apply {
+                name = "GhConfigReader-$codespaceName"
+                isDaemon = true
+                start()
+            }
+
+            val finished = activeProc.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+            if (!finished) {
+                runCatching { activeProc.destroyForcibly() }
+                runCatching { activeProc.inputStream?.close() }
+                return@withContext "codespace"
+            }
+            runCatching { readerThread.join(400) }
             val regex = Regex("""^\s*User\s+(\S+)""", RegexOption.MULTILINE)
-            regex.find(out)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() } ?: "codespace"
-        }.getOrDefault("codespace")
+            regex.find(output.toString())?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() } ?: "codespace"
+        } catch (_: Exception) {
+            runCatching { proc?.destroyForcibly() }
+            "codespace"
+        }
     }
 
     fun createStdioProxy(

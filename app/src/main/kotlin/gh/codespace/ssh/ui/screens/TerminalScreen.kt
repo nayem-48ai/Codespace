@@ -288,7 +288,11 @@ fun TerminalScreen(
                     showDrawer = false
                 },
                 onRestartShell = {
-                    viewModel.startPtyShellForActive()
+                    if (activeSession?.isConnected == true) {
+                        viewModel.startPtyShellForActive()
+                    } else {
+                        viewModel.retryConnectActive(activeSession?.codespaceName)
+                    }
                     showDrawer = false
                 },
                 onSwitchCodespaces = {
@@ -431,7 +435,11 @@ fun TerminalScreen(
                                         modifier = Modifier
                                             .size(8.dp)
                                             .background(
-                                                color = if (tab.isPtyRunning) EmeraldMint else AmberGlow,
+                                                color = when {
+                                                    tab.isPtyRunning || tab.isConnected -> EmeraldMint
+                                                    tab.isConnecting -> AmberGlow
+                                                    else -> MaterialTheme.colorScheme.error
+                                                },
                                                 shape = CircleShape
                                             )
                                     )
@@ -559,7 +567,10 @@ fun TerminalScreen(
 
         // Full-Bleed Terminal Canvas Viewport
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            if (activeSession == null || (isConnecting && !isPtyRunning && allLines.all { it.cells.all { c -> c.isBlankSpace() } })) {
+            val hasTerminalContent = allLines.any { line -> line.cells.any { !it.isBlankSpace() } }
+            val showEmptyOverlay = activeSession == null || (!isPtyRunning && !hasTerminalContent)
+
+            if (showEmptyOverlay) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -570,7 +581,15 @@ fun TerminalScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        if (isConnecting && activeSession != null) {
+                        if (activeSession == null) {
+                            Text("No Codespace Connected", style = MaterialTheme.typography.titleMedium)
+                            Button(
+                                onClick = onOpenCodespaces,
+                                modifier = Modifier.minimumInteractiveComponentSize()
+                            ) {
+                                Text("Select Codespace")
+                            }
+                        } else if (isConnecting) {
                             CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                             Text(
                                 text = activeSession.repoShortName,
@@ -625,55 +644,91 @@ fun TerminalScreen(
                                     Text("Cancel", maxLines = 1)
                                 }
                             }
-                        } else if (activeSession != null && !isConnecting && !isPtyRunning && !activeSession.isConnected) {
+                        } else if (!activeSession.isConnected) {
+                            Icon(
+                                imageVector = Icons.Filled.Warning,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(32.dp)
+                            )
                             Text(
-                                text = "${activeSession.repoShortName} (${activeSession.statusDetail})",
-                                fontFamily = MonoFontFamily,
+                                text = if (activeSession.lastError == "Connection cancelled") {
+                                    "Connection Cancelled"
+                                } else {
+                                    "Connection Failed"
+                                },
                                 style = MaterialTheme.typography.titleMedium
+                            )
+                            Text(
+                                text = activeSession.repoShortName,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = activeSession.lastError ?: activeSession.statusDetail,
+                                fontFamily = MonoFontFamily,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
                             )
                             @OptIn(ExperimentalLayoutApi::class)
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.padding(top = 4.dp)
                             ) {
                                 Button(
-                                    onClick = { viewModel.startPtyShellForActive() },
-                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                    onClick = { viewModel.retryConnectActive(activeSession.codespaceName) },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("terminal_retry_connect_button")
                                 ) {
-                                    Text("Retry Connection")
+                                    Text("Retry Connect", maxLines = 1)
                                 }
                                 FilledTonalButton(
                                     onClick = { viewModel.forceProbeSshNow(activeSession.codespaceName) },
                                     modifier = Modifier.minimumInteractiveComponentSize()
                                 ) {
-                                    Text("Probe SSH")
+                                    Text("Probe SSH", maxLines = 1)
                                 }
                                 OutlinedButton(
                                     onClick = { viewModel.restartCodespaceAndConnect(activeSession.codespaceName) },
                                     modifier = Modifier.minimumInteractiveComponentSize()
                                 ) {
-                                    Text("Restart")
+                                    Text("Restart", maxLines = 1)
                                 }
                                 OutlinedButton(
                                     onClick = { showRecreateConfirm = true },
                                     modifier = Modifier.minimumInteractiveComponentSize()
                                 ) {
-                                    Text("Recreate")
+                                    Text("Recreate", maxLines = 1)
                                 }
                                 TextButton(
                                     onClick = onOpenCodespaces,
                                     modifier = Modifier.minimumInteractiveComponentSize()
                                 ) {
-                                    Text("Codespaces")
+                                    Text("Back", maxLines = 1)
                                 }
                             }
                         } else {
-                            Text("No Codespace Connected", style = MaterialTheme.typography.titleMedium)
-                            Button(
-                                onClick = onOpenCodespaces,
-                                modifier = Modifier.minimumInteractiveComponentSize()
-                            ) {
-                                Text("Select Codespace")
+                            // Tunnel is connected, PTY has not started or exited cleanly on blank screen
+                            Text(
+                                text = "${activeSession.repoShortName} • ${activeSession.statusDetail}",
+                                fontFamily = MonoFontFamily,
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = { viewModel.startPtyShellForActive() },
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                ) {
+                                    Text("Start Shell")
+                                }
+                                TextButton(
+                                    onClick = onOpenCodespaces,
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                ) {
+                                    Text("Back")
+                                }
                             }
                         }
                     }
@@ -717,6 +772,91 @@ fun TerminalScreen(
                     },
                     modifier = Modifier.fillMaxSize()
                 )
+
+                // Non-blocking status / reconnect banner when scrollback exists
+                if (activeSession != null && !isPtyRunning) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                        border = BorderStroke(
+                            1.dp,
+                            if (isConnecting) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (isConnecting) {
+                                CircularProgressIndicator(
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(16.dp),
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = activeSession.statusDetail +
+                                        if (activeSession.connectElapsedSec > 0) " (${activeSession.connectElapsedSec}s)" else "",
+                                    fontFamily = MonoFontFamily,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(
+                                    onClick = { viewModel.cancelActiveConnection(activeSession.codespaceName) },
+                                    contentPadding = PaddingValues(horizontal = 8.dp)
+                                ) {
+                                    Text("Cancel", maxLines = 1)
+                                }
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Filled.Warning,
+                                    contentDescription = null,
+                                    tint = if (activeSession.isConnected) AmberGlow else MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = activeSession.lastError ?: activeSession.statusDetail,
+                                    fontFamily = MonoFontFamily,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (activeSession.isConnected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.error,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                FilledTonalButton(
+                                    onClick = {
+                                        if (activeSession.isConnected) {
+                                            viewModel.startPtyShellForActive()
+                                        } else {
+                                            viewModel.retryConnectActive(activeSession.codespaceName)
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp),
+                                    modifier = Modifier.testTag("terminal_banner_retry_button")
+                                ) {
+                                    Text(
+                                        text = if (activeSession.isConnected) "Restart Shell" else "Retry Connect",
+                                        maxLines = 1
+                                    )
+                                }
+                                TextButton(
+                                    onClick = onOpenCodespaces,
+                                    contentPadding = PaddingValues(horizontal = 6.dp)
+                                ) {
+                                    Text("Back", maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 

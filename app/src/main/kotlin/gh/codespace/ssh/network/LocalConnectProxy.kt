@@ -99,10 +99,7 @@ class LocalConnectProxy {
                     writeError(clientOut, "400 Bad Request")
                     return
                 }
-                val resolved = InetAddress.getByName(host)
-                val targetSocket = Socket()
-                targetSocket.tcpNoDelay = true
-                targetSocket.connect(InetSocketAddress(resolved, targetPort), 15_000)
+                val targetSocket = connectWithFailover(host, targetPort, timeoutMs = 10_000)
                 upstream = targetSocket
 
                 client.soTimeout = 0
@@ -115,9 +112,7 @@ class LocalConnectProxy {
                 val uri = java.net.URI(target)
                 val host = uri.host ?: return writeError(clientOut, "400 Bad Request")
                 val targetPort = if (uri.port > 0) uri.port else 80
-                val targetSocket = Socket()
-                targetSocket.tcpNoDelay = true
-                targetSocket.connect(InetSocketAddress(InetAddress.getByName(host), targetPort), 15_000)
+                val targetSocket = connectWithFailover(host, targetPort, timeoutMs = 10_000)
                 upstream = targetSocket
 
                 val path = buildString {
@@ -151,6 +146,25 @@ class LocalConnectProxy {
             runCatching { upstream?.close() }
             runCatching { client.close() }
         }
+    }
+
+    private fun connectWithFailover(host: String, port: Int, timeoutMs: Int = 10_000): Socket {
+        val addresses = InetAddress.getAllByName(host)
+            .sortedBy { if (it is java.net.Inet4Address) 0 else 1 }
+        var lastEx: Exception? = null
+        for (addr in addresses) {
+            val sock = Socket()
+            try {
+                sock.tcpNoDelay = true
+                sock.keepAlive = true
+                sock.connect(InetSocketAddress(addr, port), timeoutMs)
+                return sock
+            } catch (e: Exception) {
+                runCatching { sock.close() }
+                lastEx = e
+            }
+        }
+        throw lastEx ?: IOException("Unable to connect to $host:$port")
     }
 
     private fun readHttpHeader(input: InputStream): ByteArray? {

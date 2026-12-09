@@ -323,15 +323,23 @@ private fun ActiveSessionCard(
     onDisconnect: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val hasError = !tab.isConnecting && !tab.isConnected && !tab.isPtyRunning
     Card(
+        onClick = onOpenTerminal,
         colors = CardDefaults.cardColors(
             containerColor = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface
         ),
         border = BorderStroke(
             1.dp,
-            if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+            when {
+                hasError -> MaterialTheme.colorScheme.error.copy(alpha = 0.7f)
+                isSelected -> MaterialTheme.colorScheme.primary
+                else -> MaterialTheme.colorScheme.outline
+            }
         ),
-        modifier = modifier.fillMaxWidth()
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("active_tunnel_card_${tab.codespaceName}")
     ) {
         Row(
             modifier = Modifier
@@ -345,14 +353,25 @@ private fun ActiveSessionCard(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.weight(1f)
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .background(
-                            color = if (tab.isPtyRunning) EmeraldMint else AmberGlow,
-                            shape = CircleShape
-                        )
-                )
+                if (tab.isConnecting) {
+                    CircularProgressIndicator(
+                        strokeWidth = 1.5.dp,
+                        color = AmberGlow,
+                        modifier = Modifier.size(10.dp)
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .background(
+                                color = when {
+                                    tab.isPtyRunning || tab.isConnected -> EmeraldMint
+                                    else -> MaterialTheme.colorScheme.error
+                                },
+                                shape = CircleShape
+                            )
+                    )
+                }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = tab.repoShortName,
@@ -361,10 +380,10 @@ private fun ActiveSessionCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "${tab.remoteUsername}@${tab.codespaceName} • ${tab.statusDetail}",
+                        text = "${tab.remoteUsername}@${tab.codespaceName} • ${tab.lastError ?: tab.statusDetail}",
                         fontFamily = MonoFontFamily,
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (hasError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -451,7 +470,11 @@ private fun CodespaceCard(
                         shape = MaterialTheme.shapes.small
                     ) {
                         Text(
-                            text = sessionTab?.takeIf { it.isPtyRunning }?.let { "Live" } ?: cs.state.label,
+                            text = when {
+                                sessionTab?.isPtyRunning == true -> "Live"
+                                sessionTab?.isConnecting == true -> "Connecting"
+                                else -> cs.state.label
+                            },
                             style = MaterialTheme.typography.labelMedium,
                             color = stateColor,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)

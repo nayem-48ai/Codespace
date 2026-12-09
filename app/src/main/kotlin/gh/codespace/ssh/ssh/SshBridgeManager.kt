@@ -13,6 +13,7 @@ import com.jcraft.jsch.SftpProgressMonitor
 import gh.codespace.ssh.data.RemoteEntry
 import gh.codespace.ssh.data.SshProfile
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
 import java.io.InputStream
@@ -23,6 +24,7 @@ import java.util.Vector
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.coroutineContext
 
 data class ShellCloseInfo(
     val exitCode: Int,
@@ -159,8 +161,11 @@ class SshBridgeManager {
         username: String,
         codespaceName: String,
         privateKeyPem: String,
-        stdioProxy: GhStdioJschProxy
+        stdioProxy: GhStdioJschProxy,
+        timeoutMs: Long = 24_000L,
+        onStage: (String) -> Unit = {}
     ): Result<String> = withContext(Dispatchers.IO) {
+        val parentJob = coroutineContext[Job]
         runCatching {
             disconnectSync()
             val jsch = createConfiguredJsch()
@@ -173,24 +178,83 @@ class SshBridgeManager {
                 )
             }
 
-            val newSession = jsch.getSession(username.trim().ifBlank { "codespace" }, codespaceName, 22)
+            val resolvedUser = username.trim().ifBlank { "codespace" }
+            val newSession = jsch.getSession(resolvedUser, codespaceName, 22)
             newSession.setProxy(stdioProxy)
             configureSessionKeepAlive(newSession)
+
+            onStage("Tunneling port...")
+            val completed = AtomicBoolean(false)
+            val timedOut = AtomicBoolean(false)
+
+            val cancelHandle = parentJob?.invokeOnCompletion { cause ->
+                if (cause != null && !completed.get()) {
+                    stdioProxy.close()
+                    runCatching { newSession.disconnect() }
+                }
+            }
+
+            val watchdog = Thread {
+                try {
+                    Thread.sleep(timeoutMs)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+                if (!completed.get()) {
+                    timedOut.set(true)
+                    stdioProxy.close()
+                    runCatching { newSession.disconnect() }
+                }
+            }.apply {
+                name = "SshConnectWatchdog-$codespaceName"
+                isDaemon = true
+                start()
+            }
+
+            val authStageHint = Thread {
+                try {
+                    Thread.sleep(2_000L)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+                if (!completed.get() && stdioProxy.isAlive()) {
+                    onStage("SSH auth ($resolvedUser)...")
+                }
+            }.apply {
+                name = "SshStageHint-$codespaceName"
+                isDaemon = true
+                start()
+            }
+
             try {
-                newSession.connect(30_000)
-                // Clear connect socket/read timeout after handshake so idle PTY sessions never hit 30s timeout
+                newSession.connect(timeoutMs.toInt())
+                completed.set(true)
+                watchdog.interrupt()
+                authStageHint.interrupt()
+                // Clear connect socket/read timeout after handshake so idle PTY sessions never hit timeout
                 newSession.timeout = 0
             } catch (e: Exception) {
+                completed.set(true)
+                watchdog.interrupt()
+                authStageHint.interrupt()
                 stdioProxy.close()
+                runCatching { newSession.disconnect() }
                 val stderr = stdioProxy.recentStderr()
                 val exit = stdioProxy.exitCodeOrNull()
                 val detail = buildString {
-                    append(e.message ?: "Tunnel handshake failed")
+                    if (timedOut.get()) {
+                        append("SSH tunnel handshake timed out after ${timeoutMs / 1000L}s")
+                    } else {
+                        append(e.message ?: "Tunnel handshake failed")
+                    }
                     if (exit != null) append(" [gh exit $exit]")
                     if (stderr.isNotBlank()) append(" ($stderr)")
                 }
                 throw IllegalStateException(detail, e)
+            } finally {
+                cancelHandle?.dispose()
             }
+
             activeStdioProxy = stdioProxy
             session = newSession
             lastKeepAliveFailure = null
@@ -207,6 +271,7 @@ class SshBridgeManager {
         onBytesReceived: (ByteArray, Int) -> Unit,
         onClosed: (ShellCloseInfo) -> Unit
     ): Result<Unit> = withContext(Dispatchers.IO) {
+        val parentJob = coroutineContext[Job]
         runCatching {
             closeShellSync()
             val activeSession = requireSession()
@@ -224,7 +289,35 @@ class SshBridgeManager {
             val input: InputStream = channel.inputStream
             val errInput: InputStream? = runCatching { channel.extInputStream }.getOrNull()
             val output: OutputStream = channel.outputStream
-            channel.connect(12_000)
+
+            val shellOpened = AtomicBoolean(false)
+            val cancelHandle = parentJob?.invokeOnCompletion { cause ->
+                if (cause != null && !shellOpened.get()) {
+                    runCatching { channel.disconnect() }
+                }
+            }
+            val watchdog = Thread {
+                try {
+                    Thread.sleep(15_000L)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+                if (!shellOpened.get()) {
+                    runCatching { channel.disconnect() }
+                }
+            }.apply {
+                name = "CodespacePtyConnectWatchdog"
+                isDaemon = true
+                start()
+            }
+            try {
+                channel.connect(12_000)
+                shellOpened.set(true)
+            } finally {
+                shellOpened.set(true)
+                watchdog.interrupt()
+                cancelHandle?.dispose()
+            }
 
             val intentionalClose = AtomicBoolean(false)
             synchronized(ptyWriteLock) {
