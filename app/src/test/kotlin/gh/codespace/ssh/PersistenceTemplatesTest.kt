@@ -33,24 +33,39 @@ class PersistenceTemplatesTest {
     }
 
     @Test
-    fun mergeDevcontainerJsonUsesDockerfileAndIsIdempotent() {
+    fun mergeDevcontainerJsonUsesPrebuiltUniversalImageAndUpgradesLegacyDockerfile() {
         val first = CodespacePersistenceTemplates.mergeDevcontainerJson(null)
         val obj = Json.parseToJsonElement(first).jsonObject
-        assertEquals("Dockerfile", obj["build"]?.jsonObject?.get("dockerfile")?.jsonPrimitive?.content)
+        assertEquals(CodespacePersistenceTemplates.FAST_PREBUILT_IMAGE, obj["image"]?.jsonPrimitive?.content)
+        assertTrue(!obj.containsKey("build"))
         val second = CodespacePersistenceTemplates.mergeDevcontainerJson(first)
         assertEquals(first, second)
+
+        val legacy = """
+            {
+              "name": "Codespace Persistent Workspace",
+              "build": { "dockerfile": "Dockerfile" },
+              "postCreateCommand": "bash .devcontainer/post-start.sh",
+              "postStartCommand": "bash .devcontainer/post-start.sh"
+            }
+        """.trimIndent()
+        assertTrue(CodespacePersistenceTemplates.isLegacyGeneratedDevcontainerJson(legacy))
+        val upgraded = Json.parseToJsonElement(CodespacePersistenceTemplates.mergeDevcontainerJson(legacy)).jsonObject
+        assertEquals(CodespacePersistenceTemplates.FAST_PREBUILT_IMAGE, upgraded["image"]?.jsonPrimitive?.content)
+        assertTrue(!upgraded.containsKey("build"))
     }
 
     @Test
-    fun buildTemplateFilesCoversDockerfileAgentsAtomicRsyncAndHooks() {
+    fun buildTemplateFilesCoversPrebuiltImageAgentsAtomicRsyncAndHooks() {
         val files = CodespacePersistenceTemplates.buildTemplateFiles(
             existingDevcontainerJson = null,
             isPrivateRepo = false
         ).associateBy { it.path }
 
-        val dockerfile = files.getValue(".devcontainer/Dockerfile").content
-        assertTrue(dockerfile.contains("openssh-server") && dockerfile.contains("rsync") && dockerfile.contains("sqlite3"))
-        assertTrue(dockerfile.contains("jq") && dockerfile.contains("tmux") && dockerfile.contains("nodejs"))
+        assertTrue("Do not generate slow custom .devcontainer/Dockerfile", !files.containsKey(".devcontainer/Dockerfile"))
+
+        val devcontainerJson = files.getValue(".devcontainer/devcontainer.json").content
+        assertTrue(devcontainerJson.contains("mcr.microsoft.com/devcontainers/universal:2"))
 
         val config = files.getValue(".devcontainer/.persist-config").content
         assertTrue(config.contains("PERSIST_REPO_PRIVATE=false"))
@@ -68,14 +83,13 @@ class PersistenceTemplatesTest {
 
         val setupSshSh = files.getValue(".devcontainer/setup-ssh.sh").content
         assertTrue("Expected ssh dir chmod and sshd start", setupSshSh.contains("authorized_keys") && setupSshSh.contains("sshd"))
-        assertTrue("Expected StrictModes HOME chmod go-w", setupSshSh.contains("chmod go-w \"\$HOME\""))
-        assertTrue("Expected 0700 and 0600 permissions", setupSshSh.contains("chmod 700 \"\$HOME/.ssh\"") && setupSshSh.contains("chmod 600 \"\$HOME/.ssh/authorized_keys\""))
-        assertTrue("Expected GitHub /user/keys sync", setupSshSh.contains("/user/keys"))
-        assertTrue("Expected Dockerfile sshd_config PubkeyAuthentication", dockerfile.contains("PubkeyAuthentication yes"))
+        assertTrue("Expected StrictModes target_home chmod go-w", setupSshSh.contains("chmod go-w \"\$target_home\""))
+        assertTrue("Expected 0700 and 0600 permissions", setupSshSh.contains("chmod 700 \"\$target_home/.ssh\"") && setupSshSh.contains("chmod 600 \"\$AUTH_FILE\""))
+        assertTrue("Expected public github .keys sync and CODESPACE_SSH_PUBLIC_KEY", setupSshSh.contains(".keys") && setupSshSh.contains("CODESPACE_SSH_PUBLIC_KEY"))
+        assertTrue("Expected sshd_config PubkeyAuthentication guard", setupSshSh.contains("PubkeyAuthentication yes"))
 
         val requiredPaths = listOf(
             ".devcontainer/devcontainer.json",
-            ".devcontainer/Dockerfile",
             ".devcontainer/post-start.sh",
             ".devcontainer/restore.sh",
             ".devcontainer/backup.sh",
@@ -86,7 +100,7 @@ class PersistenceTemplatesTest {
             ".persist/.gitignore",
             ".persist/README.md"
         )
-        assertEquals(11, files.size)
+        assertEquals(10, files.size)
         requiredPaths.forEach { path ->
             val template = files[path]
             assertTrue("Missing non-blank template $path", template != null && template.content.isNotBlank())
@@ -129,14 +143,14 @@ class PersistenceTemplatesTest {
             repoFullName = "owner/repo",
             branch = "main",
             isPrivate = true,
-            filesUpdated = 11,
-            totalFiles = 11,
+            filesUpdated = 10,
+            totalFiles = 10,
             writtenPaths = listOf(".devcontainer/devcontainer.json"),
             verifiedPaths = listOf(".devcontainer/devcontainer.json"),
             commitSha = "abc1234"
         )
-        assertEquals(11, summary.totalFiles)
-        assertEquals(11, summary.filesUpdated)
+        assertEquals(10, summary.totalFiles)
+        assertEquals(10, summary.filesUpdated)
         assertEquals("abc1234", summary.commitSha)
     }
 }

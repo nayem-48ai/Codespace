@@ -421,13 +421,7 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 store.saveUser(user)
                 bootstrapManager.writeGhHostsYml(token, user.login)
 
-                val pubKey = bootstrapManager.readPublicKey()
-                val keyRes = GitHubCodespacesClient.ensurePublicKeyRegistered(
-                    token = token,
-                    publicKeyLine = pubKey,
-                    title = "Codespace Android (${android.os.Build.MODEL})"
-                )
-                val keyOk = keyRes is ApiResult.Success
+                val keyOk = ensureAllPublicKeysRegisteredOnGitHub(token)
                 appendDiag("Signed in as @${user.login}; SSH key sync: $keyOk")
 
                 _uiState.update {
@@ -449,6 +443,23 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    private suspend fun ensureAllPublicKeysRegisteredOnGitHub(token: String): Boolean {
+        bootstrapManager.ensureSshKeysHealthy()
+        val keys = bootstrapManager.readAllPublicKeys()
+        if (keys.isEmpty()) return false
+        var allOk = true
+        for ((index, key) in keys.withIndex()) {
+            val suffix = if (index == 0) "" else " #${index + 1}"
+            val res = GitHubCodespacesClient.ensurePublicKeyRegistered(
+                token = token,
+                publicKeyLine = key,
+                title = "Codespace Android (${android.os.Build.MODEL})$suffix"
+            )
+            if (res is ApiResult.Error) allOk = false
+        }
+        return allOk
+    }
+
     private fun syncGitHubAccount(token: String, silent: Boolean) {
         viewModelScope.launch {
             when (val userRes = GitHubCodespacesClient.fetchUser(token)) {
@@ -457,18 +468,13 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                     store.saveUser(user)
                     bootstrapManager.writeGhHostsYml(token, user.login)
 
-                    val pubKey = bootstrapManager.readPublicKey()
-                    val keyRes = GitHubCodespacesClient.ensurePublicKeyRegistered(
-                        token = token,
-                        publicKeyLine = pubKey,
-                        title = "Codespace Android (${android.os.Build.MODEL})"
-                    )
+                    val keyOk = ensureAllPublicKeysRegisteredOnGitHub(token)
                     _uiState.update {
                         it.copy(
                             auth = it.auth.copy(
                                 user = user,
                                 isSignedIn = true,
-                                sshKeyUploaded = keyRes is ApiResult.Success
+                                sshKeyUploaded = keyOk
                             )
                         )
                     }
@@ -784,6 +790,10 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }
 
+            withTimeoutOrNull(8_000L) {
+                ensureAllPublicKeysRegisteredOnGitHub(token)
+            }
+
             when (val res = GitHubCodespacesClient.createCodespace(token, repoFullName, branch)) {
                 is ApiResult.Error -> {
                     _uiState.update {
@@ -1002,19 +1012,9 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 // Always close any half-open/stale tunnel before starting a fresh handshake
                 session.sshBridge.disconnect()
 
-                // Ensure local Ed25519 keys & permissions are healthy and stale known_hosts cleared
-                bootstrapManager.ensureSshKeysHealthy()
-
-                // Register SSH public key early (bounded so a slow GitHub API never stalls tunneling)
-                val pubKey = bootstrapManager.readPublicKey()
-                if (pubKey.isNotBlank()) {
-                    withTimeoutOrNull(8_000L) {
-                        GitHubCodespacesClient.ensurePublicKeyRegistered(
-                            token = token,
-                            publicKeyLine = pubKey,
-                            title = "Codespace Android (${android.os.Build.MODEL})"
-                        )
-                    }
+                // Ensure local Ed25519 / gh keys & permissions are healthy and register all public keys early
+                withTimeoutOrNull(8_000L) {
+                    ensureAllPublicKeysRegisteredOnGitHub(token)
                 }
 
                 var current = if (skipStateWait) {
@@ -1193,8 +1193,9 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 store.saveLastActiveCodespace(current.name)
                 updateSessionStatus(session, "Syncing workspace hooks...")
 
-                // Provision encryption key & trigger fast non-blocking startup restore
-                withTimeoutOrNull(5_000L) {
+                // Sync local public keys into container authorized_keys & provision encryption key + startup restore
+                withTimeoutOrNull(6_000L) {
+                    session.sshBridge.authorizeLocalPublicKeysOnRemote(bootstrapManager.readAllPublicKeys())
                     provisionPersistKeyAndStartupSync(session)
                 }
 
@@ -1233,6 +1234,7 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         session.sshBridge.disconnect()
         bootstrapManager.ensureSshKeysHealthy()
 
+        var resolvedIdentityPath: String? = null
         if (!session.hasResolvedUser) {
             updateSessionStatus(session, "Resolving remote user & SSH config...")
             val cfg = withTimeoutOrNull(12_000L) {
@@ -1241,10 +1243,11 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
             if (cfg != null) {
                 session.remoteUsername = cfg.user
                 session.hasResolvedUser = cfg.isExplicitUser
+                resolvedIdentityPath = cfg.identityFile
                 if (cfg.errorMessage != null) {
                     appendDiag("SSH --config notice (${codespace.name}): ${cfg.errorMessage}")
                 }
-                appendDiag("SSH probe user for ${codespace.name}: ${cfg.user} (explicit=${cfg.isExplicitUser})")
+                appendDiag("SSH probe user for ${codespace.name}: ${cfg.user} (explicit=${cfg.isExplicitUser}, identity=${cfg.identityFile ?: "default"})")
             } else {
                 session.remoteUsername = "codespace"
                 session.hasResolvedUser = false
@@ -1252,7 +1255,7 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
             }
         }
 
-        val identities = bootstrapManager.readIdentityMaterials().map { (name, pair) ->
+        val identities = bootstrapManager.readIdentityMaterials(preferredIdentityPath = resolvedIdentityPath).map { (name, pair) ->
             SshIdentityMaterial(name = name, privateKeyPem = pair.first, publicKeyLine = pair.second)
         }
         val fallbackKey = bootstrapManager.readPrivateKey()
@@ -1268,6 +1271,7 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
 
         var lastFailure: Throwable? = null
         val triedUsers = mutableListOf<String>()
+        var didTryGhExecAuthorize = false
 
         for ((idx, candidateUser) in candidateUsers.withIndex()) {
             triedUsers.add(candidateUser)
@@ -1316,17 +1320,46 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 return Result.failure(err ?: IllegalStateException("SSH tunnel failed"))
             }
 
-            // Re-ensure public key is uploaded to GitHub before trying next candidate user
-            if (idx == 0) {
-                val pub = bootstrapManager.readPublicKey()
-                if (pub.isNotBlank()) {
-                    withTimeoutOrNull(6_000L) {
-                        GitHubCodespacesClient.ensurePublicKeyRegistered(
-                            token = token,
-                            publicKeyLine = pub,
-                            title = "Codespace Android (${android.os.Build.MODEL})"
+            // On first auth failure: register all public keys on GitHub and attempt one-shot `gh codespace ssh` key injection
+            if (!didTryGhExecAuthorize) {
+                didTryGhExecAuthorize = true
+                withTimeoutOrNull(6_000L) {
+                    ensureAllPublicKeysRegisteredOnGitHub(token)
+                }
+                updateSessionStatus(session, "Authorizing SSH public key in container...")
+                val allPubKeys = bootstrapManager.readAllPublicKeys()
+                val ghExecRes = tunnelManager.authorizePublicKeysViaGhExec(
+                    codespaceName = codespace.name,
+                    token = token,
+                    publicKeys = allPubKeys,
+                    timeoutMs = 15_000L
+                )
+                if (ghExecRes.success) {
+                    appendDiag("[${codespace.repoShortName}] Authorized ${allPubKeys.size} SSH key(s) via gh codespace ssh exec; retrying $candidateUser")
+                    val retryProxy = tunnelManager.createStdioProxy(codespace.name, token) { errLine ->
+                        appendDiag("[${codespace.repoShortName}] $errLine")
+                    }
+                    val retryResult = withTimeoutOrNull(26_000L) {
+                        session.sshBridge.connectViaGhStdio(
+                            username = candidateUser,
+                            codespaceName = codespace.name,
+                            privateKeyPem = fallbackKey,
+                            stdioProxy = retryProxy,
+                            identities = identities,
+                            timeoutMs = 24_000L,
+                            onStage = { stage -> updateSessionStatus(session, stage) }
                         )
                     }
+                    if (retryResult != null && retryResult.isSuccess) {
+                        session.hasResolvedUser = true
+                        return retryResult
+                    } else {
+                        retryProxy.close()
+                        session.sshBridge.disconnect()
+                        retryResult?.exceptionOrNull()?.let { lastFailure = it }
+                    }
+                } else {
+                    appendDiag("[${codespace.repoShortName}] gh codespace ssh exec key-sync notice: ${ghExecRes.errorMessage ?: "exit ${ghExecRes.exitCode}"}")
                 }
             }
         }

@@ -403,6 +403,17 @@ object GitHubCodespacesClient {
             filePath = ".devcontainer/devcontainer.json"
         )
         val existingText = (existingDevcontainer as? ApiResult.Success)?.data?.first
+        val existingDockerfile = getRepoFileContentAndSha(
+            token = token,
+            repoFullName = repoInfo.fullName,
+            branch = branch,
+            filePath = ".devcontainer/Dockerfile"
+        )
+        val existingDockerfileText = (existingDockerfile as? ApiResult.Success)?.data?.first
+        val shouldRemoveLegacyDockerfile =
+            CodespacePersistenceTemplates.isLegacyGeneratedDevcontainerJson(existingText) ||
+                CodespacePersistenceTemplates.isLegacyGeneratedDockerfile(existingDockerfileText)
+
         val templates = CodespacePersistenceTemplates.buildTemplateFiles(
             existingDevcontainerJson = existingText,
             isPrivateRepo = repoInfo.isPrivate
@@ -413,6 +424,8 @@ object GitHubCodespacesClient {
             val treeInfo = getCommitTreeShaAndEntries(token, repoInfo.fullName, baseCommitSha)
             if (treeInfo != null) {
                 val (baseTreeSha, existingEntries) = treeInfo
+                val hasLegacyDockerfileInTree = shouldRemoveLegacyDockerfile &&
+                    existingEntries.containsKey(".devcontainer/Dockerfile")
                 val changedFiles = templates.filter { file ->
                     val mode = if (file.path.endsWith(".sh")) "100755" else "100644"
                     val expectedBlobSha = computeGitBlobSha1(file.content)
@@ -420,7 +433,7 @@ object GitHubCodespacesClient {
                     cur == null || cur.first != expectedBlobSha || cur.second != mode
                 }
 
-                if (changedFiles.isEmpty()) {
+                if (changedFiles.isEmpty() && !hasLegacyDockerfileInTree) {
                     val verifiedPaths = templates.map { it.path }
                     onStep("Verified ${verifiedPaths.size} persistence files up to date.")
                     return@withContext ApiResult.Success(
@@ -437,7 +450,7 @@ object GitHubCodespacesClient {
                     )
                 }
 
-                onStep("Committing ${changedFiles.size} persistence files atomically...")
+                onStep("Committing ${changedFiles.size.coerceAtLeast(1)} persistence changes atomically...")
                 val treeArray = JSONArray()
                 for (file in changedFiles) {
                     val mode = if (file.path.endsWith(".sh")) "100755" else "100644"
@@ -450,6 +463,15 @@ object GitHubCodespacesClient {
                             .put("mode", mode)
                             .put("type", "blob")
                             .put("sha", shaVal)
+                    )
+                }
+                if (hasLegacyDockerfileInTree) {
+                    treeArray.put(
+                        JSONObject()
+                            .put("path", ".devcontainer/Dockerfile")
+                            .put("mode", "100644")
+                            .put("type", "blob")
+                            .put("sha", JSONObject.NULL)
                     )
                 }
 

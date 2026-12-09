@@ -74,6 +74,30 @@ class BootstrapManager(context: Context) {
     fun readPublicKey(): String =
         if (publicKeyFile.exists()) publicKeyFile.readText(Charsets.UTF_8).trim() else ""
 
+    fun readAllPublicKeys(): List<String> {
+        val result = linkedSetOf<String>()
+        val candidates = mutableListOf<File>()
+        if (ghAutoPublicKeyFile.exists()) candidates.add(ghAutoPublicKeyFile)
+        if (publicKeyFile.exists()) candidates.add(publicKeyFile)
+        sshDir.listFiles()
+            ?.filter { it.isFile && it.name.endsWith(".pub") }
+            ?.sortedBy { it.name }
+            ?.forEach { candidates.add(it) }
+
+        for (pubFile in candidates) {
+            val content = runCatching { pubFile.readText(Charsets.UTF_8) }.getOrDefault("")
+            content.lineSequence()
+                .map { it.trim() }
+                .filter {
+                    it.startsWith("ssh-ed25519 ") ||
+                        it.startsWith("ssh-rsa ") ||
+                        it.startsWith("ecdsa-sha2-")
+                }
+                .forEach { result.add(it) }
+        }
+        return result.toList()
+    }
+
     fun readPrivateKey(): String =
         if (privateKeyFile.exists()) privateKeyFile.readText(Charsets.UTF_8) else ""
 
@@ -86,11 +110,11 @@ class BootstrapManager(context: Context) {
         val autoPrivValid = hasValidPrivateKey(ghAutoPrivateKeyFile) && ghAutoPublicKeyFile.exists() && ghAutoPublicKeyFile.length() > 32L
 
         if (!mainPrivValid && autoPrivValid) {
-            // Restore id_ed25519 from codespaces.auto
+            // Restore id_ed25519 from valid codespaces.auto if missing
             privateKeyFile.writeText(ghAutoPrivateKeyFile.readText(Charsets.UTF_8), Charsets.UTF_8)
             publicKeyFile.writeText(ghAutoPublicKeyFile.readText(Charsets.UTF_8), Charsets.UTF_8)
-        } else if (mainPrivValid && (!autoPrivValid || ghAutoPublicKeyFile.readText(Charsets.UTF_8).trim() != publicKeyFile.readText(Charsets.UTF_8).trim())) {
-            // Keep codespaces.auto in lockstep with id_ed25519 so `gh codespace ssh` and JSch offer the exact same key
+        } else if (mainPrivValid && !autoPrivValid) {
+            // Seed codespaces.auto once if missing/corrupt, without ever overwriting an existing valid gh codespaces.auto key
             ghAutoPrivateKeyFile.writeText(privateKeyFile.readText(Charsets.UTF_8), Charsets.UTF_8)
             ghAutoPublicKeyFile.writeText(publicKeyFile.readText(Charsets.UTF_8), Charsets.UTF_8)
         } else if (!mainPrivValid && !autoPrivValid) {
@@ -126,17 +150,39 @@ class BootstrapManager(context: Context) {
         }
     }
 
-    fun readIdentityMaterials(): List<Pair<String, Pair<String, String>>> {
+    fun readIdentityMaterials(preferredIdentityPath: String? = null): List<Pair<String, Pair<String, String>>> {
         val out = mutableListOf<Pair<String, Pair<String, String>>>()
         val seenPriv = HashSet<String>()
-        val candidates = listOf(
-            Triple("codespaces.auto", ghAutoPrivateKeyFile, ghAutoPublicKeyFile),
-            Triple("id_ed25519", privateKeyFile, publicKeyFile)
-        )
+        val candidates = mutableListOf<Triple<String, File, File>>()
+
+        val normalizedPref = preferredIdentityPath?.trim()?.takeIf { it.isNotBlank() }
+            ?.let { raw ->
+                if (raw.startsWith("~/")) File(homeDir, raw.removePrefix("~/")) else File(raw)
+            }
+        if (normalizedPref != null && normalizedPref.exists()) {
+            candidates.add(Triple(normalizedPref.name, normalizedPref, File("${normalizedPref.absolutePath}.pub")))
+        }
+        candidates.add(Triple("codespaces.auto", ghAutoPrivateKeyFile, ghAutoPublicKeyFile))
+        candidates.add(Triple("id_ed25519", privateKeyFile, publicKeyFile))
+
+        sshDir.listFiles()
+            ?.filter { file ->
+                file.isFile &&
+                    !file.name.endsWith(".pub") &&
+                    file.name != "config" &&
+                    !file.name.startsWith("known_hosts") &&
+                    file.name != "codespaces.auto" &&
+                    file.name != "id_ed25519"
+            }
+            ?.sortedBy { it.name }
+            ?.forEach { extraPriv ->
+                candidates.add(Triple(extraPriv.name, extraPriv, File("${extraPriv.absolutePath}.pub")))
+            }
+
         for ((name, privFile, pubFile) in candidates) {
             if (!privFile.exists()) continue
             val priv = runCatching { privFile.readText(Charsets.UTF_8) }.getOrDefault("")
-            if (!priv.contains("BEGIN OPENSSH PRIVATE KEY")) continue
+            if (!priv.contains("PRIVATE KEY")) continue
             if (!seenPriv.add(priv.trim())) continue
             val pub = if (pubFile.exists()) runCatching { pubFile.readText(Charsets.UTF_8).trim() }.getOrDefault("") else ""
             out.add(name to (priv to pub))

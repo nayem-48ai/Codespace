@@ -24,10 +24,6 @@ object CodespacePersistenceTemplates {
     ): List<RepoTemplateFile> {
         val files = listOf(
             RepoTemplateFile(
-                path = ".devcontainer/Dockerfile",
-                content = DOCKERFILE
-            ),
-            RepoTemplateFile(
                 path = ".devcontainer/devcontainer.json",
                 content = mergeDevcontainerJson(existingDevcontainerJson)
             ),
@@ -74,6 +70,29 @@ object CodespacePersistenceTemplates {
         return files
     }
 
+    internal const val FAST_PREBUILT_IMAGE = "mcr.microsoft.com/devcontainers/universal:2"
+
+    internal fun isLegacyGeneratedDevcontainerJson(existingJson: String?): Boolean {
+        if (existingJson.isNullOrBlank()) return false
+        val parsed = runCatching {
+            Json.parseToJsonElement(stripJsonLineComments(existingJson)).jsonObject
+        }.getOrNull() ?: return false
+        val name = (parsed["name"] as? JsonPrimitive)?.contentOrNull
+        val buildDockerfile = (parsed["build"] as? JsonObject)
+            ?.let { it["dockerfile"] as? JsonPrimitive }
+            ?.contentOrNull
+        return name == "Codespace Persistent Workspace" &&
+            buildDockerfile == "Dockerfile" &&
+            !parsed.containsKey("image")
+    }
+
+    internal fun isLegacyGeneratedDockerfile(content: String?): Boolean {
+        if (content.isNullOrBlank()) return false
+        return content.contains("FROM mcr.microsoft.com/devcontainers/universal:2") &&
+            content.contains("openssh-server") &&
+            content.contains("/var/run/sshd")
+    }
+
     internal fun mergeDevcontainerJson(existingJson: String?): String {
         val hookCmd = "bash .devcontainer/post-start.sh"
         if (!existingJson.isNullOrBlank()) {
@@ -81,6 +100,11 @@ object CodespacePersistenceTemplates {
             val parsed = runCatching { Json.parseToJsonElement(stripped).jsonObject }.getOrNull()
             if (parsed != null) {
                 val mutable = parsed.toMutableMap()
+                if (isLegacyGeneratedDevcontainerJson(existingJson)) {
+                    mutable["name"] = JsonPrimitive("Codespace Persist")
+                    mutable.remove("build")
+                    mutable["image"] = JsonPrimitive(FAST_PREBUILT_IMAGE)
+                }
                 val existingStart = (mutable["postStartCommand"] as? JsonPrimitive)
                     ?.contentOrNull
                     ?.trim()
@@ -101,10 +125,8 @@ object CodespacePersistenceTemplates {
         }
 
         val fresh = buildJsonObject {
-            put("name", "Codespace Persistent Workspace")
-            put("build", buildJsonObject {
-                put("dockerfile", "Dockerfile")
-            })
+            put("name", "Codespace Persist")
+            put("image", FAST_PREBUILT_IMAGE)
             put("postCreateCommand", hookCmd)
             put("postStartCommand", hookCmd)
         }
@@ -134,30 +156,6 @@ object CodespacePersistenceTemplates {
         appendLine("- **`manifest.json`:** Integrity SHA-256 checksums and sync metadata.")
     }
 
-    private const val DOCKERFILE = """FROM mcr.microsoft.com/devcontainers/universal:2
-
-USER root
-
-RUN apt-get update && \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      openssh-server \
-      git \
-      curl \
-      rsync \
-      jq \
-      sqlite3 \
-      tmux \
-      python3 \
-      nodejs \
-      npm && \
-    mkdir -p /var/run/sshd && \
-    if [ -f /etc/ssh/sshd_config ]; then \
-      grep -q '^PubkeyAuthentication' /etc/ssh/sshd_config || echo 'PubkeyAuthentication yes' >> /etc/ssh/sshd_config; \
-      grep -q '^AuthorizedKeysFile' /etc/ssh/sshd_config || echo 'AuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2' >> /etc/ssh/sshd_config; \
-    fi && \
-    rm -rf /var/lib/apt/lists/*
-"""
-
     private const val PERSIST_GITIGNORE = """# Never commit staging, locks, or unencrypted secret temp files
 .tmp/
 .lock
@@ -173,50 +171,87 @@ SCRIPT_DIR="$(cd "$(dirname "${'$'}{BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${'$'}SCRIPT_DIR/.." && pwd)"
 PERSIST_SSH="${'$'}REPO_ROOT/.persist/home/.ssh"
 
-# Ensure OpenSSH StrictModes never rejects ~/.ssh/authorized_keys due to group-writable HOME
-chmod go-w "${'$'}HOME" 2>/dev/null || true
-mkdir -p "${'$'}HOME/.ssh"
-chmod 700 "${'$'}HOME/.ssh" 2>/dev/null || true
-touch "${'$'}HOME/.ssh/authorized_keys"
-
-append_key_line() {
+append_key_to_file() {
   local line="${'$'}1"
+  local auth_file="${'$'}2"
   [ -n "${'$'}line" ] || return 0
   case "${'$'}line" in
     ssh-ed25519*|ssh-rsa*|ecdsa-sha2-*)
-      grep -Fqx "${'$'}line" "${'$'}HOME/.ssh/authorized_keys" 2>/dev/null || printf '%s\n' "${'$'}line" >> "${'$'}HOME/.ssh/authorized_keys"
+      grep -Fqx "${'$'}line" "${'$'}auth_file" 2>/dev/null || printf '%s\n' "${'$'}line" >> "${'$'}auth_file"
       ;;
   esac
 }
 
+COLLECTED_KEYS=""
+collect_key_line() {
+  local line="${'$'}1"
+  [ -n "${'$'}line" ] || return 0
+  case "${'$'}line" in
+    ssh-ed25519*|ssh-rsa*|ecdsa-sha2-*)
+      COLLECTED_KEYS="${'$'}COLLECTED_KEYS${'$'}line"$'\n'
+      ;;
+  esac
+}
+
+# 1. Environment-provided public key(s) if configured in Secrets
+if [ -n "${'$'}{CODESPACE_SSH_PUBLIC_KEY:-}" ]; then
+  while IFS= read -r keyline || [ -n "${'$'}keyline" ]; do
+    collect_key_line "${'$'}keyline"
+  done <<< "${'$'}CODESPACE_SSH_PUBLIC_KEY"
+fi
+
+# 2. Keys stored in .persist/home/.ssh
 if [ -f "${'$'}PERSIST_SSH/authorized_keys" ] && [ -s "${'$'}PERSIST_SSH/authorized_keys" ]; then
   while IFS= read -r keyline || [ -n "${'$'}keyline" ]; do
-    append_key_line "${'$'}keyline"
+    collect_key_line "${'$'}keyline"
   done < "${'$'}PERSIST_SSH/authorized_keys"
 fi
 
 for pubfile in "${'$'}PERSIST_SSH"/*.pub; do
   [ -f "${'$'}pubfile" ] || continue
   while IFS= read -r keyline || [ -n "${'$'}keyline" ]; do
-    append_key_line "${'$'}keyline"
+    collect_key_line "${'$'}keyline"
   done < "${'$'}pubfile"
 done
 
-# Sync registered GitHub SSH public keys into authorized_keys (bounded timeout, non-blocking)
-if command -v curl >/dev/null 2>&1 && [ -n "${'$'}{GITHUB_TOKEN:-}" ]; then
-  GH_KEYS_JSON="$(curl -fsSL --max-time 4 -H "Authorization: Bearer ${'$'}GITHUB_TOKEN" -H "Accept: application/vnd.github+json" https://api.github.com/user/keys 2>/dev/null || true)"
-  if [ -n "${'$'}GH_KEYS_JSON" ] && command -v python3 >/dev/null 2>&1; then
-    while IFS= read -r keyline; do
-      append_key_line "${'$'}keyline"
-    done < <(printf '%s' "${'$'}GH_KEYS_JSON" | python3 -c "import sys,json; data=json.load(sys.stdin); print('\n'.join(k.get('key','') for k in data if isinstance(k,dict)))" 2>/dev/null || true)
+# 3. Registered GitHub SSH public keys (public .keys endpoint always works regardless of token scope)
+if command -v curl >/dev/null 2>&1; then
+  for gh_login in "${'$'}{GITHUB_USER:-}" "${'$'}{GITHUB_REPOSITORY_OWNER:-}"; do
+    [ -n "${'$'}gh_login" ] || continue
+    while IFS= read -r keyline || [ -n "${'$'}keyline" ]; do
+      collect_key_line "${'$'}keyline"
+    done < <(curl -fsSL --max-time 4 "https://github.com/${'$'}gh_login.keys" 2>/dev/null || true)
+  done
+  if [ -n "${'$'}{GITHUB_TOKEN:-}" ] && command -v python3 >/dev/null 2>&1; then
+    GH_KEYS_JSON="$(curl -fsSL --max-time 4 -H "Authorization: Bearer ${'$'}GITHUB_TOKEN" -H "Accept: application/vnd.github+json" https://api.github.com/user/keys 2>/dev/null || true)"
+    if [ -n "${'$'}GH_KEYS_JSON" ]; then
+      while IFS= read -r keyline || [ -n "${'$'}keyline" ]; do
+        collect_key_line "${'$'}keyline"
+      done < <(printf '%s' "${'$'}GH_KEYS_JSON" | python3 -c "import sys,json; data=json.load(sys.stdin); print('\n'.join(k.get('key','') for k in data if isinstance(k,dict)))" 2>/dev/null || true)
+    fi
   fi
-elif command -v curl >/dev/null 2>&1 && [ -n "${'$'}{GITHUB_USER:-}" ]; then
-  while IFS= read -r keyline; do
-    append_key_line "${'$'}keyline"
-  done < <(curl -fsSL --max-time 4 "https://github.com/${'$'}GITHUB_USER.keys" 2>/dev/null || true)
 fi
 
-chmod 600 "${'$'}HOME/.ssh/authorized_keys" 2>/dev/null || true
+# 4. Write keys and enforce StrictModes permissions for HOME and standard container user homes
+for target_home in "${'$'}HOME" /home/codespace /home/vscode /home/node /root; do
+  [ -d "${'$'}target_home" ] || continue
+  [ -w "${'$'}target_home" ] || continue
+  chmod go-w "${'$'}target_home" 2>/dev/null || true
+  mkdir -p "${'$'}target_home/.ssh" 2>/dev/null || continue
+  chmod 700 "${'$'}target_home/.ssh" 2>/dev/null || true
+  AUTH_FILE="${'$'}target_home/.ssh/authorized_keys"
+  touch "${'$'}AUTH_FILE" 2>/dev/null || continue
+  while IFS= read -r keyline; do
+    [ -n "${'$'}keyline" ] && append_key_to_file "${'$'}keyline" "${'$'}AUTH_FILE"
+  done <<< "${'$'}COLLECTED_KEYS"
+  chmod 600 "${'$'}AUTH_FILE" 2>/dev/null || true
+done
+
+# Ensure SSH server config allows publickey auth and sshd is running
+if [ -f /etc/ssh/sshd_config ] && [ -w /etc/ssh/sshd_config ]; then
+  grep -q '^PubkeyAuthentication' /etc/ssh/sshd_config || echo 'PubkeyAuthentication yes' >> /etc/ssh/sshd_config
+  grep -q '^AuthorizedKeysFile' /etc/ssh/sshd_config || echo 'AuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2' >> /etc/ssh/sshd_config
+fi
 
 if command -v sshd >/dev/null 2>&1 || [ -x /usr/sbin/sshd ]; then
   if ! pgrep -x sshd >/dev/null 2>&1; then

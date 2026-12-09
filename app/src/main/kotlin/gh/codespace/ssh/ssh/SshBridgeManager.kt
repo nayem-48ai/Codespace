@@ -227,15 +227,27 @@ class SshBridgeManager {
                 emptyList()
             }
 
+            val loadedNames = mutableListOf<String>()
             for (id in toLoad) {
                 if (id.privateKeyPem.isBlank()) continue
                 val privBytes = id.privateKeyPem.toByteArray(Charsets.UTF_8)
                 val pubBytes = id.publicKeyLine.trim().takeIf { it.isNotBlank() }
                     ?.let { "$it\n".toByteArray(Charsets.UTF_8) }
-                runCatching {
+                val loadedWithPub = runCatching {
                     jsch.addIdentity(id.name, privBytes, pubBytes, null)
-                }.onFailure {
-                    jsch.addIdentity(id.name, privBytes, null, null)
+                }.isSuccess
+                if (loadedWithPub) {
+                    loadedNames.add(id.name)
+                } else {
+                    val loadedPrivOnly = runCatching {
+                        jsch.addIdentity(id.name, privBytes, null, null)
+                    }.isSuccess
+                    if (loadedPrivOnly) loadedNames.add("${id.name}(priv)")
+                }
+            }
+            if (loadedNames.isNotEmpty()) {
+                synchronized(authLogTail) {
+                    authLogTail.add("identities=${loadedNames.joinToString(",")}")
                 }
             }
 
@@ -953,6 +965,19 @@ class SshBridgeManager {
             } finally {
                 exec.disconnect()
             }
+        }
+    }
+
+    suspend fun authorizeLocalPublicKeysOnRemote(publicKeys: List<String>): Result<Int> {
+        val cleanKeys = publicKeys.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        if (cleanKeys.isEmpty()) return Result.success(0)
+        val appendStatements = cleanKeys.joinToString(" && ") { key ->
+            val q = shellQuote(key)
+            "(grep -Fqx $q ~/.ssh/authorized_keys 2>/dev/null || printf '%s\\n' $q >> ~/.ssh/authorized_keys)"
+        }
+        val cmd = "chmod go-w \"\$HOME\" 2>/dev/null || true && mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && $appendStatements && chmod 600 ~/.ssh/authorized_keys"
+        return executeCommand(cmd) { _, _ -> }.map { code ->
+            if (code == 0) cleanKeys.size else 0
         }
     }
 

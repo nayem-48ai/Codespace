@@ -49,9 +49,13 @@ class BootstrapCryptoTest {
         assertTrue(pubVerifier.verify(sig))
         kp.dispose()
 
-        // Test dual private + public addIdentity path used by SshBridgeManager
-        jsch.addIdentity("codespaces.auto", privBytes, pubBlob, null)
-        assertEquals(1, jsch.identityNames.size)
+        // Test dual private + public addIdentity paths used by SshBridgeManager
+        val generated2 = OpenSshEd25519KeyGenerator.generate("codespace@android")
+        val privBytes2 = generated2.privateKeyOpenSshPem.toByteArray(Charsets.UTF_8)
+        val pubLineBytes2 = "${generated2.publicKeyOpenSshLine}\n".toByteArray(Charsets.UTF_8)
+        jsch.addIdentity("codespaces.auto", privBytes2, pubLineBytes2, null)
+        jsch.addIdentity("id_ed25519", privBytes, pubBlob, null)
+        assertEquals(2, jsch.identityNames.size)
     }
 
     @Test
