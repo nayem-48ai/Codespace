@@ -15,9 +15,11 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.KeyStore
+import java.security.MessageDigest
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.util.Base64
+import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPInputStream
 
 data class BootstrapProgress(
@@ -58,13 +60,49 @@ class BootstrapManager(context: Context) {
             ghAutoPublicKeyFile.length() > 32L
     }
 
+    suspend fun isEnvironmentHealthy(): Boolean = withContext(Dispatchers.IO) {
+        isReady() && checkGhVersionQuick().isSuccess
+    }
+
+    fun checkGhVersionQuick(timeoutMs: Long = 4_000L): Result<String> = runCatching {
+        check(ghBinary.exists() && ghBinary.canExecute()) { "gh binary missing or not executable" }
+        val pb = ProcessBuilder(ghBinary.absolutePath, "--version")
+        pb.environment().putAll(buildGhEnvironment("", 0))
+        pb.redirectErrorStream(true)
+        val proc = pb.start()
+        val output = StringBuilder()
+        val readerThread = Thread {
+            runCatching {
+                proc.inputStream.bufferedReader(Charsets.UTF_8).use { r ->
+                    output.append(r.readText())
+                }
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+        val finished = proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+        if (!finished) {
+            runCatching { proc.destroyForcibly() }
+            error("gh --version timed out after ${timeoutMs / 1000L}s")
+        }
+        runCatching { readerThread.join(300) }
+        val out = output.toString().trim()
+        val exit = proc.exitValue()
+        check(exit == 0 && out.contains("gh version", ignoreCase = true)) {
+            "gh --version failed (exit $exit): $out"
+        }
+        out.lineSequence().firstOrNull().orEmpty().trim()
+    }
+
     private fun hasValidPrivateKey(file: File): Boolean {
         if (!file.exists() || file.length() < 120L) return false
         return runCatching {
             val text = file.readText(Charsets.UTF_8)
             if (!text.contains("BEGIN OPENSSH PRIVATE KEY")) return@runCatching false
+            val normalized = if (text.endsWith("\n")) text else "$text\n"
             val jsch = JSch()
-            val kp = KeyPair.load(jsch, text.toByteArray(Charsets.UTF_8), null)
+            val kp = KeyPair.load(jsch, normalized.toByteArray(Charsets.UTF_8), null)
             val ok = kp != null
             kp?.dispose()
             ok
@@ -101,6 +139,34 @@ class BootstrapManager(context: Context) {
     fun readPrivateKey(): String =
         if (privateKeyFile.exists()) privateKeyFile.readText(Charsets.UTF_8) else ""
 
+    fun computeKeyFingerprints(): List<Pair<String, String>> {
+        val out = mutableListOf<Pair<String, String>>()
+        val files = listOf(ghAutoPublicKeyFile, publicKeyFile)
+        for (file in files) {
+            if (!file.exists()) continue
+            val line = runCatching { file.readText(Charsets.UTF_8).trim() }.getOrDefault("")
+            val parts = line.split(Regex("\\s+"))
+            if (parts.size < 2) continue
+            val fp = runCatching {
+                val decoded = Base64.getDecoder().decode(parts[1])
+                val digest = MessageDigest.getInstance("SHA-256").digest(decoded)
+                "SHA256:" + Base64.getEncoder().withoutPadding().encodeToString(digest)
+            }.getOrNull() ?: continue
+            out.add(file.name to fp)
+        }
+        return out
+    }
+
+    private fun ensureTrailingNewline(file: File) {
+        if (!file.exists()) return
+        runCatching {
+            val raw = file.readText(Charsets.UTF_8)
+            if (raw.isNotEmpty() && !raw.endsWith("\n")) {
+                file.writeText("$raw\n", Charsets.UTF_8)
+            }
+        }
+    }
+
     fun ensureSshKeysHealthy(): Boolean {
         sshDir.mkdirs()
         runCatching { Os.chmod(sshDir.absolutePath, 448) } // 0700
@@ -120,6 +186,11 @@ class BootstrapManager(context: Context) {
         } else if (!mainPrivValid && !autoPrivValid) {
             generateEd25519Keypair()
         }
+
+        ensureTrailingNewline(privateKeyFile)
+        ensureTrailingNewline(ghAutoPrivateKeyFile)
+        ensureTrailingNewline(publicKeyFile)
+        ensureTrailingNewline(ghAutoPublicKeyFile)
 
         runCatching { Os.chmod(privateKeyFile.absolutePath, 384) }       // 0600
         runCatching { Os.chmod(ghAutoPrivateKeyFile.absolutePath, 384) } // 0600

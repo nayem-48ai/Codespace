@@ -193,7 +193,7 @@ class SshBridgeManager {
         privateKeyPem: String,
         stdioProxy: GhStdioJschProxy,
         identities: List<SshIdentityMaterial> = emptyList(),
-        timeoutMs: Long = 24_000L,
+        timeoutMs: Long = 12_000L,
         onStage: (String) -> Unit = {}
     ): Result<String> = withContext(Dispatchers.IO) {
         val parentJob = coroutineContext[Job]
@@ -286,7 +286,7 @@ class SshBridgeManager {
 
             val authStageHint = Thread {
                 try {
-                    Thread.sleep(2_000L)
+                    Thread.sleep(1_200L)
                 } catch (_: InterruptedException) {
                     return@Thread
                 }

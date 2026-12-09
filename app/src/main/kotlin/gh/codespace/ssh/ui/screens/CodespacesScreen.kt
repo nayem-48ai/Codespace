@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
@@ -106,6 +107,7 @@ fun CodespacesScreen(
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var deleteConfirmTarget by remember { mutableStateOf<CodespaceInfo?>(null) }
+    var diagnosticsTarget by remember { mutableStateOf<CodespaceInfo?>(null) }
 
     deleteConfirmTarget?.let { target ->
         AlertDialog(
@@ -184,6 +186,27 @@ fun CodespacesScreen(
                     onDismissAccountSheet()
                     viewModel.signOut()
                 }
+            )
+        }
+    }
+
+    diagnosticsTarget?.let { target ->
+        ModalBottomSheet(
+            onDismissRequest = { diagnosticsTarget = null },
+            containerColor = MaterialTheme.colorScheme.surface
+        ) {
+            DiagnosticsSheet(
+                codespace = target,
+                uiState = uiState,
+                onRerun = { viewModel.testCodespaceDiagnostics(target) },
+                onCopyLogs = {
+                    viewModel.copyToClipboard(
+                        "Diagnostics",
+                        uiState.diagnostics.joinToString("\n")
+                    )
+                },
+                onClearLogs = { viewModel.clearDiagnostics() },
+                onClose = { diagnosticsTarget = null }
             )
         }
     }
@@ -305,6 +328,10 @@ fun CodespacesScreen(
                         onInjectPersist = {
                             viewModel.injectPersistenceForRepo(cs.repoFullName, cs.branch)
                         },
+                        onTestDiagnostics = {
+                            diagnosticsTarget = cs
+                            viewModel.testCodespaceDiagnostics(cs)
+                        },
                         isPersistBusy = uiState.isPersistSyncing,
                         modifier = Modifier.animateItem()
                     )
@@ -415,6 +442,7 @@ private fun CodespaceCard(
     onDelete: () -> Unit,
     onOpenFiles: () -> Unit,
     onInjectPersist: () -> Unit,
+    onTestDiagnostics: () -> Unit,
     isPersistBusy: Boolean,
     modifier: Modifier = Modifier
 ) {
@@ -523,6 +551,14 @@ private fun CodespaceCard(
                                 onClick = {
                                     showOverflowMenu = false
                                     onRestart()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Test Connection / Diagnostics") },
+                                leadingIcon = { Icon(Icons.Filled.NetworkCheck, contentDescription = null) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onTestDiagnostics()
                                 }
                             )
                             HorizontalDivider()
@@ -653,6 +689,19 @@ private fun CodespaceCard(
                     }
                 }
             }
+
+            OutlinedButton(
+                onClick = onTestDiagnostics,
+                contentPadding = PaddingValues(horizontal = 12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .testTag("test_diag_cs_${cs.name}")
+            ) {
+                Icon(Icons.Filled.NetworkCheck, contentDescription = "Test connection and run diagnostics", modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Test Connection / Diagnostics", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+            }
         }
     }
 }
@@ -670,7 +719,7 @@ private fun CreateCodespaceDialog(
     var branchText by remember { mutableStateOf("") }
     var newRepoName by remember { mutableStateOf("") }
     var newRepoPrivate by remember { mutableStateOf(true) }
-    var autoInjectPersist by remember { mutableStateOf(true) }
+    var autoInjectPersist by remember { mutableStateOf(false) }
 
     val selectedRepoInfo = remember(uiState.repositories, repoText) {
         uiState.repositories.firstOrNull { it.fullName.equals(repoText.trim(), ignoreCase = true) }
@@ -812,11 +861,11 @@ private fun CreateCodespaceDialog(
                     ) {
                         Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                             Text(
-                                text = "Auto-inject .devcontainer + .persist",
+                                text = "Enable .persist Cloud Backup",
                                 style = MaterialTheme.typography.labelLarge
                             )
                             Text(
-                                text = "Crash-safe backup & restore for bash, SSH, opencode, codex, gemini & claude.",
+                                text = "Optional: sync .persist/ snapshots on shell exit & every 15 min without touching workspace files.",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -1081,5 +1130,108 @@ private fun AccountEnvironmentSheet(
             }
         }
         Spacer(Modifier.height(12.dp))
+    }
+}
+
+@Composable
+private fun DiagnosticsSheet(
+    codespace: CodespaceInfo,
+    uiState: CodespaceUiState,
+    onRerun: () -> Unit,
+    onCopyLogs: () -> Unit,
+    onClearLogs: () -> Unit,
+    onClose: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Connection Diagnostics", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    text = "${codespace.repoShortName} (${codespace.name})",
+                    fontFamily = MonoFontFamily,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            IconButton(onClick = onClose, modifier = Modifier.minimumInteractiveComponentSize()) {
+                Icon(Icons.Filled.Close, contentDescription = "Close diagnostics")
+            }
+        }
+
+        if (uiState.isRunningDiagnostics) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        }
+
+        Surface(
+            color = MaterialTheme.colorScheme.background,
+            shape = MaterialTheme.shapes.small,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(260.dp)
+        ) {
+            val scrollState = rememberScrollState()
+            Text(
+                text = if (uiState.diagnostics.isEmpty()) {
+                    "No diagnostic output yet."
+                } else {
+                    uiState.diagnostics.joinToString("\n")
+                },
+                fontFamily = MonoFontFamily,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(scrollState)
+                    .padding(10.dp)
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Button(
+                onClick = onRerun,
+                enabled = !uiState.isRunningDiagnostics,
+                modifier = Modifier
+                    .weight(1f)
+                    .minimumInteractiveComponentSize()
+            ) {
+                Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Re-run", maxLines = 1, softWrap = false)
+            }
+            OutlinedButton(
+                onClick = onCopyLogs,
+                enabled = uiState.diagnostics.isNotEmpty(),
+                modifier = Modifier
+                    .weight(1f)
+                    .minimumInteractiveComponentSize()
+            ) {
+                Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Copy", maxLines = 1, softWrap = false)
+            }
+            TextButton(
+                onClick = onClearLogs,
+                enabled = uiState.diagnostics.isNotEmpty() && !uiState.isRunningDiagnostics,
+                modifier = Modifier.minimumInteractiveComponentSize()
+            ) {
+                Text("Clear")
+            }
+        }
+        Spacer(Modifier.height(14.dp))
     }
 }

@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.Collections
 import java.util.concurrent.TimeUnit
@@ -105,6 +106,7 @@ class GhStdioJschProxy(
 data class SshConfigResolution(
     val user: String,
     val isExplicitUser: Boolean,
+    val hostname: String? = null,
     val identityFile: String?,
     val rawOutput: String,
     val errorMessage: String? = null
@@ -123,23 +125,73 @@ class InternalTunnelManager(
         proxyServer.stop()
     }
 
+    suspend fun checkProxyHealthy(): Pair<Int, Boolean> = withContext(Dispatchers.IO) {
+        val port = ensureProxyPort()
+        if (port <= 0) return@withContext 0 to false
+        val reachable = runCatching {
+            Socket().use { sock ->
+                sock.connect(InetSocketAddress("127.0.0.1", port), 1500)
+                true
+            }
+        }.getOrDefault(false)
+        if (!reachable) {
+            val restarted = restartProxy()
+            val retryOk = runCatching {
+                Socket().use { sock ->
+                    sock.connect(InetSocketAddress("127.0.0.1", restarted), 1500)
+                    true
+                }
+            }.getOrDefault(false)
+            restarted to retryOk
+        } else {
+            port to true
+        }
+    }
+
     suspend fun resolveSshConfig(
         codespaceName: String,
         token: String,
         timeoutMs: Long = 10_000L
     ): SshConfigResolution = withContext(Dispatchers.IO) {
+        val res = runGhCommand(
+            args = listOf("codespace", "ssh", "-c", codespaceName, "--config"),
+            token = token,
+            timeoutMs = timeoutMs
+        )
+        val text = res.output
+        val userRegex = Regex("""^\s*User\s+(\S+)""", RegexOption.MULTILINE)
+        val hostRegex = Regex("""^\s*HostName\s+(\S+)""", setOf(RegexOption.MULTILINE, RegexOption.IGNORE_CASE))
+        val idRegex = Regex("""^\s*IdentityFile\s+(.+)$""", RegexOption.MULTILINE)
+        val parsedUser = userRegex.find(text)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() }
+        val parsedHost = hostRegex.find(text)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() }
+        val parsedIdentity = idRegex.find(text)?.groupValues?.getOrNull(1)?.trim()?.removeSurrounding("\"")?.takeIf { it.isNotBlank() }
+        SshConfigResolution(
+            user = parsedUser ?: "codespace",
+            isExplicitUser = parsedUser != null,
+            hostname = parsedHost,
+            identityFile = parsedIdentity,
+            rawOutput = text.trim(),
+            errorMessage = if (!res.success && parsedUser == null) res.errorMessage else null
+        )
+    }
+
+    suspend fun resolveRemoteUser(
+        codespaceName: String,
+        token: String,
+        timeoutMs: Long = 10_000L
+    ): String = resolveSshConfig(codespaceName, token, timeoutMs).user
+
+    suspend fun runGhCommand(
+        args: List<String>,
+        token: String,
+        timeoutMs: Long = 12_000L
+    ): GhExecResult = withContext(Dispatchers.IO) {
         val proxyPort = ensureProxyPort()
         val env = bootstrapManager.buildGhEnvironment(token, proxyPort)
         var proc: Process? = null
         try {
-            val pb = ProcessBuilder(
-                bootstrapManager.ghBinary.absolutePath,
-                "codespace",
-                "ssh",
-                "-c",
-                codespaceName,
-                "--config"
-            )
+            val cmd = listOf(bootstrapManager.ghBinary.absolutePath) + args
+            val pb = ProcessBuilder(cmd)
             pb.environment().putAll(env)
             pb.environment().remove("SSH_AUTH_SOCK")
             pb.environment()["GH_HOST"] = "github.com"
@@ -162,7 +214,7 @@ class InternalTunnelManager(
                     }
                 }
             }.apply {
-                name = "GhConfigReader-$codespaceName"
+                name = "GhCmd-${args.take(2).joinToString("_")}"
                 isDaemon = true
                 start()
             }
@@ -171,45 +223,35 @@ class InternalTunnelManager(
             if (!finished) {
                 runCatching { activeProc.destroyForcibly() }
                 runCatching { activeProc.inputStream?.close() }
-                return@withContext SshConfigResolution(
-                    user = "codespace",
-                    isExplicitUser = false,
-                    identityFile = null,
-                    rawOutput = output.toString().trim(),
-                    errorMessage = "gh codespace ssh --config timed out after ${timeoutMs / 1000L}s"
+                return@withContext GhExecResult(
+                    success = false,
+                    exitCode = -1,
+                    output = output.toString().trim(),
+                    errorMessage = "gh ${args.take(2).joinToString(" ")} timed out after ${timeoutMs / 1000L}s",
+                    proxyPort = proxyPort
                 )
             }
             runCatching { readerThread.join(400) }
-            val text = output.toString()
-            val userRegex = Regex("""^\s*User\s+(\S+)""", RegexOption.MULTILINE)
-            val idRegex = Regex("""^\s*IdentityFile\s+(.+)$""", RegexOption.MULTILINE)
-            val parsedUser = userRegex.find(text)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() }
-            val parsedIdentity = idRegex.find(text)?.groupValues?.getOrNull(1)?.trim()?.removeSurrounding("\"")?.takeIf { it.isNotBlank() }
+            val text = output.toString().trim()
             val exitCode = runCatching { activeProc.exitValue() }.getOrDefault(-1)
-            SshConfigResolution(
-                user = parsedUser ?: "codespace",
-                isExplicitUser = parsedUser != null,
-                identityFile = parsedIdentity,
-                rawOutput = text.trim(),
-                errorMessage = if (exitCode != 0 && parsedUser == null) "gh --config exit $exitCode: ${text.trim().take(200)}" else null
+            GhExecResult(
+                success = exitCode == 0,
+                exitCode = exitCode,
+                output = text,
+                errorMessage = if (exitCode == 0) null else text.ifBlank { "gh exited with code $exitCode" },
+                proxyPort = proxyPort
             )
         } catch (e: Exception) {
             runCatching { proc?.destroyForcibly() }
-            SshConfigResolution(
-                user = "codespace",
-                isExplicitUser = false,
-                identityFile = null,
-                rawOutput = "",
-                errorMessage = e.message ?: "gh --config failed"
+            GhExecResult(
+                success = false,
+                exitCode = -1,
+                output = "",
+                errorMessage = e.message ?: "gh execution failed",
+                proxyPort = proxyPort
             )
         }
     }
-
-    suspend fun resolveRemoteUser(
-        codespaceName: String,
-        token: String,
-        timeoutMs: Long = 10_000L
-    ): String = resolveSshConfig(codespaceName, token, timeoutMs).user
 
     suspend fun authorizePublicKeysViaGhExec(
         codespaceName: String,
@@ -226,80 +268,16 @@ class InternalTunnelManager(
                 errorMessage = "No public keys to authorize"
             )
         }
-        val proxyPort = ensureProxyPort()
-        val env = bootstrapManager.buildGhEnvironment(token, proxyPort)
         val appendStatements = cleanKeys.joinToString(" && ") { key ->
             val q = shellQuote(key)
             "(grep -Fqx $q ~/.ssh/authorized_keys 2>/dev/null || printf '%s\\n' $q >> ~/.ssh/authorized_keys)"
         }
         val remoteCmd = "chmod go-w \"\$HOME\" 2>/dev/null || true && mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && $appendStatements && chmod 600 ~/.ssh/authorized_keys"
-        var proc: Process? = null
-        try {
-            val pb = ProcessBuilder(
-                bootstrapManager.ghBinary.absolutePath,
-                "codespace",
-                "ssh",
-                "-c",
-                codespaceName,
-                "--",
-                remoteCmd
-            )
-            pb.environment().putAll(env)
-            pb.environment().remove("SSH_AUTH_SOCK")
-            pb.environment()["GH_HOST"] = "github.com"
-            pb.redirectErrorStream(true)
-            proc = pb.start()
-
-            val activeProc = proc
-            val output = StringBuilder()
-            val readerThread = Thread {
-                runCatching {
-                    activeProc.inputStream.bufferedReader(Charsets.UTF_8).use { r ->
-                        val buf = CharArray(1024)
-                        while (true) {
-                            val n = r.read(buf)
-                            if (n <= 0) break
-                            if (output.length < 8_192) {
-                                output.append(buf, 0, n)
-                            }
-                        }
-                    }
-                }
-            }.apply {
-                name = "GhAuthKeyExec-$codespaceName"
-                isDaemon = true
-                start()
-            }
-
-            val finished = activeProc.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
-            if (!finished) {
-                runCatching { activeProc.destroyForcibly() }
-                runCatching { activeProc.inputStream?.close() }
-                return@withContext GhExecResult(
-                    success = false,
-                    exitCode = -1,
-                    output = output.toString().trim(),
-                    errorMessage = "gh codespace ssh key authorization timed out after ${timeoutMs / 1000L}s"
-                )
-            }
-            runCatching { readerThread.join(400) }
-            val text = output.toString().trim()
-            val exitCode = runCatching { activeProc.exitValue() }.getOrDefault(-1)
-            GhExecResult(
-                success = exitCode == 0,
-                exitCode = exitCode,
-                output = text,
-                errorMessage = if (exitCode == 0) null else text.ifBlank { "gh codespace ssh exited with code $exitCode" }
-            )
-        } catch (e: Exception) {
-            runCatching { proc?.destroyForcibly() }
-            GhExecResult(
-                success = false,
-                exitCode = -1,
-                output = "",
-                errorMessage = e.message ?: "gh codespace ssh exec failed"
-            )
-        }
+        runGhCommand(
+            args = listOf("codespace", "ssh", "-c", codespaceName, "--", remoteCmd),
+            token = token,
+            timeoutMs = timeoutMs
+        )
     }
 
     private fun shellQuote(arg: String): String = "'" + arg.replace("'", "'\"'\"'") + "'"
@@ -324,5 +302,6 @@ data class GhExecResult(
     val success: Boolean,
     val exitCode: Int,
     val output: String,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val proxyPort: Int = 0
 )

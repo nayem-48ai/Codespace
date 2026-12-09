@@ -33,7 +33,7 @@ class PersistenceTemplatesTest {
     }
 
     @Test
-    fun mergeDevcontainerJsonUsesPrebuiltUniversalImageAndUpgradesLegacyDockerfile() {
+    fun mergeDevcontainerJsonUsesPrebuiltUniversalImageAndPreservesCustomBuild() {
         val first = CodespacePersistenceTemplates.mergeDevcontainerJson(null)
         val obj = Json.parseToJsonElement(first).jsonObject
         assertEquals(CodespacePersistenceTemplates.FAST_PREBUILT_IMAGE, obj["image"]?.jsonPrimitive?.content)
@@ -41,18 +41,23 @@ class PersistenceTemplatesTest {
         val second = CodespacePersistenceTemplates.mergeDevcontainerJson(first)
         assertEquals(first, second)
 
-        val legacy = """
+        val customBuild = """
             {
-              "name": "Codespace Persistent Workspace",
+              "name": "Existing Build Stack",
               "build": { "dockerfile": "Dockerfile" },
-              "postCreateCommand": "bash .devcontainer/post-start.sh",
-              "postStartCommand": "bash .devcontainer/post-start.sh"
+              "features": { "ghcr.io/devcontainers/features/node:1": {} },
+              "customizations": { "vscode": { "extensions": ["ms-python.python"] } },
+              "postCreateCommand": "echo ready",
+              "postStartCommand": "echo boot"
             }
         """.trimIndent()
-        assertTrue(CodespacePersistenceTemplates.isLegacyGeneratedDevcontainerJson(legacy))
-        val upgraded = Json.parseToJsonElement(CodespacePersistenceTemplates.mergeDevcontainerJson(legacy)).jsonObject
-        assertEquals(CodespacePersistenceTemplates.FAST_PREBUILT_IMAGE, upgraded["image"]?.jsonPrimitive?.content)
-        assertTrue(!upgraded.containsKey("build"))
+        val merged = Json.parseToJsonElement(CodespacePersistenceTemplates.mergeDevcontainerJson(customBuild)).jsonObject
+        assertEquals("Existing Build Stack", merged["name"]?.jsonPrimitive?.content)
+        assertTrue(merged.containsKey("build"))
+        assertTrue(merged.containsKey("features"))
+        assertTrue(merged.containsKey("customizations"))
+        assertEquals("echo ready", merged["postCreateCommand"]?.jsonPrimitive?.content)
+        assertEquals("echo boot && bash .devcontainer/post-start.sh", merged["postStartCommand"]?.jsonPrimitive?.content)
     }
 
     @Test
@@ -62,19 +67,22 @@ class PersistenceTemplatesTest {
             isPrivateRepo = false
         ).associateBy { it.path }
 
-        assertTrue("Do not generate slow custom .devcontainer/Dockerfile", !files.containsKey(".devcontainer/Dockerfile"))
+        assertTrue("Do not generate custom .devcontainer/Dockerfile", !files.containsKey(".devcontainer/Dockerfile"))
 
         val devcontainerJson = files.getValue(".devcontainer/devcontainer.json").content
         assertTrue(devcontainerJson.contains("mcr.microsoft.com/devcontainers/universal:2"))
 
         val config = files.getValue(".devcontainer/.persist-config").content
         assertTrue(config.contains("PERSIST_REPO_PRIVATE=false"))
-        assertTrue(config.contains("PERSIST_INTERVAL_SEC=180"))
+        assertTrue(config.contains("PERSIST_INTERVAL_SEC=900"))
+        assertTrue(!config.contains("PERSIST_SYNC_WORKSPACE=1"))
 
         val backupSh = files.getValue(".devcontainer/backup.sh").content
         assertTrue("Expected /tmp/persist-backup.lock", backupSh.contains("/tmp/persist-backup.lock") && backupSh.contains("flock -n"))
         assertTrue("Expected SQLite safe backup + integrity check", backupSh.contains("sqlite3") && backupSh.contains(".backup") && backupSh.contains("PRAGMA integrity_check"))
         assertTrue("Expected atomic rsync staging", backupSh.contains("rsync -a --delete"))
+        assertTrue("Never run project-wide git add -A", !backupSh.contains("git add -A"))
+        assertTrue("Stage only .persist/ files", backupSh.contains("git add -f .persist/home .persist/core.tar.gz .persist/manifest.json .persist/.gitignore .persist/README.md"))
         assertTrue("Expected OpenCode DB, shell, skills and configs", backupSh.contains("opencode.db") && backupSh.contains(".config/opencode") && backupSh.contains("shell"))
         assertTrue("Expected Codex, Gemini, Claude, gh coverage",
             backupSh.contains(".codex") && backupSh.contains(".gemini") && backupSh.contains(".claude") && backupSh.contains(".config/gh"))
@@ -123,10 +131,11 @@ class PersistenceTemplatesTest {
         assertTrue("Expected secret key chmod 600 enforcement", restoreSh.contains("chmod 600"))
 
         val shellHook = files.getValue(".devcontainer/shell-hook.sh").content
-        assertTrue("Expected PROMPT_COMMAND and EXIT SIGHUP traps", shellHook.contains("PROMPT_COMMAND") && shellHook.contains("EXIT SIGHUP"))
+        assertTrue("Never attach auto-backup to PROMPT_COMMAND", !shellHook.contains("PROMPT_COMMAND"))
+        assertTrue("Expected EXIT SIGHUP trap", shellHook.contains("EXIT SIGHUP"))
 
         val loopSh = files.getValue(".devcontainer/auto-backup-loop.sh").content
-        assertTrue("Expected 3-minute default loop", loopSh.contains("INTERVAL=180"))
+        assertTrue("Expected 15-minute default loop", loopSh.contains("INTERVAL=900"))
 
         val gitignore = files.getValue(".persist/.gitignore").content
         assertTrue(gitignore.contains(".tmp/") && gitignore.contains("raw-secrets/"))

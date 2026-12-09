@@ -150,6 +150,47 @@ object GitHubCodespacesClient {
         }
     }
 
+    suspend fun inspectTokenAndUser(token: String): Pair<ApiResult<GitHubUser>, String> = withContext(Dispatchers.IO) {
+        if (token.isBlank()) {
+            return@withContext ApiResult.Error("GitHub sign-in required.") to ""
+        }
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (URL("$API_BASE/user").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 15_000
+                readTimeout = 20_000
+                setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("Authorization", "Bearer ${token.trim()}")
+                setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+                setRequestProperty("User-Agent", "Codespace-Android/1.0")
+            }
+            val code = conn.responseCode
+            val scopes = conn.getHeaderField("X-OAuth-Scopes").orEmpty().trim()
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            if (code in 200..299) {
+                val json = JSONObject(body)
+                val user = GitHubUser(
+                    login = json.optString("login", ""),
+                    name = json.optString("name").ifBlank { json.optString("login", "") },
+                    avatarUrl = json.optString("avatar_url", "")
+                )
+                ApiResult.Success(user) to scopes
+            } else {
+                val msg = runCatching { JSONObject(body).optString("message") }
+                    .getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                    ?: "GitHub API HTTP $code"
+                ApiResult.Error(msg, code) to scopes
+            }
+        } catch (e: Exception) {
+            ApiResult.Error(e.message ?: "Network request failed") to ""
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
     suspend fun ensurePublicKeyRegistered(
         token: String,
         publicKeyLine: String,
@@ -403,16 +444,6 @@ object GitHubCodespacesClient {
             filePath = ".devcontainer/devcontainer.json"
         )
         val existingText = (existingDevcontainer as? ApiResult.Success)?.data?.first
-        val existingDockerfile = getRepoFileContentAndSha(
-            token = token,
-            repoFullName = repoInfo.fullName,
-            branch = branch,
-            filePath = ".devcontainer/Dockerfile"
-        )
-        val existingDockerfileText = (existingDockerfile as? ApiResult.Success)?.data?.first
-        val shouldRemoveLegacyDockerfile =
-            CodespacePersistenceTemplates.isLegacyGeneratedDevcontainerJson(existingText) ||
-                CodespacePersistenceTemplates.isLegacyGeneratedDockerfile(existingDockerfileText)
 
         val templates = CodespacePersistenceTemplates.buildTemplateFiles(
             existingDevcontainerJson = existingText,
@@ -424,8 +455,6 @@ object GitHubCodespacesClient {
             val treeInfo = getCommitTreeShaAndEntries(token, repoInfo.fullName, baseCommitSha)
             if (treeInfo != null) {
                 val (baseTreeSha, existingEntries) = treeInfo
-                val hasLegacyDockerfileInTree = shouldRemoveLegacyDockerfile &&
-                    existingEntries.containsKey(".devcontainer/Dockerfile")
                 val changedFiles = templates.filter { file ->
                     val mode = if (file.path.endsWith(".sh")) "100755" else "100644"
                     val expectedBlobSha = computeGitBlobSha1(file.content)
@@ -433,7 +462,7 @@ object GitHubCodespacesClient {
                     cur == null || cur.first != expectedBlobSha || cur.second != mode
                 }
 
-                if (changedFiles.isEmpty() && !hasLegacyDockerfileInTree) {
+                if (changedFiles.isEmpty()) {
                     val verifiedPaths = templates.map { it.path }
                     onStep("Verified ${verifiedPaths.size} persistence files up to date.")
                     return@withContext ApiResult.Success(
@@ -463,15 +492,6 @@ object GitHubCodespacesClient {
                             .put("mode", mode)
                             .put("type", "blob")
                             .put("sha", shaVal)
-                    )
-                }
-                if (hasLegacyDockerfileInTree) {
-                    treeArray.put(
-                        JSONObject()
-                            .put("path", ".devcontainer/Dockerfile")
-                            .put("mode", "100644")
-                            .put("type", "blob")
-                            .put("sha", JSONObject.NULL)
                     )
                 }
 

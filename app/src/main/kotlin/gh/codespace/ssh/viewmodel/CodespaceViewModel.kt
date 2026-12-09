@@ -121,6 +121,7 @@ data class CodespaceUiState(
     val terminalTextColorArgb: Int = SecureCredentialStore.DEFAULT_TERMINAL_TEXT_COLOR_ARGB,
     val transfers: List<TransferRecord> = emptyList(),
     val diagnostics: List<String> = emptyList(),
+    val isRunningDiagnostics: Boolean = false,
     val statusBanner: String? = null,
     val errorBanner: String? = null
 ) {
@@ -222,7 +223,7 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun runBootstrapAndRestore(forceReinstall: Boolean = false) {
         viewModelScope.launch {
-            if (!forceReinstall && bootstrapManager.isReady()) {
+            if (!forceReinstall && bootstrapManager.isEnvironmentHealthy()) {
                 _uiState.update {
                     it.copy(
                         bootstrap = BootstrapUiState(
@@ -711,7 +712,7 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
     fun createCodespace(
         repoFullName: String,
         branch: String? = null,
-        autoInjectPersist: Boolean = true,
+        autoInjectPersist: Boolean = false,
         autoConnect: Boolean = true,
         allowDuplicate: Boolean = false
     ) {
@@ -825,7 +826,7 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
     fun createRepoAndCodespace(
         repoName: String,
         isPrivate: Boolean = true,
-        autoInjectPersist: Boolean = true,
+        autoInjectPersist: Boolean = false,
         autoConnect: Boolean = true
     ) {
         val token = _uiState.value.auth.token
@@ -1036,7 +1037,6 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 session.codespace = current
 
-                var connectedEarlyByProbe = false
                 if (!skipStateWait) {
                     if (current.state == CodespaceState.SHUTDOWN) {
                         updateSessionStatus(session, "Waking Codespace...")
@@ -1057,7 +1057,6 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
 
                     val pollStartMs = System.currentTimeMillis()
                     var lastStartTriggerMs = if (current.state == CodespaceState.SHUTDOWN) pollStartMs else 0L
-                    var lastProbeSec = -1
                     var stoppingLoops = 0
 
                     while (isActive && current.state != CodespaceState.AVAILABLE) {
@@ -1081,26 +1080,11 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                         } else {
                             val apiDetail = current.rawState.takeIf { it.isNotBlank() } ?: current.state.label
                             val msg = when {
-                                elapsedSec >= 150 -> "Still $apiDetail (${elapsedSec}s) — tap Probe SSH, Restart, or Recreate"
+                                elapsedSec >= 120 -> "Waiting for $apiDetail (${elapsedSec}s) — tap Probe SSH, Restart, or Recreate"
                                 current.state == CodespaceState.REBUILDING -> "Rebuilding container ($apiDetail)... ${elapsedSec}s"
-                                else -> "Provisioning ($apiDetail)... ${elapsedSec}s"
+                                else -> "Waiting for container ($apiDetail)... ${elapsedSec}s"
                             }
                             updateSessionStatus(session, msg)
-                        }
-
-                        // Opportunistically probe SSH if state API lags in Starting/Provisioning/Unknown
-                        if (current.state != CodespaceState.SHUTDOWN &&
-                            current.state != CodespaceState.STOPPING &&
-                            elapsedSec >= 40 &&
-                            (lastProbeSec < 0 || elapsedSec - lastProbeSec >= 30)
-                        ) {
-                            lastProbeSec = elapsedSec
-                            updateSessionStatus(session, "Probing SSH tunnel (${elapsedSec}s)...")
-                            val earlyResult = attemptOpenTunnelOnce(session, current, token)
-                            if (earlyResult.isSuccess) {
-                                connectedEarlyByProbe = true
-                                break
-                            }
                         }
 
                         val waitInterval = when {
@@ -1133,58 +1117,56 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                 }
 
-                if (!connectedEarlyByProbe) {
-                    var lastConnectError: Throwable? = null
-                    val maxTunnelAttempts = if (skipStateWait) 2 else 3
-                    for (attempt in 1..maxTunnelAttempts) {
-                        if (!isActive) return@launch
-                        updateSessionStatus(
-                            session,
-                            if (attempt == 1) "Tunneling port..."
-                            else "Retrying tunnel ($attempt/$maxTunnelAttempts)..."
-                        )
-                        val res = attemptOpenTunnelOnce(session, current, token)
-                        if (res.isSuccess) {
-                            lastConnectError = null
-                            break
-                        } else {
-                            lastConnectError = res.exceptionOrNull()
-                            val errDetail = lastConnectError?.message ?: "SSH tunnel failed"
-                            appendDiag("[${current.repoShortName}] Attempt $attempt/$maxTunnelAttempts failed: $errDetail")
-                            session.sshBridge.disconnect()
-                            if (errDetail.contains("127.0.0.1", ignoreCase = true) ||
-                                errDetail.contains("proxy", ignoreCase = true)
-                            ) {
-                                tunnelManager.restartProxy()
-                            }
-                            if (errDetail.contains("Auth fail", ignoreCase = true) ||
-                                errDetail.contains("USERAUTH fail", ignoreCase = true) ||
-                                errDetail.contains("not found", ignoreCase = true)
-                            ) {
-                                // Auth / missing errors were already probed across candidate users; don't spin useless retries
-                                break
-                            }
-                            if (attempt < maxTunnelAttempts) {
-                                updateSessionStatus(session, "Attempt $attempt failed, retrying... ($errDetail)")
-                                delay(2_000L)
-                            }
-                        }
-                    }
-
-                    if (lastConnectError != null) {
-                        val reason = lastConnectError.message ?: "SSH tunnel failed"
-                        session.isConnecting = false
-                        session.isConnected = false
-                        session.isPtyRunning = false
-                        session.lastError = reason
-                        session.statusDetail = "Failed: $reason"
+                var lastConnectError: Throwable? = null
+                val maxTunnelAttempts = if (skipStateWait) 2 else 3
+                for (attempt in 1..maxTunnelAttempts) {
+                    if (!isActive) return@launch
+                    updateSessionStatus(
+                        session,
+                        if (attempt == 1) "Tunneling port..."
+                        else "Retrying tunnel ($attempt/$maxTunnelAttempts)..."
+                    )
+                    val res = attemptOpenTunnelOnce(session, current, token)
+                    if (res.isSuccess) {
+                        lastConnectError = null
+                        break
+                    } else {
+                        lastConnectError = res.exceptionOrNull()
+                        val errDetail = lastConnectError?.message ?: "SSH tunnel failed"
+                        appendDiag("[${current.repoShortName}] Attempt $attempt/$maxTunnelAttempts failed: $errDetail")
                         session.sshBridge.disconnect()
-                        publishSessionTabs()
-                        _uiState.update {
-                            it.copy(errorBanner = "Tunnel failed for ${current.repoShortName}: $reason")
+                        if (errDetail.contains("127.0.0.1", ignoreCase = true) ||
+                            errDetail.contains("proxy", ignoreCase = true)
+                        ) {
+                            tunnelManager.restartProxy()
                         }
-                        return@launch
+                        if (errDetail.contains("Auth fail", ignoreCase = true) ||
+                            errDetail.contains("USERAUTH fail", ignoreCase = true) ||
+                            errDetail.contains("not found", ignoreCase = true)
+                        ) {
+                            // Auth / missing errors were already probed across candidate users; don't spin useless retries
+                            break
+                        }
+                        if (attempt < maxTunnelAttempts) {
+                            updateSessionStatus(session, "Attempt $attempt failed, retrying... ($errDetail)")
+                            delay(2_000L)
+                        }
                     }
+                }
+
+                if (lastConnectError != null) {
+                    val reason = lastConnectError.message ?: "SSH tunnel failed"
+                    session.isConnecting = false
+                    session.isConnected = false
+                    session.isPtyRunning = false
+                    session.lastError = reason
+                    session.statusDetail = "Failed: $reason"
+                    session.sshBridge.disconnect()
+                    publishSessionTabs()
+                    _uiState.update {
+                        it.copy(errorBanner = "Tunnel failed for ${current.repoShortName}: $reason")
+                    }
+                    return@launch
                 }
 
                 refreshCodespaces()
@@ -1234,25 +1216,26 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         session.sshBridge.disconnect()
         bootstrapManager.ensureSshKeysHealthy()
 
-        var resolvedIdentityPath: String? = null
-        if (!session.hasResolvedUser) {
-            updateSessionStatus(session, "Resolving remote user & SSH config...")
-            val cfg = withTimeoutOrNull(12_000L) {
-                tunnelManager.resolveSshConfig(codespace.name, token, timeoutMs = 10_000L)
+        updateSessionStatus(session, "Resolving remote user & SSH config...")
+        val cfg = withTimeoutOrNull(11_000L) {
+            tunnelManager.resolveSshConfig(codespace.name, token, timeoutMs = 10_000L)
+        }
+        val resolvedIdentityPath: String?
+        if (cfg != null) {
+            session.remoteUsername = cfg.user
+            session.hasResolvedUser = cfg.isExplicitUser
+            resolvedIdentityPath = cfg.identityFile
+            if (cfg.errorMessage != null) {
+                appendDiag("SSH --config notice (${codespace.name}): ${cfg.errorMessage}")
+                updateSessionStatus(session, cfg.errorMessage)
             }
-            if (cfg != null) {
-                session.remoteUsername = cfg.user
-                session.hasResolvedUser = cfg.isExplicitUser
-                resolvedIdentityPath = cfg.identityFile
-                if (cfg.errorMessage != null) {
-                    appendDiag("SSH --config notice (${codespace.name}): ${cfg.errorMessage}")
-                }
-                appendDiag("SSH probe user for ${codespace.name}: ${cfg.user} (explicit=${cfg.isExplicitUser}, identity=${cfg.identityFile ?: "default"})")
-            } else {
+            appendDiag("SSH --config (${codespace.name}): user=${cfg.user} host=${cfg.hostname ?: "-"} explicit=${cfg.isExplicitUser} identity=${cfg.identityFile ?: "default"}")
+        } else {
+            resolvedIdentityPath = null
+            if (!session.hasResolvedUser) {
                 session.remoteUsername = "codespace"
-                session.hasResolvedUser = false
-                appendDiag("SSH --config timed out for ${codespace.name}; will probe candidate users")
             }
+            appendDiag("SSH --config timed out for ${codespace.name}; probing candidate users")
         }
 
         val identities = bootstrapManager.readIdentityMaterials(preferredIdentityPath = resolvedIdentityPath).map { (name, pair) ->
@@ -1263,11 +1246,10 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
             return Result.failure(IllegalStateException("Local Ed25519 SSH key missing. Re-run setup from Account sheet."))
         }
 
-        val candidateUsers = if (session.hasResolvedUser) {
-            listOf(session.remoteUsername, "codespace", "vscode").distinct()
-        } else {
-            listOf("codespace", "vscode", "node", "root")
-        }
+        val candidateUsers = listOf(session.remoteUsername, "codespace", "vscode", "root", "node")
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
 
         var lastFailure: Throwable? = null
         val triedUsers = mutableListOf<String>()
@@ -1287,24 +1269,27 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
 
             val proxy = tunnelManager.createStdioProxy(codespace.name, token) { errLine ->
                 appendDiag("[${codespace.repoShortName}] $errLine")
+                updateSessionStatus(session, "${codespace.repoShortName}: $errLine")
             }
-            val result = withTimeoutOrNull(26_000L) {
+            val result = withTimeoutOrNull(14_000L) {
                 session.sshBridge.connectViaGhStdio(
                     username = candidateUser,
                     codespaceName = codespace.name,
                     privateKeyPem = fallbackKey,
                     stdioProxy = proxy,
                     identities = identities,
-                    timeoutMs = 24_000L,
+                    timeoutMs = 12_000L,
                     onStage = { stage ->
                         updateSessionStatus(session, stage)
                     }
                 )
             }
             if (result == null) {
+                val errTail = proxy.recentStderr()
                 proxy.close()
                 session.sshBridge.disconnect()
-                return Result.failure(IllegalStateException("SSH tunnel timed out after 26s"))
+                val msg = if (errTail.isNotBlank()) "SSH tunnel timed out after 14s ($errTail)" else "SSH tunnel timed out after 14s"
+                return Result.failure(IllegalStateException(msg))
             }
             if (result.isSuccess) {
                 session.hasResolvedUser = true
@@ -1332,21 +1317,22 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                     codespaceName = codespace.name,
                     token = token,
                     publicKeys = allPubKeys,
-                    timeoutMs = 15_000L
+                    timeoutMs = 12_000L
                 )
                 if (ghExecRes.success) {
                     appendDiag("[${codespace.repoShortName}] Authorized ${allPubKeys.size} SSH key(s) via gh codespace ssh exec; retrying $candidateUser")
                     val retryProxy = tunnelManager.createStdioProxy(codespace.name, token) { errLine ->
                         appendDiag("[${codespace.repoShortName}] $errLine")
+                        updateSessionStatus(session, "${codespace.repoShortName}: $errLine")
                     }
-                    val retryResult = withTimeoutOrNull(26_000L) {
+                    val retryResult = withTimeoutOrNull(14_000L) {
                         session.sshBridge.connectViaGhStdio(
                             username = candidateUser,
                             codespaceName = codespace.name,
                             privateKeyPem = fallbackKey,
                             stdioProxy = retryProxy,
                             identities = identities,
-                            timeoutMs = 24_000L,
+                            timeoutMs = 12_000L,
                             onStage = { stage -> updateSessionStatus(session, stage) }
                         )
                     }
@@ -2784,10 +2770,83 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun testCodespaceDiagnostics(codespace: CodespaceInfo) {
+        val token = _uiState.value.auth.token
+        if (token.isBlank()) {
+            appendDiag("Diagnostics aborted: sign in to GitHub first.")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isRunningDiagnostics = true) }
+            appendDiag("=== Diagnostics: ${codespace.repoShortName} (${codespace.name}) ===")
+            try {
+                val (proxyPort, proxyOk) = tunnelManager.checkProxyHealthy()
+                appendDiag("Proxy Port: 127.0.0.1:$proxyPort (accepting=$proxyOk)")
+
+                val (userRes, scopes) = GitHubCodespacesClient.inspectTokenAndUser(token)
+                val userSummary = when (userRes) {
+                    is ApiResult.Success -> userRes.data.login
+                    is ApiResult.Error -> "error(${userRes.code}: ${userRes.message})"
+                }
+                appendDiag("Token Scopes: ${scopes.ifBlank { "(none / fine-grained)" }} | user=$userSummary")
+
+                val keysHealthy = withContext(Dispatchers.IO) { bootstrapManager.ensureSshKeysHealthy() }
+                val fingerprints = withContext(Dispatchers.IO) { bootstrapManager.computeKeyFingerprints() }
+                val fpText = if (fingerprints.isEmpty()) "none" else fingerprints.joinToString(", ") { "${it.first}=${it.second}" }
+                appendDiag("SSH Key Fingerprint: $fpText (healthy=$keysHealthy)")
+
+                val ghVer = withContext(Dispatchers.IO) {
+                    bootstrapManager.checkGhVersionQuick().getOrElse { "failed: ${it.message}" }
+                }
+                appendDiag("gh CLI: $ghVer")
+
+                val listRes = tunnelManager.runGhCommand(
+                    args = listOf("codespace", "list"),
+                    token = token,
+                    timeoutMs = 12_000L
+                )
+                val listDetail = if (listRes.success) {
+                    val count = listRes.output.lineSequence().count { it.isNotBlank() }
+                    "ok ($count line(s), proxy=${listRes.proxyPort})"
+                } else {
+                    "exit=${listRes.exitCode} (proxy=${listRes.proxyPort}): ${listRes.errorMessage ?: listRes.output}"
+                }
+                appendDiag("gh codespace list: $listDetail")
+
+                val cfg = tunnelManager.resolveSshConfig(codespace.name, token, timeoutMs = 10_000L)
+                appendDiag(
+                    "gh --config: user=${cfg.user} host=${cfg.hostname ?: "-"} explicit=${cfg.isExplicitUser} id=${cfg.identityFile ?: "default"}" +
+                        (cfg.errorMessage?.let { " | err=$it" } ?: "")
+                )
+
+                val probeRes = tunnelManager.runGhCommand(
+                    args = listOf("codespace", "ssh", "-c", codespace.name, "--", "echo OK"),
+                    token = token,
+                    timeoutMs = 12_000L
+                )
+                val probeMsg = if (probeRes.success) {
+                    "exit=0: ${probeRes.output.take(160)}"
+                } else {
+                    "exit=${probeRes.exitCode}: ${(probeRes.errorMessage ?: probeRes.output).take(220)}"
+                }
+                appendDiag("gh ssh echo OK: $probeMsg")
+                _uiState.update { it.copy(statusBanner = "Diagnostics completed for ${codespace.repoShortName}") }
+            } catch (e: Exception) {
+                appendDiag("Diagnostics error: ${e.message ?: e.javaClass.simpleName}")
+            } finally {
+                _uiState.update { it.copy(isRunningDiagnostics = false) }
+            }
+        }
+    }
+
     fun copyToClipboard(label: String, content: String) {
         val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText(label, content))
         _uiState.update { it.copy(statusBanner = "Copied $label") }
+    }
+
+    fun clearDiagnostics() {
+        _uiState.update { it.copy(diagnostics = emptyList()) }
     }
 
     private fun appendDiag(line: String) {

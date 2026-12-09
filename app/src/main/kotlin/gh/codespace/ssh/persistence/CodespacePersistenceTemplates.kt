@@ -72,27 +72,6 @@ object CodespacePersistenceTemplates {
 
     internal const val FAST_PREBUILT_IMAGE = "mcr.microsoft.com/devcontainers/universal:2"
 
-    internal fun isLegacyGeneratedDevcontainerJson(existingJson: String?): Boolean {
-        if (existingJson.isNullOrBlank()) return false
-        val parsed = runCatching {
-            Json.parseToJsonElement(stripJsonLineComments(existingJson)).jsonObject
-        }.getOrNull() ?: return false
-        val name = (parsed["name"] as? JsonPrimitive)?.contentOrNull
-        val buildDockerfile = (parsed["build"] as? JsonObject)
-            ?.let { it["dockerfile"] as? JsonPrimitive }
-            ?.contentOrNull
-        return name == "Codespace Persistent Workspace" &&
-            buildDockerfile == "Dockerfile" &&
-            !parsed.containsKey("image")
-    }
-
-    internal fun isLegacyGeneratedDockerfile(content: String?): Boolean {
-        if (content.isNullOrBlank()) return false
-        return content.contains("FROM mcr.microsoft.com/devcontainers/universal:2") &&
-            content.contains("openssh-server") &&
-            content.contains("/var/run/sshd")
-    }
-
     internal fun mergeDevcontainerJson(existingJson: String?): String {
         val hookCmd = "bash .devcontainer/post-start.sh"
         if (!existingJson.isNullOrBlank()) {
@@ -100,11 +79,6 @@ object CodespacePersistenceTemplates {
             val parsed = runCatching { Json.parseToJsonElement(stripped).jsonObject }.getOrNull()
             if (parsed != null) {
                 val mutable = parsed.toMutableMap()
-                if (isLegacyGeneratedDevcontainerJson(existingJson)) {
-                    mutable["name"] = JsonPrimitive("Codespace Persist")
-                    mutable.remove("build")
-                    mutable["image"] = JsonPrimitive(FAST_PREBUILT_IMAGE)
-                }
                 val existingStart = (mutable["postStartCommand"] as? JsonPrimitive)
                     ?.contentOrNull
                     ?.trim()
@@ -142,8 +116,7 @@ object CodespacePersistenceTemplates {
     private fun buildPersistConfig(isPrivateRepo: Boolean): String = buildString {
         appendLine("# Codespace Persist Configuration (v$MARKER_VERSION)")
         appendLine("PERSIST_REPO_PRIVATE=${if (isPrivateRepo) "true" else "false"}")
-        appendLine("PERSIST_SYNC_WORKSPACE=1")
-        appendLine("PERSIST_INTERVAL_SEC=180")
+        appendLine("PERSIST_INTERVAL_SEC=900")
         appendLine("PERSIST_MAX_LOG_FILES=5")
     }
 
@@ -278,7 +251,7 @@ if command -v git >/dev/null 2>&1; then
   git config --global credential.helper '!f() { [ -n "${'$'}{GITHUB_TOKEN:-}" ] && { echo "username=x-access-token"; echo "password=${'$'}{GITHUB_TOKEN}"; }; }; f' 2>/dev/null || true
 fi
 
-# 2. Wire interactive shell exit, PROMPT_COMMAND & CLI aliases idempotently
+# 2. Wire interactive shell exit hook & CLI aliases idempotently
 HOOK_MARKER="# >>> codespace-persist >>>"
 HOOK_END="# <<< codespace-persist <<<"
 HOOK_BLOCK="${'$'}(cat <<EOF
@@ -330,24 +303,6 @@ persist-restore() {
 
 case "${'$'}-" in
   *i*)
-    _CODESPACE_LAST_PROMPT_BACKUP=0
-    _codespace_persist_prompt_hook() {
-      local now
-      now="${'$'}(date +%s 2>/dev/null || echo 0)"
-      if [ "${'$'}((now - _CODESPACE_LAST_PROMPT_BACKUP))" -ge 45 ]; then
-        _CODESPACE_LAST_PROMPT_BACKUP="${'$'}now"
-        if [ -f "${'$'}CODESPACE_PERSIST_REPO_ROOT/.devcontainer/backup.sh" ]; then
-          (nohup bash "${'$'}CODESPACE_PERSIST_REPO_ROOT/.devcontainer/backup.sh" --quiet --reason=prompt >/dev/null 2>&1 &)
-        fi
-      fi
-    }
-
-    case "${'$'}{PROMPT_COMMAND:-}" in
-      *_codespace_persist_prompt_hook*) ;;
-      "") PROMPT_COMMAND="_codespace_persist_prompt_hook" ;;
-      *) PROMPT_COMMAND="_codespace_persist_prompt_hook; ${'$'}PROMPT_COMMAND" ;;
-    esac
-
     _codespace_persist_on_exit() {
       if [ -f "${'$'}CODESPACE_PERSIST_REPO_ROOT/.devcontainer/backup.sh" ]; then
         bash "${'$'}CODESPACE_PERSIST_REPO_ROOT/.devcontainer/backup.sh" --quiet --reason=shell-exit >/dev/null 2>&1 || true
@@ -362,11 +317,11 @@ esac
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${'$'}{BASH_SOURCE[0]}")" && pwd)"
-INTERVAL=180
+INTERVAL=900
 if [ -f "${'$'}SCRIPT_DIR/.persist-config" ]; then
   # shellcheck disable=SC1091
   source "${'$'}SCRIPT_DIR/.persist-config" || true
-  INTERVAL="${'$'}{PERSIST_INTERVAL_SEC:-180}"
+  INTERVAL="${'$'}{PERSIST_INTERVAL_SEC:-900}"
 fi
 
 while true; do
@@ -400,13 +355,11 @@ PERSIST_HOME="${'$'}PERSIST_DIR/home"
 mkdir -p "${'$'}PERSIST_DIR/.tmp" "${'$'}PERSIST_HOME"
 
 REPO_PRIVATE="false"
-SYNC_WORKSPACE="1"
 MAX_LOGS="5"
 if [ -f "${'$'}SCRIPT_DIR/.persist-config" ]; then
   # shellcheck disable=SC1091
   source "${'$'}SCRIPT_DIR/.persist-config" || true
   REPO_PRIVATE="${'$'}{PERSIST_REPO_PRIVATE:-false}"
-  SYNC_WORKSPACE="${'$'}{PERSIST_SYNC_WORKSPACE:-1}"
   MAX_LOGS="${'$'}{PERSIST_MAX_LOG_FILES:-5}"
 fi
 
@@ -642,23 +595,20 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   if [ -f ".persist/secrets.enc" ]; then
     git add -f .persist/secrets.enc 2>/dev/null || true
   fi
-  if [ "${'$'}SYNC_WORKSPACE" = "1" ]; then
-    git add -A -- ':!node_modules' ':!*/node_modules' ':!.gradle' ':!build' ':!*/build' ':!dist' ':!.next' ':!target' ':!.persist/.tmp' ':!.persist/raw-secrets' 2>/dev/null || true
-  fi
   if ! git diff --cached --quiet; then
     git -c user.name="Codespace Persist" -c user.email="persist@codespace.local" commit -m "chore(persist): sync snapshot (${'$'}REASON)" --no-verify </dev/null >/dev/null 2>&1 || true
-  fi
-  if git remote get-url origin >/dev/null 2>&1; then
-    run_git_net() {
-      if command -v timeout >/dev/null 2>&1; then
-        GIT_TERMINAL_PROMPT=0 timeout 25 git -c credential.helper='!f() { [ -n "${'$'}{GITHUB_TOKEN:-}" ] && { echo "username=x-access-token"; echo "password=${'$'}{GITHUB_TOKEN}"; }; }; f' "${'$'}@" </dev/null >/dev/null 2>&1
-      else
-        GIT_TERMINAL_PROMPT=0 git -c credential.helper='!f() { [ -n "${'$'}{GITHUB_TOKEN:-}" ] && { echo "username=x-access-token"; echo "password=${'$'}{GITHUB_TOKEN}"; }; }; f' "${'$'}@" </dev/null >/dev/null 2>&1
+    if git remote get-url origin >/dev/null 2>&1; then
+      run_git_net() {
+        if command -v timeout >/dev/null 2>&1; then
+          GIT_TERMINAL_PROMPT=0 timeout 25 git -c credential.helper='!f() { [ -n "${'$'}{GITHUB_TOKEN:-}" ] && { echo "username=x-access-token"; echo "password=${'$'}{GITHUB_TOKEN}"; }; }; f' "${'$'}@" </dev/null >/dev/null 2>&1
+        else
+          GIT_TERMINAL_PROMPT=0 git -c credential.helper='!f() { [ -n "${'$'}{GITHUB_TOKEN:-}" ] && { echo "username=x-access-token"; echo "password=${'$'}{GITHUB_TOKEN}"; }; }; f' "${'$'}@" </dev/null >/dev/null 2>&1
+        fi
+      }
+      if ! run_git_net push origin HEAD; then
+        run_git_net pull --rebase --autostash origin "$(git rev-parse --abbrev-ref HEAD)" || true
+        run_git_net push origin HEAD || log "Offline or push deferred; local .persist snapshot safely preserved."
       fi
-    }
-    if ! run_git_net push origin HEAD; then
-      run_git_net pull --rebase --autostash origin "$(git rev-parse --abbrev-ref HEAD)" || true
-      run_git_net push origin HEAD || log "Offline or push deferred; local .persist snapshot safely preserved."
     fi
   fi
 fi
