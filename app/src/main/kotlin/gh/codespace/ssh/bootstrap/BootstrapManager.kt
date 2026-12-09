@@ -54,13 +54,20 @@ class BootstrapManager(context: Context) {
             hasValidPrivateKey(privateKeyFile) &&
             publicKeyFile.exists() && publicKeyFile.length() > 32L &&
             hasValidPrivateKey(ghAutoPrivateKeyFile) &&
-            ghAutoPublicKeyFile.exists()
+            ghAutoPublicKeyFile.exists() &&
+            ghAutoPublicKeyFile.length() > 32L
     }
 
     private fun hasValidPrivateKey(file: File): Boolean {
         if (!file.exists() || file.length() < 120L) return false
         return runCatching {
-            file.readText(Charsets.UTF_8).contains("BEGIN OPENSSH PRIVATE KEY")
+            val text = file.readText(Charsets.UTF_8)
+            if (!text.contains("BEGIN OPENSSH PRIVATE KEY")) return@runCatching false
+            val jsch = JSch()
+            val kp = KeyPair.load(jsch, text.toByteArray(Charsets.UTF_8), null)
+            val ok = kp != null
+            kp?.dispose()
+            ok
         }.getOrDefault(false)
     }
 
@@ -69,6 +76,73 @@ class BootstrapManager(context: Context) {
 
     fun readPrivateKey(): String =
         if (privateKeyFile.exists()) privateKeyFile.readText(Charsets.UTF_8) else ""
+
+    fun ensureSshKeysHealthy(): Boolean {
+        sshDir.mkdirs()
+        runCatching { Os.chmod(sshDir.absolutePath, 448) } // 0700
+        clearStaleKnownHosts()
+
+        val mainPrivValid = hasValidPrivateKey(privateKeyFile) && publicKeyFile.exists() && publicKeyFile.length() > 32L
+        val autoPrivValid = hasValidPrivateKey(ghAutoPrivateKeyFile) && ghAutoPublicKeyFile.exists() && ghAutoPublicKeyFile.length() > 32L
+
+        if (!mainPrivValid && autoPrivValid) {
+            // Restore id_ed25519 from codespaces.auto
+            privateKeyFile.writeText(ghAutoPrivateKeyFile.readText(Charsets.UTF_8), Charsets.UTF_8)
+            publicKeyFile.writeText(ghAutoPublicKeyFile.readText(Charsets.UTF_8), Charsets.UTF_8)
+        } else if (mainPrivValid && (!autoPrivValid || ghAutoPublicKeyFile.readText(Charsets.UTF_8).trim() != publicKeyFile.readText(Charsets.UTF_8).trim())) {
+            // Keep codespaces.auto in lockstep with id_ed25519 so `gh codespace ssh` and JSch offer the exact same key
+            ghAutoPrivateKeyFile.writeText(privateKeyFile.readText(Charsets.UTF_8), Charsets.UTF_8)
+            ghAutoPublicKeyFile.writeText(publicKeyFile.readText(Charsets.UTF_8), Charsets.UTF_8)
+        } else if (!mainPrivValid && !autoPrivValid) {
+            generateEd25519Keypair()
+        }
+
+        runCatching { Os.chmod(privateKeyFile.absolutePath, 384) }       // 0600
+        runCatching { Os.chmod(ghAutoPrivateKeyFile.absolutePath, 384) } // 0600
+        runCatching { Os.chmod(publicKeyFile.absolutePath, 420) }        // 0644
+        runCatching { Os.chmod(ghAutoPublicKeyFile.absolutePath, 420) }  // 0644
+        writeDefaultSshConfig()
+        return hasValidPrivateKey(privateKeyFile) && hasValidPrivateKey(ghAutoPrivateKeyFile)
+    }
+
+    fun clearStaleKnownHosts() {
+        runCatching { File(sshDir, "known_hosts").delete() }
+        runCatching { File(sshDir, "known_hosts.old").delete() }
+    }
+
+    private fun writeDefaultSshConfig() {
+        val cfg = File(sshDir, "config")
+        val content = buildString {
+            appendLine("Host *")
+            appendLine("    StrictHostKeyChecking no")
+            appendLine("    UserKnownHostsFile /dev/null")
+            appendLine("    IdentitiesOnly yes")
+            appendLine("    IdentityFile ${ghAutoPrivateKeyFile.absolutePath}")
+            appendLine("    IdentityFile ${privateKeyFile.absolutePath}")
+        }
+        runCatching {
+            cfg.writeText(content, Charsets.UTF_8)
+            Os.chmod(cfg.absolutePath, 384) // 0600
+        }
+    }
+
+    fun readIdentityMaterials(): List<Pair<String, Pair<String, String>>> {
+        val out = mutableListOf<Pair<String, Pair<String, String>>>()
+        val seenPriv = HashSet<String>()
+        val candidates = listOf(
+            Triple("codespaces.auto", ghAutoPrivateKeyFile, ghAutoPublicKeyFile),
+            Triple("id_ed25519", privateKeyFile, publicKeyFile)
+        )
+        for ((name, privFile, pubFile) in candidates) {
+            if (!privFile.exists()) continue
+            val priv = runCatching { privFile.readText(Charsets.UTF_8) }.getOrDefault("")
+            if (!priv.contains("BEGIN OPENSSH PRIVATE KEY")) continue
+            if (!seenPriv.add(priv.trim())) continue
+            val pub = if (pubFile.exists()) runCatching { pubFile.readText(Charsets.UTF_8).trim() }.getOrDefault("") else ""
+            out.add(name to (priv to pub))
+        }
+        return out
+    }
 
     fun writeGhHostsYml(token: String, username: String) {
         ghConfigDir.mkdirs()
@@ -133,8 +207,9 @@ class BootstrapManager(context: Context) {
             }
 
             onProgress(BootstrapProgress(0.28f, "Generating Ed25519 SSH identity", "Creating ~/.ssh/id_ed25519..."))
-            if (forceReinstall || !hasValidPrivateKey(privateKeyFile) || !publicKeyFile.exists() || !hasValidPrivateKey(ghAutoPrivateKeyFile)) {
+            if (forceReinstall || !ensureSshKeysHealthy()) {
                 generateEd25519Keypair()
+                ensureSshKeysHealthy()
             }
 
             if (forceReinstall || !ghBinary.exists() || !ghBinary.canExecute() || ghBinary.length() < 1_000_000L) {

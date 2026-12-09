@@ -102,6 +102,14 @@ class GhStdioJschProxy(
     }
 }
 
+data class SshConfigResolution(
+    val user: String,
+    val isExplicitUser: Boolean,
+    val identityFile: String?,
+    val rawOutput: String,
+    val errorMessage: String? = null
+)
+
 class InternalTunnelManager(
     private val bootstrapManager: BootstrapManager
 ) {
@@ -109,15 +117,17 @@ class InternalTunnelManager(
 
     fun ensureProxyPort(): Int = proxyServer.ensureStarted()
 
+    fun restartProxy(): Int = proxyServer.restart()
+
     fun shutdownProxy() {
         proxyServer.stop()
     }
 
-    suspend fun resolveRemoteUser(
+    suspend fun resolveSshConfig(
         codespaceName: String,
         token: String,
-        timeoutMs: Long = 7_000L
-    ): String = withContext(Dispatchers.IO) {
+        timeoutMs: Long = 10_000L
+    ): SshConfigResolution = withContext(Dispatchers.IO) {
         val proxyPort = ensureProxyPort()
         val env = bootstrapManager.buildGhEnvironment(token, proxyPort)
         var proc: Process? = null
@@ -161,16 +171,45 @@ class InternalTunnelManager(
             if (!finished) {
                 runCatching { activeProc.destroyForcibly() }
                 runCatching { activeProc.inputStream?.close() }
-                return@withContext "codespace"
+                return@withContext SshConfigResolution(
+                    user = "codespace",
+                    isExplicitUser = false,
+                    identityFile = null,
+                    rawOutput = output.toString().trim(),
+                    errorMessage = "gh codespace ssh --config timed out after ${timeoutMs / 1000L}s"
+                )
             }
             runCatching { readerThread.join(400) }
-            val regex = Regex("""^\s*User\s+(\S+)""", RegexOption.MULTILINE)
-            regex.find(output.toString())?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() } ?: "codespace"
-        } catch (_: Exception) {
+            val text = output.toString()
+            val userRegex = Regex("""^\s*User\s+(\S+)""", RegexOption.MULTILINE)
+            val idRegex = Regex("""^\s*IdentityFile\s+(.+)$""", RegexOption.MULTILINE)
+            val parsedUser = userRegex.find(text)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() }
+            val parsedIdentity = idRegex.find(text)?.groupValues?.getOrNull(1)?.trim()?.removeSurrounding("\"")?.takeIf { it.isNotBlank() }
+            val exitCode = runCatching { activeProc.exitValue() }.getOrDefault(-1)
+            SshConfigResolution(
+                user = parsedUser ?: "codespace",
+                isExplicitUser = parsedUser != null,
+                identityFile = parsedIdentity,
+                rawOutput = text.trim(),
+                errorMessage = if (exitCode != 0 && parsedUser == null) "gh --config exit $exitCode: ${text.trim().take(200)}" else null
+            )
+        } catch (e: Exception) {
             runCatching { proc?.destroyForcibly() }
-            "codespace"
+            SshConfigResolution(
+                user = "codespace",
+                isExplicitUser = false,
+                identityFile = null,
+                rawOutput = "",
+                errorMessage = e.message ?: "gh --config failed"
+            )
         }
     }
+
+    suspend fun resolveRemoteUser(
+        codespaceName: String,
+        token: String,
+        timeoutMs: Long = 10_000L
+    ): String = resolveSshConfig(codespaceName, token, timeoutMs).user
 
     fun createStdioProxy(
         codespaceName: String,

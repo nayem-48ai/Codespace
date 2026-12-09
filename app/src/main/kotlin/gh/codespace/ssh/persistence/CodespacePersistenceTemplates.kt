@@ -22,7 +22,7 @@ object CodespacePersistenceTemplates {
         existingDevcontainerJson: String?,
         isPrivateRepo: Boolean
     ): List<RepoTemplateFile> {
-        return listOf(
+        val files = listOf(
             RepoTemplateFile(
                 path = ".devcontainer/Dockerfile",
                 content = DOCKERFILE
@@ -68,6 +68,10 @@ object CodespacePersistenceTemplates {
                 content = buildPersistReadme(isPrivateRepo)
             )
         )
+        files.forEach { file ->
+            require(file.content.isNotBlank()) { "Persistence template ${file.path} must not be blank" }
+        }
+        return files
     }
 
     internal fun mergeDevcontainerJson(existingJson: String?): String {
@@ -147,6 +151,10 @@ RUN apt-get update && \
       nodejs \
       npm && \
     mkdir -p /var/run/sshd && \
+    if [ -f /etc/ssh/sshd_config ]; then \
+      grep -q '^PubkeyAuthentication' /etc/ssh/sshd_config || echo 'PubkeyAuthentication yes' >> /etc/ssh/sshd_config; \
+      grep -q '^AuthorizedKeysFile' /etc/ssh/sshd_config || echo 'AuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2' >> /etc/ssh/sshd_config; \
+    fi && \
     rm -rf /var/lib/apt/lists/*
 """
 
@@ -165,18 +173,50 @@ SCRIPT_DIR="$(cd "$(dirname "${'$'}{BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${'$'}SCRIPT_DIR/.." && pwd)"
 PERSIST_SSH="${'$'}REPO_ROOT/.persist/home/.ssh"
 
+# Ensure OpenSSH StrictModes never rejects ~/.ssh/authorized_keys due to group-writable HOME
+chmod go-w "${'$'}HOME" 2>/dev/null || true
 mkdir -p "${'$'}HOME/.ssh"
 chmod 700 "${'$'}HOME/.ssh" 2>/dev/null || true
+touch "${'$'}HOME/.ssh/authorized_keys"
+
+append_key_line() {
+  local line="${'$'}1"
+  [ -n "${'$'}line" ] || return 0
+  case "${'$'}line" in
+    ssh-ed25519*|ssh-rsa*|ecdsa-sha2-*)
+      grep -Fqx "${'$'}line" "${'$'}HOME/.ssh/authorized_keys" 2>/dev/null || printf '%s\n' "${'$'}line" >> "${'$'}HOME/.ssh/authorized_keys"
+      ;;
+  esac
+}
 
 if [ -f "${'$'}PERSIST_SSH/authorized_keys" ] && [ -s "${'$'}PERSIST_SSH/authorized_keys" ]; then
-  touch "${'$'}HOME/.ssh/authorized_keys"
   while IFS= read -r keyline || [ -n "${'$'}keyline" ]; do
-    [ -n "${'$'}keyline" ] || continue
-    grep -Fqx "${'$'}keyline" "${'$'}HOME/.ssh/authorized_keys" 2>/dev/null || printf '%s\n' "${'$'}keyline" >> "${'$'}HOME/.ssh/authorized_keys"
+    append_key_line "${'$'}keyline"
   done < "${'$'}PERSIST_SSH/authorized_keys"
 fi
 
-[ -f "${'$'}HOME/.ssh/authorized_keys" ] && chmod 600 "${'$'}HOME/.ssh/authorized_keys" 2>/dev/null || true
+for pubfile in "${'$'}PERSIST_SSH"/*.pub; do
+  [ -f "${'$'}pubfile" ] || continue
+  while IFS= read -r keyline || [ -n "${'$'}keyline" ]; do
+    append_key_line "${'$'}keyline"
+  done < "${'$'}pubfile"
+done
+
+# Sync registered GitHub SSH public keys into authorized_keys (bounded timeout, non-blocking)
+if command -v curl >/dev/null 2>&1 && [ -n "${'$'}{GITHUB_TOKEN:-}" ]; then
+  GH_KEYS_JSON="$(curl -fsSL --max-time 4 -H "Authorization: Bearer ${'$'}GITHUB_TOKEN" -H "Accept: application/vnd.github+json" https://api.github.com/user/keys 2>/dev/null || true)"
+  if [ -n "${'$'}GH_KEYS_JSON" ] && command -v python3 >/dev/null 2>&1; then
+    while IFS= read -r keyline; do
+      append_key_line "${'$'}keyline"
+    done < <(printf '%s' "${'$'}GH_KEYS_JSON" | python3 -c "import sys,json; data=json.load(sys.stdin); print('\n'.join(k.get('key','') for k in data if isinstance(k,dict)))" 2>/dev/null || true)
+  fi
+elif command -v curl >/dev/null 2>&1 && [ -n "${'$'}{GITHUB_USER:-}" ]; then
+  while IFS= read -r keyline; do
+    append_key_line "${'$'}keyline"
+  done < <(curl -fsSL --max-time 4 "https://github.com/${'$'}GITHUB_USER.keys" 2>/dev/null || true)
+fi
+
+chmod 600 "${'$'}HOME/.ssh/authorized_keys" 2>/dev/null || true
 
 if command -v sshd >/dev/null 2>&1 || [ -x /usr/sbin/sshd ]; then
   if ! pgrep -x sshd >/dev/null 2>&1; then
@@ -737,6 +777,7 @@ for rc_file in "${'$'}HOME/.bashrc" "${'$'}HOME/.profile"; do
 done
 
 if [ -d "${'$'}HOME/.ssh" ]; then
+  chmod go-w "${'$'}HOME" 2>/dev/null || true
   chmod 700 "${'$'}HOME/.ssh" 2>/dev/null || true
   for f in "${'$'}HOME/.ssh"/*; do
     [ -f "${'$'}f" ] || continue
@@ -745,6 +786,7 @@ if [ -d "${'$'}HOME/.ssh" ]; then
       *) chmod 600 "${'$'}f" 2>/dev/null || true ;;
     esac
   done
+  bash "${'$'}SCRIPT_DIR/setup-ssh.sh" >/dev/null 2>&1 || true
 fi
 
 for authfile in \

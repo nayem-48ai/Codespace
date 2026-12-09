@@ -86,6 +86,14 @@ object OpenSshEd25519KeyGenerator {
         )
     }
 
+    fun extractPublicKeyBlob(openSshPublicKeyLine: String): ByteArray? {
+        val parts = openSshPublicKeyLine.trim().split(Regex("\\s+"))
+        if (parts.size < 2) return null
+        return runCatching {
+            java.util.Base64.getDecoder().decode(parts[1])
+        }.getOrNull()
+    }
+
     private fun writeSshString(out: DataOutputStream, bytes: ByteArray) {
         out.writeInt(bytes.size)
         out.write(bytes)

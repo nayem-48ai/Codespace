@@ -26,17 +26,31 @@ class BootstrapCryptoTest {
 
         val jsch = JSch()
         val privBytes = generated.privateKeyOpenSshPem.toByteArray(Charsets.UTF_8)
-        val kp = KeyPair.load(jsch, privBytes, null)
+        val pubBlob = OpenSshEd25519KeyGenerator.extractPublicKeyBlob(generated.publicKeyOpenSshLine)
+        assertNotNull(pubBlob)
+
+        val kp = KeyPair.load(jsch, privBytes, pubBlob)
         assertNotNull(kp)
         assertEquals("ssh-ed25519", kp.keyTypeString)
+        assertArrayEquals(pubBlob, kp.publicKeyBlob)
 
-        val sig = kp.getSignature("hello-codespace".toByteArray(Charsets.UTF_8))
+        val payload = "hello-codespace".toByteArray(Charsets.UTF_8)
+        val sig = kp.getSignature(payload)
         assertNotNull(sig)
         assertTrue(sig.isNotEmpty())
+
+        // Verify raw 32-byte Ed25519 public key inside pubBlob verifies the JSch signature
+        val pubVerifier = com.jcraft.jsch.bc.SignatureEd25519()
+        pubVerifier.init()
+        // OpenSSH blob format: uint32 len("ssh-ed25519") + "ssh-ed25519" + uint32 32 + pub32
+        val pubKeyRaw = pubBlob!!.copyOfRange(pubBlob.size - 32, pubBlob.size)
+        pubVerifier.setPubKey(pubKeyRaw)
+        pubVerifier.update(payload)
+        assertTrue(pubVerifier.verify(sig))
         kp.dispose()
 
-        // Also test addIdentity path used by SshBridgeManager
-        jsch.addIdentity("codespaces.auto", privBytes, null, null)
+        // Test dual private + public addIdentity path used by SshBridgeManager
+        jsch.addIdentity("codespaces.auto", privBytes, pubBlob, null)
         assertEquals(1, jsch.identityNames.size)
     }
 

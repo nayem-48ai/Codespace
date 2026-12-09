@@ -40,6 +40,7 @@ import gh.codespace.ssh.persistence.CodespacePersistenceTemplates
 import gh.codespace.ssh.ssh.CodespaceKeepAliveService
 import gh.codespace.ssh.ssh.InternalTunnelManager
 import gh.codespace.ssh.ssh.SshBridgeManager
+import gh.codespace.ssh.ssh.SshIdentityMaterial
 import gh.codespace.ssh.ssh.TerminalEmulator
 import gh.codespace.ssh.ssh.TerminalSnapshot
 import kotlinx.coroutines.Dispatchers
@@ -526,8 +527,33 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 is ApiResult.Success -> {
                     val list = res.data.sortedByDescending { it.state == CodespaceState.AVAILABLE }
-                    // Update cached metadata in active sessions
+                    val validNames = list.mapTo(HashSet()) { it.name }
+                    // Update cached metadata in active sessions and prune dead deleted sessions
                     list.forEach { cs -> sessions[cs.name]?.codespace = cs }
+                    val staleNames = sessions.entries
+                        .filter { (name, s) -> name !in validNames && !s.isConnecting }
+                        .map { it.key }
+                    if (staleNames.isNotEmpty()) {
+                        staleNames.forEach { staleName ->
+                            val removed = sessions.remove(staleName)
+                            synchronized(sessionOrder) { sessionOrder.remove(staleName) }
+                            removed?.let { s ->
+                                viewModelScope.launch { s.sshBridge.disconnect() }
+                            }
+                            if (store.getLastActiveCodespace() == staleName) {
+                                store.saveLastActiveCodespace("")
+                            }
+                        }
+                        if (_uiState.value.activeSessionName in staleNames) {
+                            val nextActive = synchronized(sessionOrder) { sessionOrder.lastOrNull() }
+                            if (nextActive != null) {
+                                switchActiveSession(nextActive)
+                            } else {
+                                _terminalSnapshot.value = emptySnapshot
+                                _uiState.update { it.copy(activeSessionName = null, remoteEntries = emptyList()) }
+                            }
+                        }
+                    }
                     publishSessionTabs()
                     _uiState.update {
                         it.copy(
@@ -538,6 +564,49 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }
         }
+    }
+
+    private fun handleMissingCodespace(
+        codespaceName: String,
+        bannerMessage: String = "Codespace no longer exists; list refreshed"
+    ) {
+        val removed = sessions.remove(codespaceName)
+        removed?.connectJob?.cancel()
+        removed?.connectJob = null
+        synchronized(sessionOrder) { sessionOrder.remove(codespaceName) }
+        if (removed != null) {
+            viewModelScope.launch { removed.sshBridge.disconnect() }
+        }
+        if (store.getLastActiveCodespace() == codespaceName) {
+            store.saveLastActiveCodespace("")
+        }
+        val wasActive = _uiState.value.activeSessionName == codespaceName
+        if (wasActive) {
+            val nextActive = synchronized(sessionOrder) { sessionOrder.lastOrNull() }
+            if (nextActive != null) {
+                switchActiveSession(nextActive)
+            } else {
+                _terminalSnapshot.value = emptySnapshot
+                _uiState.update {
+                    it.copy(
+                        activeSessionName = null,
+                        remoteEntries = emptyList()
+                    )
+                }
+            }
+        }
+        _uiState.update { state ->
+            state.copy(
+                isCreatingCodespace = false,
+                persistStatusMessage = "",
+                codespaces = state.codespaces.filterNot { it.name == codespaceName },
+                statusBanner = null,
+                errorBanner = bannerMessage
+            )
+        }
+        appendDiag("[404] $codespaceName no longer exists on GitHub — cleared session and refreshed list.")
+        publishSessionTabs()
+        refreshCodespaces()
     }
 
     fun loadRepositoriesForCreation() {
@@ -596,12 +665,23 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 is ApiResult.Success -> {
                     val summary = res.data
                     val visNote = if (summary.isPrivate) "Private repo" else "Public repo (AES-256 secret guard active)"
-                    appendDiag("Injected persistence (${summary.filesUpdated} files) into ${summary.repoFullName}@${summary.branch} [$visNote]")
+                    val commitTag = summary.commitSha?.take(7)?.let { " @ $it" }.orEmpty()
+                    val detailLog = if (summary.filesUpdated > 0) {
+                        "Injected ${summary.filesUpdated}/${summary.totalFiles} persistence files into ${summary.repoFullName}@${summary.branch}$commitTag [$visNote]: ${summary.writtenPaths.joinToString(", ")}"
+                    } else {
+                        "Verified ${summary.totalFiles} persistence files up to date on ${summary.repoFullName}@${summary.branch}$commitTag [$visNote]: ${summary.verifiedPaths.joinToString(", ")}"
+                    }
+                    val userSummary = if (summary.filesUpdated > 0) {
+                        "Injected ${summary.filesUpdated}/${summary.totalFiles} files into ${summary.repoFullName}"
+                    } else {
+                        "Verified ${summary.totalFiles} persistence files on ${summary.repoFullName}"
+                    }
+                    appendDiag(detailLog)
                     _uiState.update {
                         it.copy(
                             isPersistSyncing = false,
-                            persistStatusMessage = "Ready on ${summary.repoFullName} ($visNote)",
-                            statusBanner = "Injected .devcontainer & .persist into ${summary.repoFullName}"
+                            persistStatusMessage = "$userSummary ($visNote)",
+                            statusBanner = "$userSummary ($visNote)"
                         )
                     }
                 }
@@ -660,8 +740,17 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
 
             if (autoInjectPersist) {
                 _uiState.update { it.copy(persistStatusMessage = "Injecting .devcontainer & .persist...") }
-                when (
-                    val inj = GitHubCodespacesClient.injectPersistenceIntoRepo(
+                var inj = GitHubCodespacesClient.injectPersistenceIntoRepo(
+                    token = token,
+                    repoFullName = repoFullName,
+                    targetBranch = branch,
+                    onStep = { step ->
+                        _uiState.update { it.copy(persistStatusMessage = step) }
+                    }
+                )
+                if (inj is ApiResult.Error) {
+                    delay(1_200L)
+                    inj = GitHubCodespacesClient.injectPersistenceIntoRepo(
                         token = token,
                         repoFullName = repoFullName,
                         targetBranch = branch,
@@ -669,13 +758,28 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                             _uiState.update { it.copy(persistStatusMessage = step) }
                         }
                     )
-                ) {
+                }
+                when (inj) {
                     is ApiResult.Error -> {
-                        appendDiag("Persistence pre-inject skipped for $repoFullName: ${inj.message}")
+                        val errMsg = "Persistence injection failed for $repoFullName: ${inj.message}"
+                        appendDiag(errMsg)
+                        _uiState.update {
+                            it.copy(
+                                isCreatingCodespace = false,
+                                persistStatusMessage = "",
+                                errorBanner = errMsg
+                            )
+                        }
+                        return@launch
                     }
                     is ApiResult.Success -> {
                         val s = inj.data
-                        appendDiag("Auto-injected ${s.filesUpdated} persistence files into ${s.repoFullName}@${s.branch}")
+                        val commitTag = s.commitSha?.take(7)?.let { " [commit $it]" }.orEmpty()
+                        if (s.filesUpdated > 0) {
+                            appendDiag("Auto-injected ${s.filesUpdated}/${s.totalFiles} persistence files into ${s.repoFullName}@${s.branch}$commitTag: ${s.writtenPaths.joinToString(", ")}")
+                        } else {
+                            appendDiag("Verified ${s.totalFiles} persistence files already present on ${s.repoFullName}@${s.branch}$commitTag: ${s.verifiedPaths.joinToString(", ")}")
+                        }
                     }
                 }
             }
@@ -758,7 +862,10 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         if (token.isBlank()) return
         viewModelScope.launch {
             when (val res = GitHubCodespacesClient.startCodespace(token, codespaceName)) {
-                is ApiResult.Error -> _uiState.update { it.copy(errorBanner = res.message) }
+                is ApiResult.Error -> {
+                    if (res.isNotFound) handleMissingCodespace(codespaceName)
+                    else _uiState.update { it.copy(errorBanner = res.message) }
+                }
                 is ApiResult.Success -> {
                     _uiState.update { it.copy(statusBanner = "Starting ${res.data.displayName}...") }
                     refreshCodespaces()
@@ -773,7 +880,10 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         disconnectSession(codespaceName)
         viewModelScope.launch {
             when (val res = GitHubCodespacesClient.stopCodespace(token, codespaceName)) {
-                is ApiResult.Error -> _uiState.update { it.copy(errorBanner = res.message) }
+                is ApiResult.Error -> {
+                    if (res.isNotFound) handleMissingCodespace(codespaceName)
+                    else _uiState.update { it.copy(errorBanner = res.message) }
+                }
                 is ApiResult.Success -> {
                     _uiState.update { it.copy(statusBanner = "Stopping ${res.data.displayName}...") }
                     refreshCodespaces()
@@ -793,7 +903,11 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
             }
             when (val res = GitHubCodespacesClient.deleteCodespace(token, codespaceName)) {
                 is ApiResult.Error -> {
-                    _uiState.update { it.copy(errorBanner = "Delete failed: ${res.message}") }
+                    if (res.isNotFound) {
+                        handleMissingCodespace(codespaceName, "Codespace was already deleted; list refreshed")
+                    } else {
+                        _uiState.update { it.copy(errorBanner = "Delete failed: ${res.message}") }
+                    }
                 }
                 is ApiResult.Success -> {
                     _uiState.update { state ->
@@ -888,6 +1002,9 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 // Always close any half-open/stale tunnel before starting a fresh handshake
                 session.sshBridge.disconnect()
 
+                // Ensure local Ed25519 keys & permissions are healthy and stale known_hosts cleared
+                bootstrapManager.ensureSshKeysHealthy()
+
                 // Register SSH public key early (bounded so a slow GitHub API never stalls tunneling)
                 val pubKey = bootstrapManager.readPublicKey()
                 if (pubKey.isNotBlank()) {
@@ -907,7 +1024,14 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                         GitHubCodespacesClient.getCodespace(token, codespace.name)
                     }) {
                         is ApiResult.Success -> getRes.data
-                        else -> codespace
+                        is ApiResult.Error -> {
+                            if (getRes.isNotFound) {
+                                handleMissingCodespace(codespace.name)
+                                return@launch
+                            }
+                            codespace
+                        }
+                        null -> codespace
                     }
                 }
                 session.codespace = current
@@ -922,6 +1046,10 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                                 session.codespace = current
                             }
                             is ApiResult.Error -> {
+                                if (wake.isNotFound) {
+                                    handleMissingCodespace(codespace.name)
+                                    return@launch
+                                }
                                 appendDiag("Start notice for ${codespace.name}: ${wake.message}")
                             }
                         }
@@ -944,7 +1072,11 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                             if (elapsedMs - lastStartTriggerMs > 12_000L) {
                                 lastStartTriggerMs = elapsedMs
                                 updateSessionStatus(session, "Starting Codespace... (${elapsedSec}s)")
-                                GitHubCodespacesClient.startCodespace(token, codespace.name)
+                                val startRes = GitHubCodespacesClient.startCodespace(token, codespace.name)
+                                if (startRes is ApiResult.Error && startRes.isNotFound) {
+                                    handleMissingCodespace(codespace.name)
+                                    return@launch
+                                }
                             }
                         } else {
                             val apiDetail = current.rawState.takeIf { it.isNotBlank() } ?: current.state.label
@@ -986,9 +1118,16 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                             if (previousState != current.state) {
                                 publishSessionTabs()
                             }
+                        } else if (poll is ApiResult.Error && poll.isNotFound) {
+                            handleMissingCodespace(codespace.name)
+                            return@launch
                         }
                         if (stoppingLoops > 18) {
-                            GitHubCodespacesClient.startCodespace(token, codespace.name)
+                            val retryStart = GitHubCodespacesClient.startCodespace(token, codespace.name)
+                            if (retryStart is ApiResult.Error && retryStart.isNotFound) {
+                                handleMissingCodespace(codespace.name)
+                                return@launch
+                            }
                             stoppingLoops = 0
                         }
                     }
@@ -1013,6 +1152,18 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                             val errDetail = lastConnectError?.message ?: "SSH tunnel failed"
                             appendDiag("[${current.repoShortName}] Attempt $attempt/$maxTunnelAttempts failed: $errDetail")
                             session.sshBridge.disconnect()
+                            if (errDetail.contains("127.0.0.1", ignoreCase = true) ||
+                                errDetail.contains("proxy", ignoreCase = true)
+                            ) {
+                                tunnelManager.restartProxy()
+                            }
+                            if (errDetail.contains("Auth fail", ignoreCase = true) ||
+                                errDetail.contains("USERAUTH fail", ignoreCase = true) ||
+                                errDetail.contains("not found", ignoreCase = true)
+                            ) {
+                                // Auth / missing errors were already probed across candidate users; don't spin useless retries
+                                break
+                            }
                             if (attempt < maxTunnelAttempts) {
                                 updateSessionStatus(session, "Attempt $attempt failed, retrying... ($errDetail)")
                                 delay(2_000L)
@@ -1080,41 +1231,112 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         token: String
     ): Result<String> {
         session.sshBridge.disconnect()
+        bootstrapManager.ensureSshKeysHealthy()
+
         if (!session.hasResolvedUser) {
-            updateSessionStatus(session, "Resolving remote user...")
-            val user = withTimeoutOrNull(8_000L) {
-                tunnelManager.resolveRemoteUser(codespace.name, token, timeoutMs = 6_500L)
-            } ?: "codespace"
-            session.remoteUsername = user
-            session.hasResolvedUser = true
-            session.remoteHomePath = if (user == "root") "/root" else "/home/$user"
-            session.remoteWorkspacePath = "/workspaces/${codespace.repoShortName}"
-            session.currentRemotePath = session.remoteWorkspacePath
-            appendDiag("SSH probe user for ${codespace.name}: $user")
+            updateSessionStatus(session, "Resolving remote user & SSH config...")
+            val cfg = withTimeoutOrNull(12_000L) {
+                tunnelManager.resolveSshConfig(codespace.name, token, timeoutMs = 10_000L)
+            }
+            if (cfg != null) {
+                session.remoteUsername = cfg.user
+                session.hasResolvedUser = cfg.isExplicitUser
+                if (cfg.errorMessage != null) {
+                    appendDiag("SSH --config notice (${codespace.name}): ${cfg.errorMessage}")
+                }
+                appendDiag("SSH probe user for ${codespace.name}: ${cfg.user} (explicit=${cfg.isExplicitUser})")
+            } else {
+                session.remoteUsername = "codespace"
+                session.hasResolvedUser = false
+                appendDiag("SSH --config timed out for ${codespace.name}; will probe candidate users")
+            }
         }
 
-        val proxy = tunnelManager.createStdioProxy(codespace.name, token) { errLine ->
-            appendDiag("[${codespace.repoShortName}] $errLine")
+        val identities = bootstrapManager.readIdentityMaterials().map { (name, pair) ->
+            SshIdentityMaterial(name = name, privateKeyPem = pair.first, publicKeyLine = pair.second)
         }
-        val result = withTimeoutOrNull(26_000L) {
-            session.sshBridge.connectViaGhStdio(
-                username = session.remoteUsername,
-                codespaceName = codespace.name,
-                privateKeyPem = bootstrapManager.readPrivateKey(),
-                stdioProxy = proxy,
-                timeoutMs = 24_000L,
-                onStage = { stage ->
-                    updateSessionStatus(session, stage)
-                }
-            )
+        val fallbackKey = bootstrapManager.readPrivateKey()
+        if (identities.isEmpty() && fallbackKey.isBlank()) {
+            return Result.failure(IllegalStateException("Local Ed25519 SSH key missing. Re-run setup from Account sheet."))
         }
-        return if (result != null) {
-            result
+
+        val candidateUsers = if (session.hasResolvedUser) {
+            listOf(session.remoteUsername, "codespace", "vscode").distinct()
         } else {
-            proxy.close()
-            session.sshBridge.disconnect()
-            Result.failure(IllegalStateException("SSH tunnel timed out after 26s"))
+            listOf("codespace", "vscode", "node", "root")
         }
+
+        var lastFailure: Throwable? = null
+        val triedUsers = mutableListOf<String>()
+
+        for ((idx, candidateUser) in candidateUsers.withIndex()) {
+            triedUsers.add(candidateUser)
+            session.remoteUsername = candidateUser
+            session.remoteHomePath = if (candidateUser == "root") "/root" else "/home/$candidateUser"
+            session.remoteWorkspacePath = "/workspaces/${codespace.repoShortName}"
+            session.currentRemotePath = session.remoteWorkspacePath
+
+            if (idx > 0) {
+                updateSessionStatus(session, "Retrying SSH auth as $candidateUser...")
+                appendDiag("Falling back SSH auth user to '$candidateUser' for ${codespace.name}")
+            }
+
+            val proxy = tunnelManager.createStdioProxy(codespace.name, token) { errLine ->
+                appendDiag("[${codespace.repoShortName}] $errLine")
+            }
+            val result = withTimeoutOrNull(26_000L) {
+                session.sshBridge.connectViaGhStdio(
+                    username = candidateUser,
+                    codespaceName = codespace.name,
+                    privateKeyPem = fallbackKey,
+                    stdioProxy = proxy,
+                    identities = identities,
+                    timeoutMs = 24_000L,
+                    onStage = { stage ->
+                        updateSessionStatus(session, stage)
+                    }
+                )
+            }
+            if (result == null) {
+                proxy.close()
+                session.sshBridge.disconnect()
+                return Result.failure(IllegalStateException("SSH tunnel timed out after 26s"))
+            }
+            if (result.isSuccess) {
+                session.hasResolvedUser = true
+                return result
+            }
+
+            val err = result.exceptionOrNull()
+            lastFailure = err
+            val msg = err?.message.orEmpty()
+            val isAuthFail = msg.contains("Auth fail", ignoreCase = true) ||
+                msg.contains("USERAUTH fail", ignoreCase = true)
+            if (!isAuthFail) {
+                return Result.failure(err ?: IllegalStateException("SSH tunnel failed"))
+            }
+
+            // Re-ensure public key is uploaded to GitHub before trying next candidate user
+            if (idx == 0) {
+                val pub = bootstrapManager.readPublicKey()
+                if (pub.isNotBlank()) {
+                    withTimeoutOrNull(6_000L) {
+                        GitHubCodespacesClient.ensurePublicKeyRegistered(
+                            token = token,
+                            publicKeyLine = pub,
+                            title = "Codespace Android (${android.os.Build.MODEL})"
+                        )
+                    }
+                }
+            }
+        }
+
+        val rawErr = lastFailure?.message ?: "Auth fail for methods 'publickey,password'"
+        return Result.failure(
+            IllegalStateException(
+                "SSH publickey auth rejected for ${triedUsers.joinToString("/")} ($rawErr). Verify SSH key permissions or tap Restart so .devcontainer/setup-ssh.sh refreshes ~/.ssh/authorized_keys."
+            )
+        )
     }
 
     fun retryConnectActive(codespaceName: String? = _uiState.value.activeSessionName) {
@@ -1175,10 +1397,18 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
             try {
                 activeSession.sshBridge.disconnect()
                 val latestRes = GitHubCodespacesClient.getCodespace(token, cs.name)
+                if (latestRes is ApiResult.Error && latestRes.isNotFound) {
+                    handleMissingCodespace(cs.name)
+                    return@launch
+                }
                 var latest = (latestRes as? ApiResult.Success)?.data ?: cs
                 if (latest.state != CodespaceState.SHUTDOWN) {
                     updateSessionStatus(activeSession, "Stopping container before restart...")
-                    GitHubCodespacesClient.stopCodespace(token, cs.name)
+                    val stopRes = GitHubCodespacesClient.stopCodespace(token, cs.name)
+                    if (stopRes is ApiResult.Error && stopRes.isNotFound) {
+                        handleMissingCodespace(cs.name)
+                        return@launch
+                    }
                     repeat(30) {
                         if (!isActive) return@launch
                         delay(2_000L)
@@ -1189,6 +1419,9 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                             if (latest.state == CodespaceState.SHUTDOWN) {
                                 return@repeat
                             }
+                        } else if (poll is ApiResult.Error && poll.isNotFound) {
+                            handleMissingCodespace(cs.name)
+                            return@launch
                         }
                     }
                     refreshCodespaces()
@@ -1198,6 +1431,9 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 if (startRes is ApiResult.Success) {
                     latest = startRes.data
                     activeSession.codespace = latest
+                } else if (startRes is ApiResult.Error && startRes.isNotFound) {
+                    handleMissingCodespace(cs.name)
+                    return@launch
                 }
                 refreshCodespaces()
                 delay(1_500L)
@@ -1236,14 +1472,17 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
 
             when (val del = GitHubCodespacesClient.deleteCodespace(token, cs.name)) {
                 is ApiResult.Error -> {
-                    session?.let {
-                        it.isConnecting = false
-                        updateSessionStatus(it, "Delete failed")
+                    if (!del.isNotFound) {
+                        session?.let {
+                            it.isConnecting = false
+                            updateSessionStatus(it, "Delete failed")
+                        }
+                        _uiState.update {
+                            it.copy(isCreatingCodespace = false, errorBanner = "Failed to delete Codespace: ${del.message}")
+                        }
+                        return@launch
                     }
-                    _uiState.update {
-                        it.copy(isCreatingCodespace = false, errorBanner = "Failed to delete Codespace: ${del.message}")
-                    }
-                    return@launch
+                    // 404 means the stale container is already gone; proceed cleanly to create a fresh one
                 }
                 is ApiResult.Success -> Unit
             }
@@ -1252,11 +1491,28 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
             synchronized(sessionOrder) { sessionOrder.remove(cs.name) }
             publishSessionTabs()
 
-            GitHubCodespacesClient.injectPersistenceIntoRepo(
+            val injRes = GitHubCodespacesClient.injectPersistenceIntoRepo(
                 token = token,
                 repoFullName = cs.repoFullName,
-                targetBranch = cs.branch.takeIf { it.isNotBlank() }
+                targetBranch = cs.branch.takeIf { it.isNotBlank() },
+                onStep = { step ->
+                    _uiState.update { it.copy(persistStatusMessage = step) }
+                }
             )
+            when (injRes) {
+                is ApiResult.Error -> {
+                    appendDiag("Recreate persistence inject notice for ${cs.repoFullName}: ${injRes.message}")
+                }
+                is ApiResult.Success -> {
+                    val s = injRes.data
+                    val commitTag = s.commitSha?.take(7)?.let { " [commit $it]" }.orEmpty()
+                    if (s.filesUpdated > 0) {
+                        appendDiag("Recreate injected ${s.filesUpdated}/${s.totalFiles} persistence files into ${s.repoFullName}@${s.branch}$commitTag: ${s.writtenPaths.joinToString(", ")}")
+                    } else {
+                        appendDiag("Recreate verified ${s.totalFiles} persistence files on ${s.repoFullName}@${s.branch}$commitTag")
+                    }
+                }
+            }
 
             when (val createdRes = GitHubCodespacesClient.createCodespace(token, cs.repoFullName, cs.branch.takeIf { it.isNotBlank() })) {
                 is ApiResult.Error -> {
@@ -1351,16 +1607,17 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
             }
             val result = injectPersistenceInActiveWorkspaceSuspend(session, runStartupSync = true)
             if (result.isSuccess) {
-                appendDiag("[${session.codespace.repoShortName}] Persistence installed & armed")
-                session.emulator.feedLocalText("\r\n\u001b[32m[Persistence installed: .devcontainer + .persist armed]\u001b[0m\r\n")
+                val count = result.getOrNull() ?: CodespacePersistenceTemplates.buildTemplateFiles(null, session.codespace.repoPrivate).size
+                appendDiag("[${session.codespace.repoShortName}] Persistence installed & armed ($count files)")
+                session.emulator.feedLocalText("\r\n\u001b[32m[Persistence installed ($count files): .devcontainer + .persist armed]\u001b[0m\r\n")
                 if (_uiState.value.activeSessionName == session.codespace.name) {
                     _terminalSnapshot.value = session.emulator.snapshot()
                 }
                 _uiState.update {
                     it.copy(
                         isPersistSyncing = false,
-                        persistStatusMessage = "Installed & active",
-                        statusBanner = "Backup/restore installed in ${session.codespace.repoShortName}"
+                        persistStatusMessage = "Installed $count files & active",
+                        statusBanner = "Installed $count backup/restore files in ${session.codespace.repoShortName}"
                     )
                 }
             } else {
@@ -1379,15 +1636,26 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
     private suspend fun injectPersistenceInActiveWorkspaceSuspend(
         session: ManagedSession,
         runStartupSync: Boolean
-    ): Result<Unit> {
+    ): Result<Int> {
         val token = _uiState.value.auth.token
         val repoFull = session.codespace.repoFullName
         if (token.isNotBlank() && repoFull.contains("/")) {
-            GitHubCodespacesClient.injectPersistenceIntoRepo(
-                token = token,
-                repoFullName = repoFull,
-                targetBranch = session.codespace.branch
-            )
+            when (
+                val repoRes = GitHubCodespacesClient.injectPersistenceIntoRepo(
+                    token = token,
+                    repoFullName = repoFull,
+                    targetBranch = session.codespace.branch
+                )
+            ) {
+                is ApiResult.Success -> {
+                    val s = repoRes.data
+                    val commitTag = s.commitSha?.take(7)?.let { " @ $it" }.orEmpty()
+                    appendDiag("[${session.codespace.repoShortName}] Repo persistence verified (${s.filesUpdated}/${s.totalFiles} updated)$commitTag")
+                }
+                is ApiResult.Error -> {
+                    appendDiag("[${session.codespace.repoShortName}] Repo API persistence skipped (${repoRes.message}); syncing directly via SSH")
+                }
+            }
         }
 
         val ws = session.remoteWorkspacePath
@@ -1400,27 +1668,35 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
             existingDevcontainerJson = existingJson,
             isPrivateRepo = session.codespace.repoPrivate
         )
+        require(files.isNotEmpty()) { "Persistence template list is empty" }
+        var writtenCount = 0
         for (file in files) {
+            require(file.content.isNotBlank()) { "Persistence template ${file.path} is empty" }
             val targetPath = "$ws/${file.path}"
             val b64 = Base64.getEncoder().encodeToString(file.content.toByteArray(Charsets.UTF_8))
             val parent = shellQuote(targetPath.substringBeforeLast('/'))
             val quotedTarget = shellQuote(targetPath)
             val chmodPart = if (file.path.endsWith(".sh")) " && chmod +x $quotedTarget" else ""
-            val writeCmd = "mkdir -p $parent && printf '%s' '$b64' | base64 -d > $quotedTarget$chmodPart"
+            val writeCmd = "mkdir -p $parent && printf '%s' '$b64' | base64 -d > $quotedTarget$chmodPart && test -s $quotedTarget"
             var errLine: String? = null
             val execRes = session.sshBridge.executeCommand(writeCmd) { line, isErr ->
                 if (isErr && errLine == null) errLine = line
             }
-            if (execRes.isFailure) {
-                return Result.failure(IllegalStateException(execRes.exceptionOrNull()?.message ?: errLine ?: "Write failed"))
+            if (execRes.isFailure || execRes.getOrDefault(-1) != 0) {
+                return Result.failure(
+                    IllegalStateException(
+                        execRes.exceptionOrNull()?.message ?: errLine ?: "Write/verify failed for ${file.path}"
+                    )
+                )
             }
+            writtenCount++
         }
         if (runStartupSync) {
             provisionPersistKeyAndStartupSync(session)
         } else {
             provisionPersistKeyOnly(session)
         }
-        return Result.success(Unit)
+        return Result.success(writtenCount)
     }
 
     fun backupActiveCodespaceNow() {

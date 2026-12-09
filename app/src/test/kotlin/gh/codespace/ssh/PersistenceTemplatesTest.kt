@@ -68,6 +68,29 @@ class PersistenceTemplatesTest {
 
         val setupSshSh = files.getValue(".devcontainer/setup-ssh.sh").content
         assertTrue("Expected ssh dir chmod and sshd start", setupSshSh.contains("authorized_keys") && setupSshSh.contains("sshd"))
+        assertTrue("Expected StrictModes HOME chmod go-w", setupSshSh.contains("chmod go-w \"\$HOME\""))
+        assertTrue("Expected 0700 and 0600 permissions", setupSshSh.contains("chmod 700 \"\$HOME/.ssh\"") && setupSshSh.contains("chmod 600 \"\$HOME/.ssh/authorized_keys\""))
+        assertTrue("Expected GitHub /user/keys sync", setupSshSh.contains("/user/keys"))
+        assertTrue("Expected Dockerfile sshd_config PubkeyAuthentication", dockerfile.contains("PubkeyAuthentication yes"))
+
+        val requiredPaths = listOf(
+            ".devcontainer/devcontainer.json",
+            ".devcontainer/Dockerfile",
+            ".devcontainer/post-start.sh",
+            ".devcontainer/restore.sh",
+            ".devcontainer/backup.sh",
+            ".devcontainer/auto-backup-loop.sh",
+            ".devcontainer/shell-hook.sh",
+            ".devcontainer/setup-ssh.sh",
+            ".devcontainer/.persist-config",
+            ".persist/.gitignore",
+            ".persist/README.md"
+        )
+        assertEquals(11, files.size)
+        requiredPaths.forEach { path ->
+            val template = files[path]
+            assertTrue("Missing non-blank template $path", template != null && template.content.isNotBlank())
+        }
 
         val postStartSh = files.getValue(".devcontainer/post-start.sh").content
         assertTrue("Expected synchronous setup-ssh call", postStartSh.contains("setup-ssh.sh"))
@@ -81,6 +104,7 @@ class PersistenceTemplatesTest {
 
         val restoreSh = files.getValue(".devcontainer/restore.sh").content
         assertTrue("Expected immediate ssh setup call", restoreSh.contains("setup-ssh.sh"))
+        assertTrue("Expected StrictModes HOME chmod go-w on restore", restoreSh.contains("chmod go-w \"\$HOME\""))
         assertTrue("Expected WAL/SHM cleanup on restore", restoreSh.contains("opencode.db-wal"))
         assertTrue("Expected secret key chmod 600 enforcement", restoreSh.contains("chmod 600"))
 
@@ -92,5 +116,27 @@ class PersistenceTemplatesTest {
 
         val gitignore = files.getValue(".persist/.gitignore").content
         assertTrue(gitignore.contains(".tmp/") && gitignore.contains("raw-secrets/"))
+    }
+
+    @Test
+    fun apiErrorIsNotFoundAndPersistenceSummaryPopulatesNonZeroCounts() {
+        val notFound = gh.codespace.ssh.network.ApiResult.Error("Codespace missing", code = 404)
+        val serverErr = gh.codespace.ssh.network.ApiResult.Error("Server error", code = 500)
+        assertTrue(notFound.isNotFound)
+        assertTrue(!serverErr.isNotFound)
+
+        val summary = gh.codespace.ssh.data.PersistenceInjectSummary(
+            repoFullName = "owner/repo",
+            branch = "main",
+            isPrivate = true,
+            filesUpdated = 11,
+            totalFiles = 11,
+            writtenPaths = listOf(".devcontainer/devcontainer.json"),
+            verifiedPaths = listOf(".devcontainer/devcontainer.json"),
+            commitSha = "abc1234"
+        )
+        assertEquals(11, summary.totalFiles)
+        assertEquals(11, summary.filesUpdated)
+        assertEquals("abc1234", summary.commitSha)
     }
 }

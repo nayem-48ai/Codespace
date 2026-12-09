@@ -39,7 +39,11 @@ data class PersistenceInjectSummary(
     val repoFullName: String,
     val branch: String,
     val isPrivate: Boolean,
-    val filesUpdated: Int
+    val filesUpdated: Int,
+    val totalFiles: Int = filesUpdated,
+    val writtenPaths: List<String> = emptyList(),
+    val verifiedPaths: List<String> = emptyList(),
+    val commitSha: String? = null
 )
 
 data class CodespaceInfo(

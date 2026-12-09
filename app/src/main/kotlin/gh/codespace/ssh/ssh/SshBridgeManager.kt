@@ -6,10 +6,13 @@ import androidx.documentfile.provider.DocumentFile
 import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.ChannelSftp
 import com.jcraft.jsch.ChannelShell
+import com.jcraft.jsch.HostKey
+import com.jcraft.jsch.HostKeyRepository
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
 import com.jcraft.jsch.SftpATTRS
 import com.jcraft.jsch.SftpProgressMonitor
+import com.jcraft.jsch.UserInfo
 import gh.codespace.ssh.data.RemoteEntry
 import gh.codespace.ssh.data.SshProfile
 import kotlinx.coroutines.Dispatchers
@@ -19,12 +22,19 @@ import java.io.BufferedReader
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStream
+import java.util.Collections
 import java.util.Properties
 import java.util.Vector
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.coroutineContext
+
+data class SshIdentityMaterial(
+    val name: String,
+    val privateKeyPem: String,
+    val publicKeyLine: String = ""
+)
 
 data class ShellCloseInfo(
     val exitCode: Int,
@@ -107,13 +117,33 @@ class SshBridgeManager {
         JSch.setConfig("ssh-ed25519", "com.jcraft.jsch.bc.SignatureEd25519")
         JSch.setConfig("ssh-ed448", "com.jcraft.jsch.bc.SignatureEd448")
         JSch.setConfig("xdh", "com.jcraft.jsch.bc.XDH")
-        return JSch()
+        val jsch = JSch()
+        // Never use stale on-disk known_hosts entries for ephemeral Codespace relays
+        jsch.hostKeyRepository = object : HostKeyRepository {
+            override fun check(host: String?, key: ByteArray?): Int = HostKeyRepository.OK
+            override fun add(hostkey: HostKey?, ui: UserInfo?) {}
+            override fun remove(host: String?, type: String?) {}
+            override fun remove(host: String?, type: String?, key: ByteArray?) {}
+            override fun getKnownHostsRepositoryID(): String = "ephemeral-codespace-memory"
+            override fun getHostKey(): Array<HostKey> = emptyArray()
+            override fun getHostKey(host: String?, type: String?): Array<HostKey> = emptyArray()
+        }
+        return jsch
     }
 
     private fun configureSessionKeepAlive(newSession: Session) {
         val config = Properties().apply {
             put("StrictHostKeyChecking", "no")
             put("PreferredAuthentications", "publickey,keyboard-interactive,password")
+            put(
+                "PubkeyAcceptedAlgorithms",
+                "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256,ssh-rsa"
+            )
+            put(
+                "PubkeyAcceptedKeyTypes",
+                "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256,ssh-rsa"
+            )
+            put("MaxAuthTries", "6")
             put("TCPKeepAlive", "yes")
             put("compression.s2c", "none")
             put("compression.c2s", "none")
@@ -162,6 +192,7 @@ class SshBridgeManager {
         codespaceName: String,
         privateKeyPem: String,
         stdioProxy: GhStdioJschProxy,
+        identities: List<SshIdentityMaterial> = emptyList(),
         timeoutMs: Long = 24_000L,
         onStage: (String) -> Unit = {}
     ): Result<String> = withContext(Dispatchers.IO) {
@@ -169,13 +200,43 @@ class SshBridgeManager {
         runCatching {
             disconnectSync()
             val jsch = createConfiguredJsch()
-            if (privateKeyPem.isNotBlank()) {
-                jsch.addIdentity(
-                    "codespaces.auto",
-                    privateKeyPem.toByteArray(Charsets.UTF_8),
-                    null,
-                    null
-                )
+            val authLogTail = Collections.synchronizedList(mutableListOf<String>())
+            jsch.instanceLogger = object : com.jcraft.jsch.Logger {
+                override fun isEnabled(level: Int): Boolean = level >= com.jcraft.jsch.Logger.INFO
+                override fun log(level: Int, message: String?) {
+                    val m = message?.trim().orEmpty()
+                    if (m.isEmpty()) return
+                    if (m.contains("auth", ignoreCase = true) ||
+                        m.contains("key", ignoreCase = true) ||
+                        m.contains("disconnect", ignoreCase = true) ||
+                        level >= com.jcraft.jsch.Logger.WARN
+                    ) {
+                        synchronized(authLogTail) {
+                            if (authLogTail.size >= 16) authLogTail.removeAt(0)
+                            authLogTail.add(m)
+                        }
+                    }
+                }
+            }
+
+            val toLoad = if (identities.isNotEmpty()) {
+                identities
+            } else if (privateKeyPem.isNotBlank()) {
+                listOf(SshIdentityMaterial("codespaces.auto", privateKeyPem))
+            } else {
+                emptyList()
+            }
+
+            for (id in toLoad) {
+                if (id.privateKeyPem.isBlank()) continue
+                val privBytes = id.privateKeyPem.toByteArray(Charsets.UTF_8)
+                val pubBytes = id.publicKeyLine.trim().takeIf { it.isNotBlank() }
+                    ?.let { "$it\n".toByteArray(Charsets.UTF_8) }
+                runCatching {
+                    jsch.addIdentity(id.name, privBytes, pubBytes, null)
+                }.onFailure {
+                    jsch.addIdentity(id.name, privBytes, null, null)
+                }
             }
 
             val resolvedUser = username.trim().ifBlank { "codespace" }
@@ -241,6 +302,9 @@ class SshBridgeManager {
                 runCatching { newSession.disconnect() }
                 val stderr = stdioProxy.recentStderr()
                 val exit = stdioProxy.exitCodeOrNull()
+                val authInfo = synchronized(authLogTail) {
+                    authLogTail.takeLast(4).joinToString(" | ")
+                }
                 val detail = buildString {
                     if (timedOut.get()) {
                         append("SSH tunnel handshake timed out after ${timeoutMs / 1000L}s")
@@ -249,6 +313,7 @@ class SshBridgeManager {
                     }
                     if (exit != null) append(" [gh exit $exit]")
                     if (stderr.isNotBlank()) append(" ($stderr)")
+                    if (authInfo.isNotBlank()) append(" [ssh: $authInfo]")
                 }
                 throw IllegalStateException(detail, e)
             } finally {

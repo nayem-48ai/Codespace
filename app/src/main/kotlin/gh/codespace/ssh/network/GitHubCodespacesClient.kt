@@ -20,7 +20,9 @@ import java.util.Base64
 
 sealed class ApiResult<out T> {
     data class Success<T>(val data: T) : ApiResult<T>()
-    data class Error(val message: String, val code: Int = -1) : ApiResult<Nothing>()
+    data class Error(val message: String, val code: Int = -1) : ApiResult<Nothing>() {
+        val isNotFound: Boolean get() = code == 404
+    }
 }
 
 data class DeviceCodeResponse(
@@ -419,13 +421,18 @@ object GitHubCodespacesClient {
                 }
 
                 if (changedFiles.isEmpty()) {
-                    onStep("Persistence scripts are already up to date.")
+                    val verifiedPaths = templates.map { it.path }
+                    onStep("Verified ${verifiedPaths.size} persistence files up to date.")
                     return@withContext ApiResult.Success(
                         PersistenceInjectSummary(
                             repoFullName = repoInfo.fullName,
                             branch = branch,
                             isPrivate = repoInfo.isPrivate,
-                            filesUpdated = 0
+                            filesUpdated = 0,
+                            totalFiles = verifiedPaths.size,
+                            writtenPaths = emptyList(),
+                            verifiedPaths = verifiedPaths,
+                            commitSha = baseCommitSha
                         )
                     )
                 }
@@ -477,22 +484,36 @@ object GitHubCodespacesClient {
                 val refRes = request("PATCH", "/repos/${repoInfo.fullName}/git/refs/heads/$encodedBranch", token, patchBody)
                 if (refRes is ApiResult.Error) return@withContext refRes
 
-                onStep("Verifying commit SHA on $branch...")
-                waitForBranchCommitReady(token, repoInfo.fullName, branch, expectedSha = newCommitSha, maxAttempts = 8)
+                onStep("Verifying commit ${newCommitSha.take(7)} on $branch...")
+                val verifyRes = waitForBranchCommitReady(
+                    token = token,
+                    repoFullName = repoInfo.fullName,
+                    branch = branch,
+                    expectedSha = newCommitSha,
+                    maxAttempts = 10
+                )
+                if (verifyRes is ApiResult.Error) return@withContext verifyRes
 
+                val writtenPaths = changedFiles.map { it.path }
+                val verifiedPaths = templates.map { it.path }
                 return@withContext ApiResult.Success(
                     PersistenceInjectSummary(
                         repoFullName = repoInfo.fullName,
                         branch = branch,
                         isPrivate = repoInfo.isPrivate,
-                        filesUpdated = changedFiles.size
+                        filesUpdated = writtenPaths.size,
+                        totalFiles = verifiedPaths.size,
+                        writtenPaths = writtenPaths,
+                        verifiedPaths = verifiedPaths,
+                        commitSha = newCommitSha
                     )
                 )
             }
         }
 
         // Sequential Contents API fallback (also supports completely empty uninitialized repos)
-        var updatedCount = 0
+        val writtenPaths = mutableListOf<String>()
+        var lastCommitSha: String? = null
         for (file in templates) {
             onStep("Injecting ${file.path}...")
             val current = getRepoFileContentAndSha(token, repoInfo.fullName, branch, file.path)
@@ -513,18 +534,37 @@ object GitHubCodespacesClient {
                 )
             ) {
                 is ApiResult.Error -> return@withContext putRes
-                is ApiResult.Success -> updatedCount++
+                is ApiResult.Success -> {
+                    writtenPaths.add(file.path)
+                    if (!putRes.data.isNullOrBlank()) {
+                        lastCommitSha = putRes.data
+                    }
+                }
             }
         }
 
-        waitForBranchCommitReady(token, repoInfo.fullName, branch, maxAttempts = 6)
+        val verifyFallback = waitForBranchCommitReady(
+            token = token,
+            repoFullName = repoInfo.fullName,
+            branch = branch,
+            expectedSha = lastCommitSha,
+            maxAttempts = 8
+        )
+        if (verifyFallback is ApiResult.Error && writtenPaths.isNotEmpty()) {
+            return@withContext verifyFallback
+        }
 
+        val verifiedPaths = templates.map { it.path }
         ApiResult.Success(
             PersistenceInjectSummary(
                 repoFullName = repoInfo.fullName,
                 branch = branch,
                 isPrivate = repoInfo.isPrivate,
-                filesUpdated = updatedCount
+                filesUpdated = writtenPaths.size,
+                totalFiles = verifiedPaths.size,
+                writtenPaths = writtenPaths,
+                verifiedPaths = verifiedPaths,
+                commitSha = lastCommitSha ?: (verifyFallback as? ApiResult.Success)?.data
             )
         )
     }
@@ -618,7 +658,7 @@ object GitHubCodespacesClient {
         content: String,
         commitMessage: String,
         existingSha: String?
-    ): ApiResult<Unit> {
+    ): ApiResult<String?> {
         val encodedPath = filePath.split("/").joinToString("/") { encode(it) }
         val b64 = Base64.getEncoder().encodeToString(content.toByteArray(Charsets.UTF_8))
         val body = JSONObject()
@@ -630,7 +670,12 @@ object GitHubCodespacesClient {
         }
         return when (val res = request("PUT", "/repos/$repoFullName/contents/$encodedPath", token, body.toString())) {
             is ApiResult.Error -> res
-            is ApiResult.Success -> ApiResult.Success(Unit)
+            is ApiResult.Success -> {
+                val commitSha = runCatching {
+                    JSONObject(res.data).optJSONObject("commit")?.optString("sha", "")
+                }.getOrNull()?.takeIf { it.isNotBlank() }
+                ApiResult.Success(commitSha)
+            }
         }
     }
 

@@ -72,6 +72,13 @@ class LocalConnectProxy {
         serverSocket = null
     }
 
+    fun restart(): Int {
+        synchronized(this) {
+            stop()
+            return ensureStarted()
+        }
+    }
+
     private fun handleClient(client: Socket) {
         var upstream: Socket? = null
         try {

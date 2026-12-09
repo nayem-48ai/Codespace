@@ -582,12 +582,44 @@ fun TerminalScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         if (activeSession == null) {
-                            Text("No Codespace Connected", style = MaterialTheme.typography.titleMedium)
-                            Button(
-                                onClick = onOpenCodespaces,
-                                modifier = Modifier.minimumInteractiveComponentSize()
-                            ) {
-                                Text("Select Codespace")
+                            if (uiState.isCreatingCodespace) {
+                                CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                                Text(
+                                    text = "Preparing Codespace...",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                                if (uiState.persistStatusMessage.isNotBlank()) {
+                                    Text(
+                                        text = uiState.persistStatusMessage,
+                                        fontFamily = MonoFontFamily,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            } else {
+                                if (!uiState.errorBanner.isNullOrBlank()) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Warning,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.size(28.dp)
+                                    )
+                                    Text(
+                                        text = uiState.errorBanner,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                } else {
+                                    Text("No Codespace Connected", style = MaterialTheme.typography.titleMedium)
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(
+                                        onClick = onOpenCodespaces,
+                                        modifier = Modifier.minimumInteractiveComponentSize()
+                                    ) {
+                                        Text("Pick / Create Codespace")
+                                    }
+                                }
                             }
                         } else if (isConnecting) {
                             CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
