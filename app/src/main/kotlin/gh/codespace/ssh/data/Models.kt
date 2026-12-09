@@ -46,6 +46,22 @@ data class PersistenceInjectSummary(
     val commitSha: String? = null
 )
 
+data class CodespaceMachine(
+    val name: String,
+    val displayName: String,
+    val operatingSystem: String = "linux",
+    val cpus: Int = 2,
+    val memoryGb: Int = 4,
+    val storageGb: Int = 32,
+    val prebuildAvailability: String = "none"
+)
+
+data class DevcontainerConfigOption(
+    val path: String,
+    val name: String,
+    val displayName: String
+)
+
 data class CodespaceInfo(
     val id: Long,
     val name: String,
@@ -61,7 +77,8 @@ data class CodespaceInfo(
     val idleTimeoutMinutes: Int,
     val lastUsedAt: String,
     val repoPrivate: Boolean = true,
-    val rawState: String = state.label
+    val rawState: String = state.label,
+    val machineCode: String = ""
 ) {
     val repoShortName: String
         get() = repoFullName.substringAfterLast('/').ifBlank { name }

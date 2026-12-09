@@ -71,6 +71,7 @@ class PersistenceTemplatesTest {
 
         val devcontainerJson = files.getValue(".devcontainer/devcontainer.json").content
         assertTrue(devcontainerJson.contains("mcr.microsoft.com/devcontainers/universal:2"))
+        assertTrue(devcontainerJson.contains("command -v sshd") && devcontainerJson.contains("|| true"))
 
         val config = files.getValue(".devcontainer/.persist-config").content
         assertTrue(config.contains("PERSIST_REPO_PRIVATE=false"))
@@ -91,6 +92,7 @@ class PersistenceTemplatesTest {
 
         val setupSshSh = files.getValue(".devcontainer/setup-ssh.sh").content
         assertTrue("Expected ssh dir chmod and sshd start", setupSshSh.contains("authorized_keys") && setupSshSh.contains("sshd"))
+        assertTrue("Expected non-interactive sudo -n", !setupSshSh.contains("sudo ") || setupSshSh.contains("sudo -n"))
         assertTrue("Expected StrictModes target_home chmod go-w", setupSshSh.contains("chmod go-w \"\$target_home\""))
         assertTrue("Expected 0700 and 0600 permissions", setupSshSh.contains("chmod 700 \"\$target_home/.ssh\"") && setupSshSh.contains("chmod 600 \"\$AUTH_FILE\""))
         assertTrue("Expected public github .keys sync and CODESPACE_SSH_PUBLIC_KEY", setupSshSh.contains(".keys") && setupSshSh.contains("CODESPACE_SSH_PUBLIC_KEY"))
@@ -161,5 +163,43 @@ class PersistenceTemplatesTest {
         assertEquals(10, summary.totalFiles)
         assertEquals(10, summary.filesUpdated)
         assertEquals("abc1234", summary.commitSha)
+    }
+
+    @Test
+    fun parseMachinesResponseAndCodespaceMachineCodeWorkCorrectly() {
+        val json = """
+            {
+              "machines": [
+                {
+                  "name": "basicLinux32gb",
+                  "display_name": "2 cores, 8 GB RAM, 32 GB storage",
+                  "operating_system": "linux",
+                  "cpus": 2,
+                  "memory_in_bytes": 8589934592,
+                  "storage_in_bytes": 34359738368,
+                  "prebuild_availability": "ready"
+                },
+                {
+                  "name": "standardLinux32gb",
+                  "display_name": "4 cores, 16 GB RAM, 32 GB storage",
+                  "operating_system": "linux",
+                  "cpus": 4,
+                  "memory_in_bytes": 17179869184,
+                  "storage_in_bytes": 34359738368,
+                  "prebuild_availability": "none"
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = gh.codespace.ssh.network.GitHubCodespacesClient.parseMachinesResponse(json)
+        assertEquals(2, parsed.size)
+        assertEquals("basicLinux32gb", parsed[0].name)
+        assertEquals(2, parsed[0].cpus)
+        assertEquals(8, parsed[0].memoryGb)
+        assertEquals(32, parsed[0].storageGb)
+        assertEquals("ready", parsed[0].prebuildAvailability)
+        assertEquals("standardLinux32gb", parsed[1].name)
+        assertEquals(4, parsed[1].cpus)
+        assertEquals(16, parsed[1].memoryGb)
     }
 }

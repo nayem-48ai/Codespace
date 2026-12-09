@@ -33,7 +33,8 @@ import kotlin.coroutines.coroutineContext
 data class SshIdentityMaterial(
     val name: String,
     val privateKeyPem: String,
-    val publicKeyLine: String = ""
+    val publicKeyLine: String = "",
+    val passphrase: String = ""
 )
 
 data class ShellCloseInfo(
@@ -101,6 +102,7 @@ class SshBridgeManager {
             if (profile.password.isNotEmpty()) {
                 newSession.setPassword(profile.password)
             }
+            newSession.userInfo = createPassphraseUserInfo(profile.passphrase)
             configureSessionKeepAlive(newSession)
             newSession.connect(20_000)
             newSession.timeout = 0
@@ -153,6 +155,15 @@ class SshBridgeManager {
         newSession.setServerAliveCountMax(6)
     }
 
+    private fun createPassphraseUserInfo(passphrase: String): UserInfo = object : UserInfo {
+        override fun getPassphrase(): String? = passphrase.takeIf { it.isNotEmpty() }
+        override fun getPassword(): String? = null
+        override fun promptPassword(message: String?): Boolean = false
+        override fun promptPassphrase(message: String?): Boolean = passphrase.isNotEmpty()
+        override fun promptYesNo(message: String?): Boolean = true
+        override fun showMessage(message: String?) {}
+    }
+
     private fun startKeepAliveLoop(targetSession: Session, stdioProxy: GhStdioJschProxy?) {
         Thread {
             var consecutiveFailures = 0
@@ -193,7 +204,8 @@ class SshBridgeManager {
         privateKeyPem: String,
         stdioProxy: GhStdioJschProxy,
         identities: List<SshIdentityMaterial> = emptyList(),
-        timeoutMs: Long = 12_000L,
+        passphrase: String = "",
+        timeoutMs: Long = 35_000L,
         onStage: (String) -> Unit = {}
     ): Result<String> = withContext(Dispatchers.IO) {
         val parentJob = coroutineContext[Job]
@@ -222,27 +234,36 @@ class SshBridgeManager {
             val toLoad = if (identities.isNotEmpty()) {
                 identities
             } else if (privateKeyPem.isNotBlank()) {
-                listOf(SshIdentityMaterial("codespaces.auto", privateKeyPem))
+                listOf(SshIdentityMaterial("codespaces.auto", privateKeyPem, passphrase = passphrase))
             } else {
                 emptyList()
             }
 
+            var effectivePassphrase = passphrase
             val loadedNames = mutableListOf<String>()
             for (id in toLoad) {
                 if (id.privateKeyPem.isBlank()) continue
+                val idPass = id.passphrase.ifEmpty { passphrase }
+                if (effectivePassphrase.isEmpty() && idPass.isNotEmpty()) {
+                    effectivePassphrase = idPass
+                }
                 val privBytes = id.privateKeyPem.toByteArray(Charsets.UTF_8)
                 val pubBytes = id.publicKeyLine.trim().takeIf { it.isNotBlank() }
                     ?.let { "$it\n".toByteArray(Charsets.UTF_8) }
-                val loadedWithPub = runCatching {
+                val passBytes = idPass.takeIf { it.isNotEmpty() }?.toByteArray(Charsets.UTF_8)
+
+                val loaded = runCatching {
+                    jsch.addIdentity(id.name, privBytes, pubBytes, passBytes)
+                }.isSuccess || (passBytes != null && runCatching {
                     jsch.addIdentity(id.name, privBytes, pubBytes, null)
-                }.isSuccess
-                if (loadedWithPub) {
+                }.isSuccess) || runCatching {
+                    jsch.addIdentity(id.name, privBytes, null, passBytes)
+                }.isSuccess || (passBytes != null && runCatching {
+                    jsch.addIdentity(id.name, privBytes, null, null)
+                }.isSuccess)
+
+                if (loaded) {
                     loadedNames.add(id.name)
-                } else {
-                    val loadedPrivOnly = runCatching {
-                        jsch.addIdentity(id.name, privBytes, null, null)
-                    }.isSuccess
-                    if (loadedPrivOnly) loadedNames.add("${id.name}(priv)")
                 }
             }
             if (loadedNames.isNotEmpty()) {
@@ -254,6 +275,7 @@ class SshBridgeManager {
             val resolvedUser = username.trim().ifBlank { "codespace" }
             val newSession = jsch.getSession(resolvedUser, codespaceName, 22)
             newSession.setProxy(stdioProxy)
+            newSession.userInfo = createPassphraseUserInfo(effectivePassphrase)
             configureSessionKeepAlive(newSession)
 
             onStage("Tunneling port...")
@@ -971,11 +993,22 @@ class SshBridgeManager {
     suspend fun authorizeLocalPublicKeysOnRemote(publicKeys: List<String>): Result<Int> {
         val cleanKeys = publicKeys.map { it.trim() }.filter { it.isNotBlank() }.distinct()
         if (cleanKeys.isEmpty()) return Result.success(0)
-        val appendStatements = cleanKeys.joinToString(" && ") { key ->
+        val appendStatements = cleanKeys.joinToString(" ; ") { key ->
             val q = shellQuote(key)
-            "(grep -Fqx $q ~/.ssh/authorized_keys 2>/dev/null || printf '%s\\n' $q >> ~/.ssh/authorized_keys)"
+            "(grep -Fqx $q \"\$AUTH\" 2>/dev/null || printf '%s\\n' $q >> \"\$AUTH\")"
         }
-        val cmd = "chmod go-w \"\$HOME\" 2>/dev/null || true && mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && $appendStatements && chmod 600 ~/.ssh/authorized_keys"
+        val cmd = """
+            for h in "${'$'}HOME" /home/codespace /home/vscode /home/node /root; do
+              [ -d "${'$'}h" ] && [ -w "${'$'}h" ] || continue
+              chmod go-w "${'$'}h" 2>/dev/null || true
+              mkdir -p "${'$'}h/.ssh" 2>/dev/null || continue
+              chmod 700 "${'$'}h/.ssh" 2>/dev/null || true
+              AUTH="${'$'}h/.ssh/authorized_keys"
+              touch "${'$'}AUTH" 2>/dev/null || continue
+              $appendStatements
+              chmod 600 "${'$'}AUTH" 2>/dev/null || true
+            done
+        """.trimIndent().replace("\n", " ")
         return executeCommand(cmd) { _, _ -> }.map { code ->
             if (code == 0) cleanKeys.size else 0
         }

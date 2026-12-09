@@ -91,6 +91,12 @@ class SecureCredentialStore(context: Context) {
         }
     }
 
+    fun getSshKeyPassphrase(): String = prefs.getString(KEY_SSH_KEY_PASSPHRASE, "") ?: ""
+
+    fun saveSshKeyPassphrase(passphrase: String) {
+        prefs.edit().putString(KEY_SSH_KEY_PASSPHRASE, passphrase).apply()
+    }
+
     fun getTerminalFontSizeSp(): Float =
         prefs.getFloat(KEY_TERMINAL_FONT_SIZE_SP, DEFAULT_TERMINAL_FONT_SIZE_SP).coerceIn(6.5f, 18.0f)
 
@@ -123,6 +129,7 @@ class SecureCredentialStore(context: Context) {
         private const val KEY_ACTIVE_CODESPACE = "active_codespace"
         private const val KEY_LOCAL_TREE_URI = "local_tree_uri"
         private const val KEY_PERSIST_PASSPHRASE = "codespace_persist_passkey"
+        private const val KEY_SSH_KEY_PASSPHRASE = "ssh_private_key_passphrase"
         private const val KEY_TERMINAL_FONT_SIZE_SP = "terminal_font_size_sp"
         private const val KEY_TERMINAL_AUTO_FIT = "terminal_auto_fit"
         private const val KEY_TERMINAL_TEXT_COLOR_ARGB = "terminal_text_color_argb"

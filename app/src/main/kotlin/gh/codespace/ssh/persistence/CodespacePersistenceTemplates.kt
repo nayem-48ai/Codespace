@@ -74,9 +74,9 @@ object CodespacePersistenceTemplates {
 
     internal fun mergeDevcontainerJson(existingJson: String?): String {
         val hookCmd = "bash .devcontainer/post-start.sh"
-        // Install openssh-server in postCreateCommand so SSH daemon exists for gh codespace ssh
-        val installSshCmd = "apt-get update && apt-get install -y --no-install-recommends openssh-server && mkdir -p /var/run/sshd"
-        val postCreateCmd = "$installSshCmd && $hookCmd"
+        // Ensure sshd exists cleanly without blocking or failing when already present or non-root
+        val installSshGuard = "(command -v sshd >/dev/null 2>&1 || [ -x /usr/sbin/sshd ] || sudo -n bash -c 'apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssh-server && mkdir -p /var/run/sshd' >/dev/null 2>&1 || true)"
+        val defaultCreateCmd = "$installSshGuard && $hookCmd"
         if (!existingJson.isNullOrBlank()) {
             val stripped = stripJsonLineComments(existingJson)
             val parsed = runCatching { Json.parseToJsonElement(stripped).jsonObject }.getOrNull()
@@ -94,17 +94,8 @@ object CodespacePersistenceTemplates {
                     }
                     mutable["postStartCommand"] = JsonPrimitive(combined)
                 }
-                val existingCreate = (mutable["postCreateCommand"] as? JsonPrimitive)
-                    ?.contentOrNull
-                    ?.trim()
-                    .orEmpty()
-                if (!existingCreate.contains("openssh-server")) {
-                    val combinedCreate = if (existingCreate.isEmpty()) {
-                        postCreateCmd
-                    } else {
-                        "$existingCreate && $postCreateCmd"
-                    }
-                    mutable["postCreateCommand"] = JsonPrimitive(combinedCreate)
+                if (!mutable.containsKey("postCreateCommand")) {
+                    mutable["postCreateCommand"] = JsonPrimitive(hookCmd)
                 }
                 return prettyJson.encodeToString(JsonObject.serializer(), JsonObject(mutable)) + "\n"
             }
@@ -113,7 +104,7 @@ object CodespacePersistenceTemplates {
         val fresh = buildJsonObject {
             put("name", "Codespace Persist")
             put("image", FAST_PREBUILT_IMAGE)
-            put("postCreateCommand", postCreateCmd)
+            put("postCreateCommand", defaultCreateCmd)
             put("postStartCommand", hookCmd)
         }
         return prettyJson.encodeToString(JsonObject.serializer(), fresh) + "\n"
@@ -240,8 +231,8 @@ fi
 
 if command -v sshd >/dev/null 2>&1 || [ -x /usr/sbin/sshd ]; then
   if ! pgrep -x sshd >/dev/null 2>&1; then
-    mkdir -p /var/run/sshd 2>/dev/null || sudo mkdir -p /var/run/sshd 2>/dev/null || true
-    /usr/sbin/sshd 2>/dev/null || sudo /usr/sbin/sshd 2>/dev/null || service ssh start 2>/dev/null || sudo service ssh start 2>/dev/null || true
+    mkdir -p /var/run/sshd 2>/dev/null || sudo -n mkdir -p /var/run/sshd 2>/dev/null || true
+    /usr/sbin/sshd 2>/dev/null || sudo -n /usr/sbin/sshd 2>/dev/null || service ssh start 2>/dev/null || sudo -n service ssh start 2>/dev/null || true
   fi
 fi
 """

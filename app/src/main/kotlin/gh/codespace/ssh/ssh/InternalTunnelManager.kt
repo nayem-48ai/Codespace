@@ -151,7 +151,7 @@ class InternalTunnelManager(
     suspend fun resolveSshConfig(
         codespaceName: String,
         token: String,
-        timeoutMs: Long = 10_000L
+        timeoutMs: Long = 15_000L
     ): SshConfigResolution = withContext(Dispatchers.IO) {
         val res = runGhCommand(
             args = listOf("codespace", "ssh", "-c", codespaceName, "--config"),
@@ -257,7 +257,7 @@ class InternalTunnelManager(
         codespaceName: String,
         token: String,
         publicKeys: List<String>,
-        timeoutMs: Long = 15_000L
+        timeoutMs: Long = 20_000L
     ): GhExecResult = withContext(Dispatchers.IO) {
         val cleanKeys = publicKeys.map { it.trim() }.filter { it.isNotBlank() }.distinct()
         if (cleanKeys.isEmpty()) {
@@ -268,11 +268,11 @@ class InternalTunnelManager(
                 errorMessage = "No public keys to authorize"
             )
         }
-        val appendStatements = cleanKeys.joinToString(" && ") { key ->
+        val appendStatements = cleanKeys.joinToString(" ; ") { key ->
             val q = shellQuote(key)
-            "(grep -Fqx $q ~/.ssh/authorized_keys 2>/dev/null || printf '%s\\n' $q >> ~/.ssh/authorized_keys)"
+            "(grep -Fqx $q \"\$AUTH\" 2>/dev/null || printf '%s\\n' $q >> \"\$AUTH\")"
         }
-        val remoteCmd = "chmod go-w \"\$HOME\" 2>/dev/null || true && mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && $appendStatements && chmod 600 ~/.ssh/authorized_keys"
+        val remoteCmd = "for h in \"\$HOME\" /home/codespace /home/vscode /home/node /root; do [ -d \"\$h\" ] && [ -w \"\$h\" ] || continue; chmod go-w \"\$h\" 2>/dev/null || true; mkdir -p \"\$h/.ssh\" 2>/dev/null || continue; chmod 700 \"\$h/.ssh\" 2>/dev/null || true; AUTH=\"\$h/.ssh/authorized_keys\"; touch \"\$AUTH\" 2>/dev/null || continue; $appendStatements; chmod 600 \"\$AUTH\" 2>/dev/null || true; done; if ! pgrep -x sshd >/dev/null 2>&1; then (mkdir -p /var/run/sshd 2>/dev/null || sudo -n mkdir -p /var/run/sshd 2>/dev/null || true); (/usr/sbin/sshd 2>/dev/null || sudo -n /usr/sbin/sshd 2>/dev/null || service ssh start 2>/dev/null || sudo -n service ssh start 2>/dev/null || true); fi"
         runGhCommand(
             args = listOf("codespace", "ssh", "-c", codespaceName, "--", remoteCmd),
             token = token,

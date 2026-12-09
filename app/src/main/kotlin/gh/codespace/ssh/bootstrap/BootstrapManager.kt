@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
@@ -99,7 +100,7 @@ class BootstrapManager(context: Context) {
         if (!file.exists() || file.length() < 120L) return false
         return runCatching {
             val text = file.readText(Charsets.UTF_8)
-            if (!text.contains("BEGIN OPENSSH PRIVATE KEY")) return@runCatching false
+            if (!text.contains("PRIVATE KEY")) return@runCatching false
             val normalized = if (text.endsWith("\n")) text else "$text\n"
             val jsch = JSch()
             val kp = KeyPair.load(jsch, normalized.toByteArray(Charsets.UTF_8), null)
@@ -141,7 +142,11 @@ class BootstrapManager(context: Context) {
 
     fun computeKeyFingerprints(): List<Pair<String, String>> {
         val out = mutableListOf<Pair<String, String>>()
-        val files = listOf(ghAutoPublicKeyFile, publicKeyFile)
+        val files = linkedSetOf<File>().apply {
+            if (ghAutoPublicKeyFile.exists()) add(ghAutoPublicKeyFile)
+            if (publicKeyFile.exists()) add(publicKeyFile)
+            sshDir.listFiles()?.filter { it.isFile && it.name.endsWith(".pub") }?.sortedBy { it.name }?.forEach { add(it) }
+        }
         for (file in files) {
             if (!file.exists()) continue
             val line = runCatching { file.readText(Charsets.UTF_8).trim() }.getOrDefault("")
@@ -155,6 +160,48 @@ class BootstrapManager(context: Context) {
             out.add(file.name to fp)
         }
         return out
+    }
+
+    fun importCustomSshKeyPair(
+        privateKeyPem: String,
+        publicKeyLine: String? = null,
+        passphrase: String = ""
+    ): Result<String> = runCatching {
+        val trimmedPriv = privateKeyPem.trim()
+        require(trimmedPriv.contains("PRIVATE KEY")) {
+            "Paste a valid OpenSSH or PEM private key block"
+        }
+        val normalizedPriv = "$trimmedPriv\n"
+        val jsch = JSch()
+        val kp = KeyPair.load(jsch, normalizedPriv.toByteArray(Charsets.UTF_8), null)
+            ?: error("Unable to parse SSH private key")
+        try {
+            if (kp.isEncrypted) {
+                val passBytes = passphrase.takeIf { it.isNotEmpty() }?.toByteArray(Charsets.UTF_8)
+                require(passBytes != null && kp.decrypt(passBytes)) {
+                    "Private key is encrypted — provide its passphrase first"
+                }
+            }
+            val resolvedPub = publicKeyLine?.trim()?.takeIf {
+                it.startsWith("ssh-ed25519 ") || it.startsWith("ssh-rsa ") || it.startsWith("ecdsa-sha2-")
+            } ?: run {
+                val baos = ByteArrayOutputStream()
+                kp.writePublicKey(baos, "codespace@android")
+                baos.toString(Charsets.UTF_8).trim()
+            }
+            require(resolvedPub.isNotBlank()) { "Could not derive SSH public key from private key" }
+            sshDir.mkdirs()
+            runCatching { Os.chmod(sshDir.absolutePath, 448) } // 0700
+            privateKeyFile.writeText(normalizedPriv, Charsets.UTF_8)
+            publicKeyFile.writeText("$resolvedPub\n", Charsets.UTF_8)
+            runCatching { Os.chmod(privateKeyFile.absolutePath, 384) } // 0600
+            runCatching { Os.chmod(publicKeyFile.absolutePath, 420) }  // 0644
+            clearStaleKnownHosts()
+            writeDefaultSshConfig()
+            resolvedPub
+        } finally {
+            kp.dispose()
+        }
     }
 
     private fun ensureTrailingNewline(file: File) {

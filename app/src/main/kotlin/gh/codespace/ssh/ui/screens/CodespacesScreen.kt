@@ -3,6 +3,7 @@ package gh.codespace.ssh.ui.screens
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,6 +34,7 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.PlayArrow
@@ -43,8 +45,10 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -65,12 +69,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -83,6 +89,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import gh.codespace.ssh.data.CodespaceInfo
+import gh.codespace.ssh.data.CodespaceMachine
 import gh.codespace.ssh.data.CodespaceState
 import gh.codespace.ssh.ui.theme.AmberGlow
 import gh.codespace.ssh.ui.theme.EmeraldMint
@@ -90,6 +97,7 @@ import gh.codespace.ssh.ui.theme.MonoFontFamily
 import gh.codespace.ssh.viewmodel.CodespaceUiState
 import gh.codespace.ssh.viewmodel.CodespaceViewModel
 import gh.codespace.ssh.viewmodel.SessionTabSummary
+import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -135,32 +143,56 @@ fun CodespacesScreen(
         )
     }
 
+    uiState.changeMachineTarget?.let { target ->
+        ChangeMachineTypeDialog(
+            codespace = target,
+            uiState = uiState,
+            onRetryLoad = { viewModel.openChangeMachineDialog(target) },
+            onDismiss = { viewModel.dismissChangeMachineDialog() },
+            onConfirm = { machineName, restartAfterUpdate ->
+                viewModel.changeCodespaceMachine(
+                    codespace = target,
+                    machineName = machineName,
+                    restartIfActive = restartAfterUpdate
+                )
+            }
+        )
+    }
+
     if (showCreateDialog) {
         CreateCodespaceDialog(
             uiState = uiState,
             onDismiss = onDismissCreateDialog,
+            onLoadRepoOptions = { repo, branch ->
+                viewModel.loadRepoCreateOptions(repo, branch)
+            },
             onConnectExistingCodespace = { existing ->
                 onDismissCreateDialog()
                 viewModel.connectToCodespace(existing) {
                     onOpenTerminal()
                 }
             },
-            onCreateExisting = { repo, branch, autoInjectPersist, allowDuplicate ->
+            onCreateExisting = { repo, branch, machine, devcontainerPath, location, autoInjectPersist, allowDuplicate ->
                 onDismissCreateDialog()
                 viewModel.createCodespace(
                     repoFullName = repo,
                     branch = branch,
+                    machine = machine,
+                    devcontainerPath = devcontainerPath,
+                    location = location,
                     autoInjectPersist = autoInjectPersist,
                     autoConnect = true,
                     allowDuplicate = allowDuplicate
                 )
                 onOpenTerminal()
             },
-            onCreateNewRepo = { repoName, isPrivate, autoInjectPersist ->
+            onCreateNewRepo = { repoName, isPrivate, machine, location, autoInjectPersist ->
                 onDismissCreateDialog()
                 viewModel.createRepoAndCodespace(
                     repoName = repoName,
                     isPrivate = isPrivate,
+                    machine = machine,
+                    location = location,
                     autoInjectPersist = autoInjectPersist,
                     autoConnect = true
                 )
@@ -177,7 +209,12 @@ fun CodespacesScreen(
             AccountEnvironmentSheet(
                 uiState = uiState,
                 initialPersistKey = remember(showAccountSheet) { viewModel.getPersistKey() },
+                initialSshPassphrase = remember(showAccountSheet) { viewModel.getSshKeyPassphrase() },
+                appPublicKeysText = remember(showAccountSheet) { viewModel.getAppPublicKeysForDisplay() },
                 onSavePersistKey = { newKey -> viewModel.savePersistKey(newKey) },
+                onSaveSshPassphrase = { pass -> viewModel.saveSshKeyPassphrase(pass) },
+                onImportCustomKey = { priv, pub, pass -> viewModel.importCustomSshKey(priv, pub, pass) },
+                onCopyPublicKeys = { keysText -> viewModel.copyToClipboard("SSH Public Keys", keysText) },
                 onRebootstrap = {
                     onDismissAccountSheet()
                     viewModel.runBootstrapAndRestore(forceReinstall = true)
@@ -328,6 +365,9 @@ fun CodespacesScreen(
                         onInjectPersist = {
                             viewModel.injectPersistenceForRepo(cs.repoFullName, cs.branch)
                         },
+                        onChangeMachine = {
+                            viewModel.openChangeMachineDialog(cs)
+                        },
                         onTestDiagnostics = {
                             diagnosticsTarget = cs
                             viewModel.testCodespaceDiagnostics(cs)
@@ -442,6 +482,7 @@ private fun CodespaceCard(
     onDelete: () -> Unit,
     onOpenFiles: () -> Unit,
     onInjectPersist: () -> Unit,
+    onChangeMachine: () -> Unit,
     onTestDiagnostics: () -> Unit,
     isPersistBusy: Boolean,
     modifier: Modifier = Modifier
@@ -545,6 +586,14 @@ private fun CodespaceCard(
                                     }
                                 )
                             }
+                            DropdownMenuItem(
+                                text = { Text("Change Machine Type") },
+                                leadingIcon = { Icon(Icons.Filled.Memory, contentDescription = null) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onChangeMachine()
+                                }
+                            )
                             DropdownMenuItem(
                                 text = { Text("Restart Container") },
                                 leadingIcon = { Icon(Icons.Filled.RestartAlt, contentDescription = null) },
@@ -690,29 +739,225 @@ private fun CodespaceCard(
                 }
             }
 
-            OutlinedButton(
-                onClick = onTestDiagnostics,
-                contentPadding = PaddingValues(horizontal = 12.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .minimumInteractiveComponentSize()
-                    .testTag("test_diag_cs_${cs.name}")
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(Icons.Filled.NetworkCheck, contentDescription = "Test connection and run diagnostics", modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Test Connection / Diagnostics", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                OutlinedButton(
+                    onClick = onChangeMachine,
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .testTag("change_machine_cs_${cs.name}")
+                ) {
+                    Icon(Icons.Filled.Memory, contentDescription = "Change machine type", modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("Machine Type", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                }
+
+                OutlinedButton(
+                    onClick = onTestDiagnostics,
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .testTag("test_diag_cs_${cs.name}")
+                ) {
+                    Icon(Icons.Filled.NetworkCheck, contentDescription = "Test connection and run diagnostics", modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("Diagnostics", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                }
             }
         }
     }
 }
 
 @Composable
+private fun ChangeMachineTypeDialog(
+    codespace: CodespaceInfo,
+    uiState: CodespaceUiState,
+    onRetryLoad: () -> Unit,
+    onDismiss: () -> Unit,
+    onConfirm: (machineName: String, restartIfActive: Boolean) -> Unit
+) {
+    var selectedMachineName by remember(codespace.name, uiState.changeMachineOptions) {
+        val initial = uiState.changeMachineOptions.firstOrNull {
+            it.name == codespace.machineCode || it.displayName == codespace.machineName
+        }?.name ?: uiState.changeMachineOptions.firstOrNull()?.name ?: codespace.machineCode
+        mutableStateOf(initial)
+    }
+    var restartImmediately by remember(codespace.name) {
+        mutableStateOf(codespace.state == CodespaceState.AVAILABLE || codespace.state == CodespaceState.STARTING)
+    }
+    val selectedObj = uiState.changeMachineOptions.firstOrNull { it.name == selectedMachineName }
+    val isSameAsCurrent = selectedMachineName.isBlank() ||
+        (selectedMachineName == codespace.machineCode && codespace.machineCode.isNotBlank()) ||
+        (selectedObj != null && selectedObj.displayName == codespace.machineName && codespace.machineCode.isBlank())
+
+    AlertDialog(
+        onDismissRequest = { if (!uiState.isUpdatingMachine) onDismiss() },
+        title = { Text("Change Machine Type") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "${codespace.repoFullName.ifBlank { codespace.displayName }} • Current: ${codespace.machineName} (${codespace.cpus} vCPU, ${codespace.memoryGb} GB RAM)",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                when {
+                    uiState.isLoadingChangeMachines -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.padding(vertical = 8.dp)
+                        ) {
+                            CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                            Text("Loading available machine tiers...", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                    uiState.changeMachineError != null -> {
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = uiState.changeMachineError,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                                OutlinedButton(onClick = onRetryLoad) {
+                                    Text("Retry")
+                                }
+                            }
+                        }
+                    }
+                    uiState.changeMachineOptions.isEmpty() -> {
+                        Text(
+                            text = "No alternative machine specifications returned by GitHub for this Codespace.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    else -> {
+                        uiState.changeMachineOptions.forEach { machine ->
+                            val isSelected = selectedMachineName == machine.name
+                            val isCurrent = (machine.name == codespace.machineCode && codespace.machineCode.isNotBlank()) ||
+                                (machine.displayName == codespace.machineName)
+                            Surface(
+                                onClick = { selectedMachineName = machine.name },
+                                color = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(
+                                    width = if (isSelected) 1.5.dp else 1.dp,
+                                    color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("machine_option_${machine.name}")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    RadioButton(
+                                        selected = isSelected,
+                                        onClick = { selectedMachineName = machine.name }
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = machine.displayName,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            if (isCurrent) {
+                                                Text(
+                                                    text = "(Current)",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = EmeraldMint
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            text = "${machine.cpus} vCPU • ${machine.memoryGb} GB RAM • ${machine.storageGb} GB disk • ${machine.operatingSystem}",
+                                            fontFamily = MonoFontFamily,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (codespace.state == CodespaceState.AVAILABLE || codespace.state == CodespaceState.STARTING) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text("Restart to Apply", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                text = "Hardware updates take effect after stopping and restarting the container.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = restartImmediately,
+                            onCheckedChange = { restartImmediately = it }
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(selectedMachineName, restartImmediately) },
+                enabled = !uiState.isLoadingChangeMachines && !uiState.isUpdatingMachine && !isSameAsCurrent,
+                modifier = Modifier.minimumInteractiveComponentSize()
+            ) {
+                if (uiState.isUpdatingMachine) {
+                    CircularProgressIndicator(
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                }
+                Text(if (restartImmediately && (codespace.state == CodespaceState.AVAILABLE || codespace.state == CodespaceState.STARTING)) "Apply & Restart" else "Apply Machine")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !uiState.isUpdatingMachine) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
 private fun CreateCodespaceDialog(
     uiState: CodespaceUiState,
     onDismiss: () -> Unit,
+    onLoadRepoOptions: (repoFullName: String, branch: String?) -> Unit,
     onConnectExistingCodespace: (CodespaceInfo) -> Unit,
-    onCreateExisting: (repoFullName: String, branch: String?, autoInjectPersist: Boolean, allowDuplicate: Boolean) -> Unit,
-    onCreateNewRepo: (repoName: String, isPrivate: Boolean, autoInjectPersist: Boolean) -> Unit
+    onCreateExisting: (repoFullName: String, branch: String?, machine: String?, devcontainerPath: String?, location: String?, autoInjectPersist: Boolean, allowDuplicate: Boolean) -> Unit,
+    onCreateNewRepo: (repoName: String, isPrivate: Boolean, machine: String?, location: String?, autoInjectPersist: Boolean) -> Unit
 ) {
     var createNewRepoMode by remember { mutableStateOf(false) }
     var repoText by remember { mutableStateOf("") }
@@ -720,6 +965,18 @@ private fun CreateCodespaceDialog(
     var newRepoName by remember { mutableStateOf("") }
     var newRepoPrivate by remember { mutableStateOf(true) }
     var autoInjectPersist by remember { mutableStateOf(false) }
+    var selectedMachineName by remember { mutableStateOf<String?>(null) }
+    var selectedDevcontainerPath by remember { mutableStateOf<String?>(null) }
+    var selectedLocation by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(createNewRepoMode, repoText, branchText) {
+        if (!createNewRepoMode && repoText.trim().contains("/")) {
+            delay(250L)
+            selectedMachineName = null
+            selectedDevcontainerPath = null
+            onLoadRepoOptions(repoText.trim(), branchText.trim().takeIf { it.isNotBlank() })
+        }
+    }
 
     val selectedRepoInfo = remember(uiState.repositories, repoText) {
         uiState.repositories.firstOrNull { it.fullName.equals(repoText.trim(), ignoreCase = true) }
@@ -849,6 +1106,154 @@ private fun CreateCodespaceDialog(
                     }
                 }
 
+                // Machine Type, Devcontainer & Region Configuration
+                Text("Machine Type", style = MaterialTheme.typography.labelLarge)
+                if (!createNewRepoMode) {
+                    when {
+                        uiState.isLoadingMachines -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(14.dp))
+                                Text("Loading machine tiers...", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                        uiState.availableMachines.isNotEmpty() -> {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                uiState.availableMachines.forEach { machine ->
+                                    val isSelected = selectedMachineName == machine.name
+                                    Surface(
+                                        onClick = {
+                                            selectedMachineName = if (isSelected) null else machine.name
+                                        },
+                                        color = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                                        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                                        shape = RoundedCornerShape(8.dp),
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("create_machine_${machine.name}")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            RadioButton(
+                                                selected = isSelected,
+                                                onClick = { selectedMachineName = if (isSelected) null else machine.name }
+                                            )
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = machine.displayName,
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = "${machine.cpus} vCPU • ${machine.memoryGb} GB RAM • ${machine.storageGb} GB${if (machine.prebuildAvailability.isNotBlank() && machine.prebuildAvailability != "none") " • prebuild:${machine.prebuildAvailability}" else ""}",
+                                                    fontFamily = MonoFontFamily,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        repoText.contains("/") && uiState.machinesError != null -> {
+                            Text(
+                                text = "Using GitHub default machine (${uiState.machinesError})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        else -> {
+                            Text(
+                                text = "Select or enter owner/repo to choose CPU/RAM machine specs (or leave Auto).",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    if (uiState.availableDevcontainers.isNotEmpty()) {
+                        Text("Devcontainer Config", style = MaterialTheme.typography.labelLarge)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            FilterChip(
+                                selected = selectedDevcontainerPath == null,
+                                onClick = { selectedDevcontainerPath = null },
+                                label = { Text("Auto") }
+                            )
+                            uiState.availableDevcontainers.forEach { dc ->
+                                FilterChip(
+                                    selected = selectedDevcontainerPath == dc.path,
+                                    onClick = { selectedDevcontainerPath = dc.path },
+                                    label = { Text(dc.displayName, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    val quickTiers = remember {
+                        listOf(
+                            null to "Auto",
+                            "basicLinux32gb" to "2-core 8GB",
+                            "standardLinux32gb" to "4-core 16GB",
+                            "premiumLinux" to "8-core 32GB"
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        quickTiers.forEach { (code, label) ->
+                            FilterChip(
+                                selected = selectedMachineName == code,
+                                onClick = { selectedMachineName = code },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
+                }
+
+                Text("Region (optional)", style = MaterialTheme.typography.labelLarge)
+                val regions = remember {
+                    listOf(
+                        null to "Auto",
+                        "UsEast" to "US East",
+                        "UsWest" to "US West",
+                        "EuropeWest" to "EU West",
+                        "SouthEastAsia" to "SE Asia"
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    regions.forEach { (locCode, locLabel) ->
+                        FilterChip(
+                            selected = selectedLocation == locCode,
+                            onClick = { selectedLocation = locCode },
+                            label = { Text(locLabel) }
+                        )
+                    }
+                }
+
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
                     shape = RoundedCornerShape(8.dp),
@@ -944,6 +1349,9 @@ private fun CreateCodespaceDialog(
                             onCreateExisting(
                                 repoText.trim(),
                                 branchText.ifBlank { null },
+                                selectedMachineName,
+                                selectedDevcontainerPath,
+                                selectedLocation,
                                 autoInjectPersist,
                                 true
                             )
@@ -962,9 +1370,23 @@ private fun CreateCodespaceDialog(
                 Button(
                     onClick = {
                         if (createNewRepoMode) {
-                            onCreateNewRepo(newRepoName.trim(), newRepoPrivate, autoInjectPersist)
+                            onCreateNewRepo(
+                                newRepoName.trim(),
+                                newRepoPrivate,
+                                selectedMachineName,
+                                selectedLocation,
+                                autoInjectPersist
+                            )
                         } else {
-                            onCreateExisting(repoText.trim(), branchText.ifBlank { null }, autoInjectPersist, false)
+                            onCreateExisting(
+                                repoText.trim(),
+                                branchText.ifBlank { null },
+                                selectedMachineName,
+                                selectedDevcontainerPath,
+                                selectedLocation,
+                                autoInjectPersist,
+                                false
+                            )
                         }
                     },
                     enabled = canConfirm && !uiState.isCreatingCodespace
@@ -983,13 +1405,23 @@ private fun CreateCodespaceDialog(
 private fun AccountEnvironmentSheet(
     uiState: CodespaceUiState,
     initialPersistKey: String,
+    initialSshPassphrase: String,
+    appPublicKeysText: String,
     onSavePersistKey: (String) -> Unit,
+    onSaveSshPassphrase: (String) -> Unit,
+    onImportCustomKey: (privateKeyPem: String, publicKeyLine: String, passphrase: String) -> Unit,
+    onCopyPublicKeys: (String) -> Unit,
     onRebootstrap: () -> Unit,
     onSignOut: () -> Unit
 ) {
     val clipboardManager = LocalClipboardManager.current
     var showKey by remember { mutableStateOf(false) }
     var passkeyText by remember(initialPersistKey) { mutableStateOf(initialPersistKey) }
+    var sshPassphraseText by remember(initialSshPassphrase) { mutableStateOf(initialSshPassphrase) }
+    var showSshPassphrase by remember { mutableStateOf(false) }
+    var showImportKeyForm by remember { mutableStateOf(false) }
+    var customPrivKeyText by remember { mutableStateOf("") }
+    var customPubKeyText by remember { mutableStateOf("") }
 
     Column(
         modifier = Modifier
@@ -1069,6 +1501,118 @@ private fun AccountEnvironmentSheet(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text("Save Passkey")
+                    }
+                }
+            }
+        }
+
+        // SSH Identity, Passphrase & Custom Key Import
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+            shape = MaterialTheme.shapes.medium,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Filled.VpnKey, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                    Text("SSH Identity & Key Passphrase", style = MaterialTheme.typography.titleSmall)
+                }
+                Text(
+                    text = if (uiState.auth.sshKeyUploaded) {
+                        "Public keys synced to GitHub. Optionally copy keys for manual GitHub setup, set a passphrase for encrypted keys, or import your Termux/local id_ed25519."
+                    } else {
+                        "Copy the app's public key into github.com/settings/keys if your token lacks write:public_key scope, or import your own private key below."
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            if (appPublicKeysText.isNotBlank()) {
+                                clipboardManager.setText(AnnotatedString(appPublicKeysText))
+                                onCopyPublicKeys(appPublicKeysText)
+                            }
+                        },
+                        enabled = appPublicKeysText.isNotBlank(),
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                    ) {
+                        Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Copy Pub Keys", maxLines = 1, softWrap = false)
+                    }
+                    OutlinedButton(
+                        onClick = { showImportKeyForm = !showImportKeyForm },
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                    ) {
+                        Icon(Icons.Filled.Upload, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text(if (showImportKeyForm) "Hide Import" else "Import Key", maxLines = 1, softWrap = false)
+                    }
+                }
+
+                OutlinedTextField(
+                    value = sshPassphraseText,
+                    onValueChange = { sshPassphraseText = it },
+                    singleLine = true,
+                    label = { Text("SSH Key Passphrase (optional)") },
+                    placeholder = { Text("Leave blank for unencrypted keys") },
+                    visualTransformation = if (showSshPassphrase) androidx.compose.ui.text.input.VisualTransformation.None else androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { showSshPassphrase = !showSshPassphrase }) {
+                            Icon(
+                                imageVector = if (showSshPassphrase) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                contentDescription = if (showSshPassphrase) "Hide passphrase" else "Show passphrase"
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (sshPassphraseText != initialSshPassphrase) {
+                    Button(
+                        onClick = { onSaveSshPassphrase(sshPassphraseText) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (sshPassphraseText.isEmpty()) "Clear SSH Passphrase" else "Save SSH Passphrase")
+                    }
+                }
+
+                if (showImportKeyForm) {
+                    OutlinedTextField(
+                        value = customPrivKeyText,
+                        onValueChange = { customPrivKeyText = it },
+                        label = { Text("OpenSSH Private Key (-----BEGIN ... PRIVATE KEY-----)") },
+                        minLines = 3,
+                        maxLines = 6,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = customPubKeyText,
+                        onValueChange = { customPubKeyText = it },
+                        label = { Text("Public Key (.pub, optional)") },
+                        placeholder = { Text("ssh-ed25519 AAAAC3...") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Button(
+                        onClick = {
+                            onImportCustomKey(customPrivKeyText, customPubKeyText, sshPassphraseText)
+                            customPrivKeyText = ""
+                            customPubKeyText = ""
+                            showImportKeyForm = false
+                        },
+                        enabled = customPrivKeyText.contains("PRIVATE KEY"),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .minimumInteractiveComponentSize()
+                    ) {
+                        Text("Import Private Key & Sync to GitHub")
                     }
                 }
             }

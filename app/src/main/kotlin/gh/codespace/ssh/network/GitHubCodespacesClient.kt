@@ -1,7 +1,9 @@
 package gh.codespace.ssh.network
 
 import gh.codespace.ssh.data.CodespaceInfo
+import gh.codespace.ssh.data.CodespaceMachine
 import gh.codespace.ssh.data.CodespaceState
+import gh.codespace.ssh.data.DevcontainerConfigOption
 import gh.codespace.ssh.data.GitHubUser
 import gh.codespace.ssh.data.PersistenceInjectSummary
 import gh.codespace.ssh.data.RepoSummary
@@ -9,6 +11,13 @@ import gh.codespace.ssh.persistence.CodespacePersistenceTemplates
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.OutputStreamWriter
@@ -300,10 +309,80 @@ object GitHubCodespacesClient {
             }
         }
 
-    suspend fun createCodespace(
+    suspend fun listRepoMachines(
         token: String,
         repoFullName: String,
         ref: String? = null
+    ): ApiResult<List<CodespaceMachine>> = withContext(Dispatchers.IO) {
+        val parts = repoFullName.trim().split("/")
+        if (parts.size != 2 || parts[0].isBlank() || parts[1].isBlank()) {
+            return@withContext ApiResult.Error("Repository must be owner/repo")
+        }
+        val query = if (!ref.isNullOrBlank()) "?ref=${encode(ref.trim())}" else ""
+        when (val res = request("GET", "/repos/${parts[0]}/${parts[1]}/codespaces/machines$query", token)) {
+            is ApiResult.Error -> res
+            is ApiResult.Success -> ApiResult.Success(parseMachinesResponse(res.data))
+        }
+    }
+
+    suspend fun listRepoDevcontainers(
+        token: String,
+        repoFullName: String
+    ): ApiResult<List<DevcontainerConfigOption>> = withContext(Dispatchers.IO) {
+        val parts = repoFullName.trim().split("/")
+        if (parts.size != 2 || parts[0].isBlank() || parts[1].isBlank()) {
+            return@withContext ApiResult.Error("Repository must be owner/repo")
+        }
+        when (val res = request("GET", "/repos/${parts[0]}/${parts[1]}/codespaces/devcontainers", token)) {
+            is ApiResult.Error -> res
+            is ApiResult.Success -> {
+                val arr = runCatching { JSONObject(res.data).optJSONArray("devcontainers") }.getOrNull() ?: JSONArray()
+                val items = buildList {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val path = o.optString("path", "").trim()
+                        if (path.isBlank()) continue
+                        val name = o.optString("name", "").ifBlank { path }
+                        val display = o.optString("display_name", "").ifBlank { name }
+                        add(DevcontainerConfigOption(path = path, name = name, displayName = display))
+                    }
+                }
+                ApiResult.Success(items)
+            }
+        }
+    }
+
+    suspend fun listCodespaceMachines(
+        token: String,
+        codespaceName: String
+    ): ApiResult<List<CodespaceMachine>> = withContext(Dispatchers.IO) {
+        when (val res = request("GET", "/user/codespaces/$codespaceName/machines", token)) {
+            is ApiResult.Error -> res
+            is ApiResult.Success -> ApiResult.Success(parseMachinesResponse(res.data))
+        }
+    }
+
+    suspend fun updateCodespaceMachine(
+        token: String,
+        codespaceName: String,
+        machineName: String
+    ): ApiResult<CodespaceInfo> = withContext(Dispatchers.IO) {
+        val payload = JSONObject()
+            .put("machine", machineName.trim())
+            .toString()
+        when (val res = request("PATCH", "/user/codespaces/$codespaceName", token, payload)) {
+            is ApiResult.Error -> res
+            is ApiResult.Success -> ApiResult.Success(parseCodespace(JSONObject(res.data)))
+        }
+    }
+
+    suspend fun createCodespace(
+        token: String,
+        repoFullName: String,
+        ref: String? = null,
+        machine: String? = null,
+        devcontainerPath: String? = null,
+        location: String? = null
     ): ApiResult<CodespaceInfo> = withContext(Dispatchers.IO) {
         val parts = repoFullName.trim().split("/")
         if (parts.size != 2 || parts[0].isBlank() || parts[1].isBlank()) {
@@ -312,6 +391,15 @@ object GitHubCodespacesClient {
         val bodyObj = JSONObject()
         if (!ref.isNullOrBlank()) {
             bodyObj.put("ref", ref.trim())
+        }
+        if (!machine.isNullOrBlank()) {
+            bodyObj.put("machine", machine.trim())
+        }
+        if (!devcontainerPath.isNullOrBlank()) {
+            bodyObj.put("devcontainer_path", devcontainerPath.trim())
+        }
+        if (!location.isNullOrBlank()) {
+            bodyObj.put("location", location.trim())
         }
         val payload = bodyObj.toString()
         var lastError: ApiResult.Error? = null
@@ -721,7 +809,32 @@ object GitHubCodespacesClient {
         }
     }
 
-    private fun parseCodespace(obj: JSONObject): CodespaceInfo {
+    internal fun parseMachinesResponse(body: String): List<CodespaceMachine> {
+        val root = runCatching { Json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return emptyList()
+        val arr = runCatching { root["machines"]?.jsonArray }.getOrNull() ?: return emptyList()
+        return buildList {
+            for (el in arr) {
+                val m = runCatching { el.jsonObject }.getOrNull() ?: continue
+                val name = m["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                if (name.isBlank()) continue
+                val memoryBytes = m["memory_in_bytes"]?.jsonPrimitive?.longOrNull ?: 0L
+                val storageBytes = m["storage_in_bytes"]?.jsonPrimitive?.longOrNull ?: 0L
+                add(
+                    CodespaceMachine(
+                        name = name,
+                        displayName = m["display_name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: name,
+                        operatingSystem = m["operating_system"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "linux",
+                        cpus = m["cpus"]?.jsonPrimitive?.intOrNull ?: 2,
+                        memoryGb = (memoryBytes / (1024L * 1024L * 1024L)).toInt().coerceAtLeast(1),
+                        storageGb = (storageBytes / (1024L * 1024L * 1024L)).toInt().coerceAtLeast(1),
+                        prebuildAvailability = m["prebuild_availability"]?.jsonPrimitive?.contentOrNull ?: "none"
+                    )
+                )
+            }
+        }
+    }
+
+    internal fun parseCodespace(obj: JSONObject): CodespaceInfo {
         val repoObj = obj.optJSONObject("repository")
         val gitObj = obj.optJSONObject("git_status")
         val machineObj = obj.optJSONObject("machine")
@@ -744,7 +857,8 @@ object GitHubCodespacesClient {
             idleTimeoutMinutes = obj.optInt("idle_timeout_minutes", 30),
             lastUsedAt = obj.optString("last_used_at", ""),
             repoPrivate = repoObj?.optBoolean("private", true) ?: true,
-            rawState = rawStateStr
+            rawState = rawStateStr,
+            machineCode = machineObj?.optString("name", "") ?: ""
         )
     }
 

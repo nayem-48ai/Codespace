@@ -23,7 +23,9 @@ import java.io.File
 import kotlinx.coroutines.CancellationException
 import gh.codespace.ssh.bootstrap.BootstrapManager
 import gh.codespace.ssh.data.CodespaceInfo
+import gh.codespace.ssh.data.CodespaceMachine
 import gh.codespace.ssh.data.CodespaceState
+import gh.codespace.ssh.data.DevcontainerConfigOption
 import gh.codespace.ssh.data.GitHubUser
 import gh.codespace.ssh.data.LocalDocumentItem
 import gh.codespace.ssh.data.RemoteEntry
@@ -99,6 +101,16 @@ data class CodespaceUiState(
     val isLoadingCodespaces: Boolean = false,
     val repositories: List<RepoSummary> = emptyList(),
     val isLoadingRepos: Boolean = false,
+    val availableMachines: List<CodespaceMachine> = emptyList(),
+    val isLoadingMachines: Boolean = false,
+    val machinesError: String? = null,
+    val availableDevcontainers: List<DevcontainerConfigOption> = emptyList(),
+    val isLoadingDevcontainers: Boolean = false,
+    val changeMachineTarget: CodespaceInfo? = null,
+    val changeMachineOptions: List<CodespaceMachine> = emptyList(),
+    val isLoadingChangeMachines: Boolean = false,
+    val changeMachineError: String? = null,
+    val isUpdatingMachine: Boolean = false,
     val isCreatingCodespace: Boolean = false,
     val isPersistSyncing: Boolean = false,
     val persistStatusMessage: String = "",
@@ -456,7 +468,10 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 publicKeyLine = key,
                 title = "Codespace Android (${android.os.Build.MODEL})$suffix"
             )
-            if (res is ApiResult.Error) allOk = false
+            if (res is ApiResult.Error) {
+                allOk = false
+                appendDiag("GitHub SSH key upload note (#${index + 1}): ${res.message} (if 403/404, add write:public_key scope or paste key in github.com/settings/keys)")
+            }
         }
         return allOk
     }
@@ -632,6 +647,166 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun loadRepoCreateOptions(repoFullName: String, branch: String? = null) {
+        val token = _uiState.value.auth.token
+        val cleaned = repoFullName.trim()
+        if (token.isBlank() || !cleaned.contains("/")) {
+            _uiState.update {
+                it.copy(
+                    availableMachines = emptyList(),
+                    isLoadingMachines = false,
+                    machinesError = null,
+                    availableDevcontainers = emptyList(),
+                    isLoadingDevcontainers = false
+                )
+            }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isLoadingMachines = true,
+                    machinesError = null,
+                    isLoadingDevcontainers = true
+                )
+            }
+            val machinesRes = GitHubCodespacesClient.listRepoMachines(
+                token = token,
+                repoFullName = cleaned,
+                ref = branch?.trim()?.takeIf { it.isNotBlank() }
+            )
+            val devcontainersRes = GitHubCodespacesClient.listRepoDevcontainers(
+                token = token,
+                repoFullName = cleaned
+            )
+            _uiState.update { state ->
+                state.copy(
+                    availableMachines = (machinesRes as? ApiResult.Success)?.data ?: emptyList(),
+                    isLoadingMachines = false,
+                    machinesError = (machinesRes as? ApiResult.Error)?.message,
+                    availableDevcontainers = (devcontainersRes as? ApiResult.Success)?.data ?: emptyList(),
+                    isLoadingDevcontainers = false
+                )
+            }
+        }
+    }
+
+    fun openChangeMachineDialog(codespace: CodespaceInfo) {
+        val token = _uiState.value.auth.token
+        _uiState.update {
+            it.copy(
+                changeMachineTarget = codespace,
+                changeMachineOptions = emptyList(),
+                isLoadingChangeMachines = true,
+                changeMachineError = null
+            )
+        }
+        if (token.isBlank()) {
+            _uiState.update { it.copy(isLoadingChangeMachines = false, changeMachineError = "Sign in to GitHub first") }
+            return
+        }
+        viewModelScope.launch {
+            val res = GitHubCodespacesClient.listCodespaceMachines(token, codespace.name)
+            val fallbackRepoMachines = if (res is ApiResult.Error && codespace.repoFullName.contains("/")) {
+                GitHubCodespacesClient.listRepoMachines(
+                    token = token,
+                    repoFullName = codespace.repoFullName,
+                    ref = codespace.branch.takeIf { it.isNotBlank() }
+                )
+            } else {
+                null
+            }
+            when {
+                res is ApiResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            changeMachineOptions = res.data,
+                            isLoadingChangeMachines = false,
+                            changeMachineError = null
+                        )
+                    }
+                }
+                fallbackRepoMachines is ApiResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            changeMachineOptions = fallbackRepoMachines.data,
+                            isLoadingChangeMachines = false,
+                            changeMachineError = null
+                        )
+                    }
+                }
+                res is ApiResult.Error -> {
+                    if (res.isNotFound) {
+                        dismissChangeMachineDialog()
+                        handleMissingCodespace(codespace.name)
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                isLoadingChangeMachines = false,
+                                changeMachineError = res.message
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun dismissChangeMachineDialog() {
+        _uiState.update {
+            it.copy(
+                changeMachineTarget = null,
+                changeMachineOptions = emptyList(),
+                isLoadingChangeMachines = false,
+                changeMachineError = null,
+                isUpdatingMachine = false
+            )
+        }
+    }
+
+    fun changeCodespaceMachine(
+        codespace: CodespaceInfo,
+        machineName: String,
+        restartIfActive: Boolean = true
+    ) {
+        val token = _uiState.value.auth.token
+        if (token.isBlank() || machineName.isBlank()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isUpdatingMachine = true, changeMachineError = null) }
+            when (val res = GitHubCodespacesClient.updateCodespaceMachine(token, codespace.name, machineName)) {
+                is ApiResult.Error -> {
+                    if (res.isNotFound) {
+                        dismissChangeMachineDialog()
+                        handleMissingCodespace(codespace.name)
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                isUpdatingMachine = false,
+                                changeMachineError = res.message
+                            )
+                        }
+                    }
+                }
+                is ApiResult.Success -> {
+                    val updated = res.data
+                    appendDiag("Updated machine type for ${updated.displayName} -> ${updated.machineName}")
+                    dismissChangeMachineDialog()
+                    refreshCodespaces()
+                    if (restartIfActive && (codespace.state == CodespaceState.AVAILABLE || codespace.state == CodespaceState.STARTING)) {
+                        _uiState.update {
+                            it.copy(statusBanner = "Machine updated to ${updated.machineName}; restarting to apply...")
+                        }
+                        restartCodespaceAndConnect(updated.name)
+                    } else {
+                        _uiState.update {
+                            it.copy(statusBanner = "Machine type updated to ${updated.machineName}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fun getPersistKey(): String = store.getOrCreatePersistKey()
 
     fun savePersistKey(newKey: String) {
@@ -641,6 +816,57 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
         store.savePersistKey(newKey)
         _uiState.update { it.copy(statusBanner = "Updated encrypted backup passkey") }
+    }
+
+    fun getSshKeyPassphrase(): String = store.getSshKeyPassphrase()
+
+    fun saveSshKeyPassphrase(passphrase: String) {
+        store.saveSshKeyPassphrase(passphrase)
+        _uiState.update {
+            it.copy(
+                statusBanner = if (passphrase.isEmpty()) "Cleared SSH key passphrase" else "Saved SSH key passphrase"
+            )
+        }
+    }
+
+    fun getAppPublicKeysForDisplay(): String {
+        bootstrapManager.ensureSshKeysHealthy()
+        return bootstrapManager.readAllPublicKeys().joinToString("\n")
+    }
+
+    fun importCustomSshKey(privateKeyPem: String, publicKeyLine: String, passphrase: String) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                bootstrapManager.importCustomSshKeyPair(
+                    privateKeyPem = privateKeyPem,
+                    publicKeyLine = publicKeyLine,
+                    passphrase = passphrase
+                )
+            }
+            res.onSuccess { pubKey ->
+                store.saveSshKeyPassphrase(passphrase)
+                val token = _uiState.value.auth.token
+                var synced = false
+                if (token.isNotBlank()) {
+                    synced = ensureAllPublicKeysRegisteredOnGitHub(token)
+                }
+                appendDiag("Imported custom SSH private key & synced public key to GitHub ($synced)")
+                _uiState.update {
+                    it.copy(
+                        auth = it.auth.copy(sshKeyUploaded = synced || it.auth.sshKeyUploaded),
+                        statusBanner = if (synced) {
+                            "Imported SSH key & registered with GitHub"
+                        } else {
+                            "Imported SSH key (${pubKey.take(28)}...)"
+                        }
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(errorBanner = "SSH key import failed: ${err.message}")
+                }
+            }
+        }
     }
 
     fun injectPersistenceForRepo(repoFullName: String, branch: String? = null) {
@@ -712,6 +938,9 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
     fun createCodespace(
         repoFullName: String,
         branch: String? = null,
+        machine: String? = null,
+        devcontainerPath: String? = null,
+        location: String? = null,
         autoInjectPersist: Boolean = false,
         autoConnect: Boolean = true,
         allowDuplicate: Boolean = false
@@ -795,7 +1024,16 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 ensureAllPublicKeysRegisteredOnGitHub(token)
             }
 
-            when (val res = GitHubCodespacesClient.createCodespace(token, repoFullName, branch)) {
+            when (
+                val res = GitHubCodespacesClient.createCodespace(
+                    token = token,
+                    repoFullName = repoFullName,
+                    ref = branch,
+                    machine = machine,
+                    devcontainerPath = devcontainerPath,
+                    location = location
+                )
+            ) {
                 is ApiResult.Error -> {
                     _uiState.update {
                         it.copy(
@@ -826,6 +1064,8 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
     fun createRepoAndCodespace(
         repoName: String,
         isPrivate: Boolean = true,
+        machine: String? = null,
+        location: String? = null,
         autoInjectPersist: Boolean = false,
         autoConnect: Boolean = true
     ) {
@@ -859,6 +1099,8 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                     createCodespace(
                         repoFullName = repo.fullName,
                         branch = repo.defaultBranch,
+                        machine = machine,
+                        location = location,
                         autoInjectPersist = autoInjectPersist,
                         autoConnect = autoConnect,
                         allowDuplicate = false
@@ -1217,8 +1459,8 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         bootstrapManager.ensureSshKeysHealthy()
 
         updateSessionStatus(session, "Resolving remote user & SSH config...")
-        val cfg = withTimeoutOrNull(11_000L) {
-            tunnelManager.resolveSshConfig(codespace.name, token, timeoutMs = 10_000L)
+        val cfg = withTimeoutOrNull(16_000L) {
+            tunnelManager.resolveSshConfig(codespace.name, token, timeoutMs = 15_000L)
         }
         val resolvedIdentityPath: String?
         if (cfg != null) {
@@ -1238,8 +1480,14 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
             appendDiag("SSH --config timed out for ${codespace.name}; probing candidate users")
         }
 
+        val sshPassphrase = store.getSshKeyPassphrase()
         val identities = bootstrapManager.readIdentityMaterials(preferredIdentityPath = resolvedIdentityPath).map { (name, pair) ->
-            SshIdentityMaterial(name = name, privateKeyPem = pair.first, publicKeyLine = pair.second)
+            SshIdentityMaterial(
+                name = name,
+                privateKeyPem = pair.first,
+                publicKeyLine = pair.second,
+                passphrase = sshPassphrase
+            )
         }
         val fallbackKey = bootstrapManager.readPrivateKey()
         if (identities.isEmpty() && fallbackKey.isBlank()) {
@@ -1271,14 +1519,15 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 appendDiag("[${codespace.repoShortName}] $errLine")
                 updateSessionStatus(session, "${codespace.repoShortName}: $errLine")
             }
-            val result = withTimeoutOrNull(14_000L) {
+            val result = withTimeoutOrNull(40_000L) {
                 session.sshBridge.connectViaGhStdio(
                     username = candidateUser,
                     codespaceName = codespace.name,
                     privateKeyPem = fallbackKey,
                     stdioProxy = proxy,
                     identities = identities,
-                    timeoutMs = 12_000L,
+                    passphrase = sshPassphrase,
+                    timeoutMs = 35_000L,
                     onStage = { stage ->
                         updateSessionStatus(session, stage)
                     }
@@ -1288,7 +1537,7 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 val errTail = proxy.recentStderr()
                 proxy.close()
                 session.sshBridge.disconnect()
-                val msg = if (errTail.isNotBlank()) "SSH tunnel timed out after 14s ($errTail)" else "SSH tunnel timed out after 14s"
+                val msg = if (errTail.isNotBlank()) "SSH tunnel timed out after 40s ($errTail)" else "SSH tunnel timed out after 40s"
                 return Result.failure(IllegalStateException(msg))
             }
             if (result.isSuccess) {
@@ -1308,7 +1557,7 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
             // On first auth failure: register all public keys on GitHub and attempt one-shot `gh codespace ssh` key injection
             if (!didTryGhExecAuthorize) {
                 didTryGhExecAuthorize = true
-                withTimeoutOrNull(6_000L) {
+                withTimeoutOrNull(8_000L) {
                     ensureAllPublicKeysRegisteredOnGitHub(token)
                 }
                 updateSessionStatus(session, "Authorizing SSH public key in container...")
@@ -1317,7 +1566,7 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                     codespaceName = codespace.name,
                     token = token,
                     publicKeys = allPubKeys,
-                    timeoutMs = 12_000L
+                    timeoutMs = 20_000L
                 )
                 if (ghExecRes.success) {
                     appendDiag("[${codespace.repoShortName}] Authorized ${allPubKeys.size} SSH key(s) via gh codespace ssh exec; retrying $candidateUser")
@@ -1325,14 +1574,15 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                         appendDiag("[${codespace.repoShortName}] $errLine")
                         updateSessionStatus(session, "${codespace.repoShortName}: $errLine")
                     }
-                    val retryResult = withTimeoutOrNull(14_000L) {
+                    val retryResult = withTimeoutOrNull(40_000L) {
                         session.sshBridge.connectViaGhStdio(
                             username = candidateUser,
                             codespaceName = codespace.name,
                             privateKeyPem = fallbackKey,
                             stdioProxy = retryProxy,
                             identities = identities,
-                            timeoutMs = 12_000L,
+                            passphrase = sshPassphrase,
+                            timeoutMs = 35_000L,
                             onStage = { stage -> updateSessionStatus(session, stage) }
                         )
                     }
@@ -1351,9 +1601,10 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         val rawErr = lastFailure?.message ?: "Auth fail for methods 'publickey,password'"
+        val fpList = bootstrapManager.computeKeyFingerprints().joinToString(", ") { "${it.first}:${it.second}" }
         return Result.failure(
             IllegalStateException(
-                "SSH publickey auth rejected for ${triedUsers.joinToString("/")} ($rawErr). Verify SSH key permissions or tap Restart so .devcontainer/setup-ssh.sh refreshes ~/.ssh/authorized_keys."
+                "SSH publickey auth rejected for ${triedUsers.joinToString("/")} ($rawErr). Keys [$fpList]. Ensure key is in github.com/settings/keys or Account sheet, set SSH passphrase if encrypted, or tap Restart."
             )
         )
     }
@@ -1533,7 +1784,14 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }
 
-            when (val createdRes = GitHubCodespacesClient.createCodespace(token, cs.repoFullName, cs.branch.takeIf { it.isNotBlank() })) {
+            when (
+                val createdRes = GitHubCodespacesClient.createCodespace(
+                    token = token,
+                    repoFullName = cs.repoFullName,
+                    ref = cs.branch.takeIf { it.isNotBlank() },
+                    machine = cs.machineCode.takeIf { it.isNotBlank() }
+                )
+            ) {
                 is ApiResult.Error -> {
                     _uiState.update {
                         it.copy(isCreatingCodespace = false, errorBanner = "Recreate failed: ${createdRes.message}")
