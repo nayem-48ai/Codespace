@@ -491,7 +491,7 @@ private fun CodespaceCard(
 
     val stateColor = when (cs.state) {
         CodespaceState.AVAILABLE -> EmeraldMint
-        CodespaceState.STARTING, CodespaceState.REBUILDING -> AmberGlow
+        CodespaceState.STARTING, CodespaceState.REBUILDING, CodespaceState.STOPPING -> AmberGlow
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 

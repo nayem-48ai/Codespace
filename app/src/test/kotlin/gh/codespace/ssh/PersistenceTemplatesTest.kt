@@ -293,25 +293,33 @@ class PersistenceTemplatesTest {
     fun terminalCommandHelperCoversAgentsOsFallbackRootAndDiagnostics() {
         val ws = "/workspaces/my-repo"
         val openCodeCmd = TerminalCommandHelper.buildAgentLaunchCommand("opencode", ws)
-        assertTrue(openCodeCmd.contains(".opencode/bin") && openCodeCmd.contains("opencode-backup") && openCodeCmd.contains("opencode.ai/install"))
-        assertTrue(openCodeCmd.contains("apk add --no-cache") && openCodeCmd.contains("apt-get update"))
-        assertTrue(openCodeCmd.contains("opencode --version") && openCodeCmd.contains("nvm.sh") && openCodeCmd.contains("opencode-ai"))
+        assertTrue(openCodeCmd.contains("command -v opencode") && openCodeCmd.contains("opencode.ai/install"))
+        assertTrue(!openCodeCmd.contains("apk add --no-cache") && !openCodeCmd.contains("apt-get update") && !openCodeCmd.contains("restore.sh"))
 
         val codexCmd = TerminalCommandHelper.buildAgentLaunchCommand("codex", ws)
-        assertTrue(codexCmd.contains("@openai/codex") && codexCmd.contains(".npm-global") && codexCmd.contains("restore.sh"))
+        assertTrue(codexCmd.contains("command -v codex") && codexCmd.contains("npm install -g @openai/codex && codex"))
+        assertTrue(!codexCmd.contains("restore.sh"))
 
         val claudeCmd = TerminalCommandHelper.buildAgentLaunchCommand("claude", ws)
-        assertTrue(claudeCmd.contains("@anthropic-ai/claude-code") && claudeCmd.contains("restore.sh"))
+        assertTrue(claudeCmd.contains("command -v claude") && claudeCmd.contains("npm install -g @anthropic-ai/claude-code && claude"))
 
         val geminiCmd = TerminalCommandHelper.buildAgentLaunchCommand("gemini", ws)
-        assertTrue(geminiCmd.contains("@google/gemini-cli") && geminiCmd.contains("restore.sh"))
+        assertTrue(geminiCmd.contains("command -v gemini") && geminiCmd.contains("npm install -g @google/gemini-cli && gemini"))
+
+        assertEquals(
+            "curl -fsSL https://opencode.ai/install | bash",
+            TerminalCommandHelper.buildAgentsInstallCommand(listOf("opencode"))
+        )
+        assertEquals(
+            "npm install -g @openai/codex @anthropic-ai/claude-code",
+            TerminalCommandHelper.buildAgentsInstallCommand(listOf("claude", "codex"))
+        )
+        assertEquals("", TerminalCommandHelper.buildAgentsInstallCommand(emptyList()))
 
         val installAllCmd = TerminalCommandHelper.buildAgentLaunchCommand("install_all", ws)
-        assertTrue(
-            installAllCmd.contains("@openai/codex") &&
-                installAllCmd.contains("@anthropic-ai/claude-code") &&
-                installAllCmd.contains("@google/gemini-cli") &&
-                installAllCmd.contains("opencode")
+        assertEquals(
+            "curl -fsSL https://opencode.ai/install | bash && npm install -g @openai/codex @anthropic-ai/claude-code @google/gemini-cli",
+            installAllCmd
         )
 
         val rootCmd = TerminalCommandHelper.buildCdRootCommand()
@@ -332,6 +340,18 @@ class PersistenceTemplatesTest {
             errorMessage = null
         )
         assertTrue(okDiag.contains("exit=0: OK"))
+    }
+
+    @Test
+    fun codespaceStateParsesShuttingDownAndLifecycleStates() {
+        assertEquals(gh.codespace.ssh.data.CodespaceState.STOPPING, gh.codespace.ssh.data.CodespaceState.fromApi("ShuttingDown"))
+        assertEquals(gh.codespace.ssh.data.CodespaceState.STOPPING, gh.codespace.ssh.data.CodespaceState.fromApi("shutting_down"))
+        assertEquals(gh.codespace.ssh.data.CodespaceState.STOPPING, gh.codespace.ssh.data.CodespaceState.fromApi("Stopping"))
+        assertEquals(gh.codespace.ssh.data.CodespaceState.STOPPING, gh.codespace.ssh.data.CodespaceState.fromApi("Exporting"))
+        assertEquals(gh.codespace.ssh.data.CodespaceState.SHUTDOWN, gh.codespace.ssh.data.CodespaceState.fromApi("Shutdown"))
+        assertEquals(gh.codespace.ssh.data.CodespaceState.STARTING, gh.codespace.ssh.data.CodespaceState.fromApi("Provisioning"))
+        assertEquals(gh.codespace.ssh.data.CodespaceState.REBUILDING, gh.codespace.ssh.data.CodespaceState.fromApi("Restarting"))
+        assertEquals(gh.codespace.ssh.data.CodespaceState.AVAILABLE, gh.codespace.ssh.data.CodespaceState.fromApi("Available"))
     }
 
     @Test

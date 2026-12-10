@@ -11,12 +11,12 @@ enum class CodespaceState(val label: String) {
     UNKNOWN("Unknown");
 
     companion object {
-        fun fromApi(raw: String?): CodespaceState = when (raw?.lowercase()) {
+        fun fromApi(raw: String?): CodespaceState = when (raw?.trim()?.lowercase()) {
             "available" -> AVAILABLE
             "starting", "queued", "provisioning", "awaiting", "creating", "updating" -> STARTING
             "shutdown" -> SHUTDOWN
-            "stopping" -> STOPPING
-            "rebuilding" -> REBUILDING
+            "stopping", "shuttingdown", "shutting_down", "shutting down", "exporting" -> STOPPING
+            "rebuilding", "restarting" -> REBUILDING
             else -> UNKNOWN
         }
     }

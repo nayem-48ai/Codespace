@@ -56,6 +56,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -1068,6 +1069,8 @@ private fun TerminalDrawerContent(
     var customHexInput by remember(selectedColorArgb) {
         mutableStateOf(String.format("#%06X", selectedColorArgb and 0xFFFFFF))
     }
+    val allAgentIds = remember { TerminalCommandHelper.CLI_AGENTS.map { it.id } }
+    var selectedInstallAgents by remember { mutableStateOf(allAgentIds.toSet()) }
 
     Column(
         modifier = Modifier
@@ -1370,19 +1373,101 @@ private fun TerminalDrawerContent(
             }
         }
 
-        FilledTonalButton(
-            onClick = {
-                onSendCommand(
-                    TerminalCommandHelper.buildAgentLaunchCommand("install_all", uiState.remoteWorkspacePath)
-                )
-            },
-            enabled = isPtyRunning,
-            modifier = Modifier
-                .fillMaxWidth()
-                .minimumInteractiveComponentSize()
-                .testTag("drawer_agent_install_all")
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            modifier = Modifier.fillMaxWidth()
         ) {
-            Text("Install CLI Agents Inside Codespace", maxLines = 1, softWrap = false)
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val allSelected = selectedInstallAgents.size == allAgentIds.size
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Install CLI Agents",
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    TextButton(
+                        onClick = {
+                            selectedInstallAgents = if (allSelected) emptySet() else allAgentIds.toSet()
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("drawer_agents_select_all")
+                    ) {
+                        Text(if (allSelected) "Clear All" else "Select All")
+                    }
+                }
+
+                @OptIn(ExperimentalLayoutApi::class)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    TerminalCommandHelper.CLI_AGENTS.forEach { agent ->
+                        val checked = agent.id in selectedInstallAgents
+                        FilterChip(
+                            selected = checked,
+                            onClick = {
+                                selectedInstallAgents = if (checked) {
+                                    selectedInstallAgents - agent.id
+                                } else {
+                                    selectedInstallAgents + agent.id
+                                }
+                            },
+                            label = { Text(agent.displayName, maxLines = 1, softWrap = false) },
+                            leadingIcon = if (checked) {
+                                {
+                                    Icon(
+                                        imageVector = Icons.Filled.Check,
+                                        contentDescription = "${agent.displayName} selected",
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("drawer_install_chip_${agent.id}")
+                        )
+                    }
+                }
+
+                val installLabel = when {
+                    selectedInstallAgents.isEmpty() -> "Select Agent(s) to Install"
+                    selectedInstallAgents.size == allAgentIds.size -> "Install All 4 CLI Agents"
+                    selectedInstallAgents.size == 1 -> {
+                        val single = TerminalCommandHelper.CLI_AGENTS.first { it.id in selectedInstallAgents }
+                        "Install ${single.displayName}"
+                    }
+                    else -> "Install ${selectedInstallAgents.size} Selected Agents"
+                }
+
+                FilledTonalButton(
+                    onClick = {
+                        val cmd = TerminalCommandHelper.buildAgentsInstallCommand(selectedInstallAgents)
+                        if (cmd.isNotBlank()) {
+                            onSendCommand(cmd)
+                        }
+                    },
+                    enabled = isPtyRunning && selectedInstallAgents.isNotEmpty(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("drawer_agent_install_all")
+                ) {
+                    Text(installLabel, maxLines = 1, softWrap = false)
+                }
+            }
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -83,69 +83,50 @@ object TerminalCommandHelper {
         }
     }
 
-    fun buildAgentLaunchCommand(agent: String, workspacePath: String): String {
-        val restorePrefix = buildFallbackBackupRestoreSnippet(workspacePath)
+    data class CliAgentOption(
+        val id: String,
+        val displayName: String,
+        val installTarget: String
+    )
+
+    val CLI_AGENTS: List<CliAgentOption> = listOf(
+        CliAgentOption("opencode", "OpenCode", "opencode.ai"),
+        CliAgentOption("codex", "Codex", "@openai/codex"),
+        CliAgentOption("claude", "Claude", "@anthropic-ai/claude-code"),
+        CliAgentOption("gemini", "Gemini", "@google/gemini-cli")
+    )
+
+    fun buildAgentLaunchCommand(agent: String, workspacePath: String = ""): String {
         return when (agent.lowercase()) {
-            "opencode" -> buildString {
-                append(PATH_EXPANSION).append("; ")
-                append(restorePrefix).append("; ")
-                append("if ! command -v opencode >/dev/null 2>&1 || ! opencode --version >/dev/null 2>&1; then ")
-                append("echo '[opencode] Not found or unusable in PATH; installing...'; ")
-                append(ENSURE_NODE_AND_CURL_SNIPPET).append("; ")
-                append("(curl -fsSL https://opencode.ai/install | bash) || true; ")
-                append(PATH_EXPANSION).append("; hash -r 2>/dev/null || true; ")
-                append("if ! command -v opencode >/dev/null 2>&1 || ! opencode --version >/dev/null 2>&1; then ")
-                append("npm install -g opencode-ai; hash -r 2>/dev/null || true; ")
-                append("fi; ")
-                append("fi; ")
-                append("if command -v opencode >/dev/null 2>&1; then opencode; else echo 'opencode install failed — check network or npm output'; fi")
-            }
-            "codex" -> buildString {
-                append(PATH_EXPANSION).append("; ")
-                append(restorePrefix).append("; ")
-                append("if ! command -v codex >/dev/null 2>&1; then ")
-                append("echo '[codex] Not found in PATH; installing @openai/codex...'; ")
-                append(ENSURE_NODE_AND_CURL_SNIPPET).append("; ")
-                append("npm install -g @openai/codex; hash -r 2>/dev/null || true; ")
-                append("fi; ")
-                append("if command -v codex >/dev/null 2>&1; then codex; else echo 'codex install failed — check network or npm output'; fi")
-            }
-            "claude" -> buildString {
-                append(PATH_EXPANSION).append("; ")
-                append(restorePrefix).append("; ")
-                append("if ! command -v claude >/dev/null 2>&1; then ")
-                append("echo '[claude] Not found in PATH; installing @anthropic-ai/claude-code...'; ")
-                append(ENSURE_NODE_AND_CURL_SNIPPET).append("; ")
-                append("npm install -g @anthropic-ai/claude-code; hash -r 2>/dev/null || true; ")
-                append("fi; ")
-                append("if command -v claude >/dev/null 2>&1; then claude; else echo 'claude install failed — check network or npm output'; fi")
-            }
-            "gemini" -> buildString {
-                append(PATH_EXPANSION).append("; ")
-                append(restorePrefix).append("; ")
-                append("if ! command -v gemini >/dev/null 2>&1; then ")
-                append("echo '[gemini] Not found in PATH; installing @google/gemini-cli...'; ")
-                append(ENSURE_NODE_AND_CURL_SNIPPET).append("; ")
-                append("npm install -g @google/gemini-cli; hash -r 2>/dev/null || true; ")
-                append("fi; ")
-                append("if command -v gemini >/dev/null 2>&1; then gemini; else echo 'gemini install failed — check network or npm output'; fi")
-            }
-            "install_all" -> buildString {
-                append(PATH_EXPANSION).append("; ")
-                append(ENSURE_NODE_AND_CURL_SNIPPET).append("; ")
-                append(restorePrefix).append("; ")
-                append("echo '[agents] Installing/updating OpenCode, Codex, Claude, Gemini...'; ")
-                append("if ! command -v opencode >/dev/null 2>&1 || ! opencode --version >/dev/null 2>&1; then ")
-                append("(curl -fsSL https://opencode.ai/install | bash) || true; ")
-                append(PATH_EXPANSION).append("; hash -r 2>/dev/null || true; ")
-                append("if ! command -v opencode >/dev/null 2>&1 || ! opencode --version >/dev/null 2>&1; then npm install -g opencode-ai; fi; ")
-                append("fi; ")
-                append("npm install -g @openai/codex @anthropic-ai/claude-code @google/gemini-cli; ")
-                append(PATH_EXPANSION).append("; hash -r 2>/dev/null || true; ")
-                append("for _c in opencode codex claude gemini; do command -v \"\$_c\" >/dev/null 2>&1 && echo \"[ok] \$_c -> \$(command -v \$_c)\" || echo \"[missing] \$_c\"; done")
-            }
+            "opencode" -> "if command -v opencode >/dev/null 2>&1; then opencode; " +
+                "elif [ -x \"\$HOME/.opencode/bin/opencode\" ]; then \"\$HOME/.opencode/bin/opencode\"; " +
+                "else curl -fsSL https://opencode.ai/install | bash && \"\$HOME/.opencode/bin/opencode\"; fi"
+            "codex" -> "if command -v codex >/dev/null 2>&1; then codex; else npm install -g @openai/codex && codex; fi"
+            "claude" -> "if command -v claude >/dev/null 2>&1; then claude; else npm install -g @anthropic-ai/claude-code && claude; fi"
+            "gemini" -> "if command -v gemini >/dev/null 2>&1; then gemini; else npm install -g @google/gemini-cli && gemini; fi"
+            "install_all" -> buildAgentsInstallCommand(CLI_AGENTS.map { it.id })
             else -> agent
         }
+    }
+
+    fun buildAgentsInstallCommand(selectedAgents: Collection<String>): String {
+        val selected = CLI_AGENTS.map { it.id }.filter { id ->
+            selectedAgents.any { it.equals(id, ignoreCase = true) }
+        }
+        if (selected.isEmpty()) return ""
+        val steps = mutableListOf<String>()
+        if ("opencode" in selected) {
+            steps += "curl -fsSL https://opencode.ai/install | bash"
+        }
+        val npmPackages = buildList {
+            if ("codex" in selected) add("@openai/codex")
+            if ("claude" in selected) add("@anthropic-ai/claude-code")
+            if ("gemini" in selected) add("@google/gemini-cli")
+        }
+        if (npmPackages.isNotEmpty()) {
+            steps += "npm install -g ${npmPackages.joinToString(" ")}"
+        }
+        return steps.joinToString(" && ")
     }
 
     fun buildCdRootCommand(): String {
