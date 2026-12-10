@@ -135,6 +135,7 @@ fun FileBridgeScreen(
 
     var activeActionEntry by remember { mutableStateOf<RemoteEntry?>(null) }
     var pendingDownloadEntry by remember { mutableStateOf<RemoteEntry?>(null) }
+    var pendingDownloadFolder by remember { mutableStateOf<RemoteEntry?>(null) }
     var pendingDownloadBatch by remember { mutableStateOf<List<RemoteEntry>>(emptyList()) }
 
     var showNewFolderDialog by remember { mutableStateOf(false) }
@@ -178,8 +179,16 @@ fun FileBridgeScreen(
     ) { treeUri: Uri? ->
         if (treeUri != null) {
             viewModel.uploadFolderUri(treeUri)
-        } else {
-            showFolderAccessHelper = true
+        }
+    }
+
+    val folderDownloadPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri: Uri? ->
+        val folder = pendingDownloadFolder
+        pendingDownloadFolder = null
+        if (treeUri != null && folder != null) {
+            viewModel.downloadRemoteFolderToTreeUri(folder, treeUri)
         }
     }
 
@@ -268,21 +277,29 @@ fun FileBridgeScreen(
     }
 
     fun triggerSmartDownload(entries: List<RemoteEntry>) {
-        val files = entries.filter { !it.isDirectory }
-        if (files.isEmpty()) return
+        if (entries.isEmpty()) return
         val canWriteLocalPane = (uiState.hasAllFilesAccess && uiState.localDirectoryPath.isNotBlank() && !uiState.localPickedOnlyMode) ||
             (uiState.localFolderUri.isNotBlank() && uiState.localFolderWritable && !uiState.localPickedOnlyMode)
         if (canWriteLocalPane) {
-            viewModel.downloadRemoteEntriesToLocalFolder(files)
+            viewModel.downloadRemoteEntriesToLocalFolder(entries)
             selectedRemotePaths = emptySet()
-        } else if (files.size == 1) {
-            pendingDownloadEntry = files.first()
-            downloadCreator.launch(files.first().name)
+        } else if (entries.size == 1 && entries.first().isDirectory) {
+            val folder = entries.first()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                viewModel.downloadRemoteFolderToDefault(folder)
+                selectedRemotePaths = emptySet()
+            } else {
+                pendingDownloadFolder = folder
+                folderDownloadPicker.launch(downloadsInitialTreeUri())
+            }
+        } else if (entries.size == 1) {
+            pendingDownloadEntry = entries.first()
+            downloadCreator.launch(entries.first().name)
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            viewModel.downloadRemoteEntriesToDownloadsPublic(files)
+            viewModel.downloadRemoteEntriesToDownloadsPublic(entries)
             selectedRemotePaths = emptySet()
         } else {
-            pendingDownloadBatch = files
+            pendingDownloadBatch = entries
             batchDownloadTreePicker.launch(downloadsInitialTreeUri())
         }
     }
@@ -523,6 +540,20 @@ fun FileBridgeScreen(
                     pendingDownloadEntry = entry
                     downloadCreator.launch(entry.name)
                 },
+                onDownloadFolderDefault = {
+                    activeActionEntry = null
+                    if (hasWritableLocalTarget || Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        viewModel.downloadRemoteFolderToDefault(entry)
+                    } else {
+                        pendingDownloadFolder = entry
+                        folderDownloadPicker.launch(downloadsInitialTreeUri())
+                    }
+                },
+                onDownloadFolderAs = {
+                    activeActionEntry = null
+                    pendingDownloadFolder = entry
+                    folderDownloadPicker.launch(downloadsInitialTreeUri())
+                },
                 onOpen = {
                     activeActionEntry = null
                     viewModel.openRemoteFileWithPreview(entry) { uri, mime ->
@@ -668,7 +699,9 @@ fun FileBridgeScreen(
                 IconButton(
                     onClick = { folderUploadPicker.launch(downloadsInitialTreeUri()) },
                     enabled = isSshConnected,
-                    modifier = Modifier.size(40.dp)
+                    modifier = Modifier
+                        .size(40.dp)
+                        .testTag("sftp_upload_folder_button")
                 ) {
                     Icon(Icons.Filled.DriveFolderUpload, contentDescription = "Upload folder", modifier = Modifier.size(19.dp))
                 }
@@ -942,7 +975,13 @@ private fun TransferQueueBanner(transfers: List<TransferRecord>) {
                     )
                     Text(
                         text = when (t.status) {
-                            TransferStatus.IN_PROGRESS -> formatBytes(t.bytesTransferred)
+                            TransferStatus.IN_PROGRESS -> {
+                                if (t.totalBytes > 0L) {
+                                    "${formatBytes(t.bytesTransferred)} / ${formatBytes(t.totalBytes)}"
+                                } else {
+                                    formatBytes(t.bytesTransferred)
+                                }
+                            }
                             TransferStatus.COMPLETED -> "Done"
                             TransferStatus.FAILED -> "Failed"
                         },
@@ -953,6 +992,16 @@ private fun TransferQueueBanner(transfers: List<TransferRecord>) {
                             TransferStatus.FAILED -> MaterialTheme.colorScheme.error
                             TransferStatus.IN_PROGRESS -> MaterialTheme.colorScheme.primary
                         }
+                    )
+                }
+                if (t.status == TransferStatus.IN_PROGRESS && t.detail.isNotBlank()) {
+                    Text(
+                        text = t.detail,
+                        fontFamily = MonoFontFamily,
+                        fontSize = 10.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 if (t.status == TransferStatus.IN_PROGRESS) {
@@ -1236,7 +1285,7 @@ private fun RemoteSftpPane(
                         IconButton(onClick = onSelectAll, modifier = Modifier.size(38.dp)) {
                             Icon(Icons.Filled.SelectAll, contentDescription = "Select all", modifier = Modifier.size(18.dp))
                         }
-                        if (selectedEntries.any { !it.isDirectory }) {
+                        if (selectedEntries.isNotEmpty()) {
                             IconButton(onClick = { onBatchDownload(selectedEntries) }, modifier = Modifier.size(38.dp)) {
                                 Icon(Icons.Filled.Download, contentDescription = "Download selected", tint = EmeraldMint, modifier = Modifier.size(18.dp))
                             }
@@ -1621,6 +1670,8 @@ private fun RemoteEntryActionSheet(
     onEditInCodeEditor: () -> Unit,
     onDownloadToPane: () -> Unit,
     onDownloadSaveAs: () -> Unit,
+    onDownloadFolderDefault: () -> Unit,
+    onDownloadFolderAs: () -> Unit,
     onOpen: () -> Unit,
     onRename: () -> Unit,
     onExtract: () -> Unit,
@@ -1659,7 +1710,22 @@ private fun RemoteEntryActionSheet(
         )
         HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
 
-        if (!entry.isDirectory) {
+        if (entry.isDirectory) {
+            ActionSheetRow(
+                icon = Icons.Filled.Download,
+                label = if (hasLocalFolder) "Download Folder to $localFolderName" else "Download Folder",
+                tint = EmeraldMint,
+                modifier = Modifier.testTag("action_download_folder"),
+                onClick = onDownloadFolderDefault
+            )
+            ActionSheetRow(
+                icon = Icons.Filled.FolderOpen,
+                label = "Download Folder As...",
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.testTag("action_download_folder_as"),
+                onClick = onDownloadFolderAs
+            )
+        } else {
             if (isEditableText) {
                 ActionSheetRow(
                     icon = Icons.Filled.Code,
@@ -1724,10 +1790,11 @@ private fun ActionSheetRow(
     icon: ImageVector,
     label: String,
     tint: Color,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .height(48.dp)
             .clickable(onClick = onClick)

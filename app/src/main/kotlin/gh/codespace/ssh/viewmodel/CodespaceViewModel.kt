@@ -43,11 +43,14 @@ import gh.codespace.ssh.network.TokenPollResult
 import gh.codespace.ssh.persistence.CodespacePersistenceTemplates
 import gh.codespace.ssh.persistence.TerminalCommandHelper
 import gh.codespace.ssh.ssh.CodespaceKeepAliveService
+import gh.codespace.ssh.ssh.FolderTransferProgress
+import gh.codespace.ssh.ssh.FolderTransferResult
 import gh.codespace.ssh.ssh.InternalTunnelManager
 import gh.codespace.ssh.ssh.SshBridgeManager
 import gh.codespace.ssh.ssh.SshIdentityMaterial
 import gh.codespace.ssh.ssh.TerminalEmulator
 import gh.codespace.ssh.ssh.TerminalSnapshot
+import java.io.OutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -1431,6 +1434,27 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 session.isConnected = true
                 session.lastError = null
                 store.saveLastActiveCodespace(current.name)
+                if (current.idleTimeoutMinutes < 240) {
+                    viewModelScope.launch {
+                        when (val timeoutRes = GitHubCodespacesClient.updateCodespaceIdleTimeout(token, current.name, 240)) {
+                            is ApiResult.Success -> {
+                                val updated = timeoutRes.data
+                                session.codespace = updated
+                                _uiState.update { state ->
+                                    state.copy(
+                                        codespaces = state.codespaces.map { cs ->
+                                            if (cs.name == updated.name) updated else cs
+                                        }
+                                    )
+                                }
+                                appendDiag("[${current.repoShortName}] Idle timeout configured to ${updated.idleTimeoutMinutes}m")
+                            }
+                            is ApiResult.Error -> {
+                                appendDiag("[${current.repoShortName}] Idle timeout note: ${timeoutRes.message}")
+                            }
+                        }
+                    }
+                }
                 updateSessionStatus(session, "Syncing workspace hooks...")
 
                 // Sync local public keys into container authorized_keys, enable /root sudo/doas helper, & provision backup/restore
@@ -1955,6 +1979,10 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         val ws = session.remoteWorkspacePath
+        // Retire conflicting legacy .persist scripts before writing unified .devcontainer scripts
+        session.sshBridge.executeCommand(
+            "rm -f ${shellQuote("$ws/.persist/sync.sh")} ${shellQuote("$ws/.persist/auto-backup.sh")} ${shellQuote("$ws/.persist/sync.log")} 2>/dev/null || true"
+        ) { _, _ -> }
         val existingRes = mutableListOf<String>()
         session.sshBridge.executeCommand(
             "if [ -f ${shellQuote("$ws/.devcontainer/devcontainer.json")} ]; then cat ${shellQuote("$ws/.devcontainer/devcontainer.json")}; fi"
@@ -2917,7 +2945,10 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun uploadFolderUri(treeUri: Uri) {
-        val name = _uiState.value.activeSessionName ?: return
+        val name = _uiState.value.activeSessionName ?: run {
+            _uiState.update { it.copy(errorBanner = "Connect a Codespace first") }
+            return
+        }
         val session = sessions[name] ?: return
         val doc = if (treeUri.scheme == "file") {
             val filePath = treeUri.path ?: return
@@ -2925,25 +2956,44 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         } else {
             DocumentFile.fromTreeUri(appContext, treeUri)
         } ?: return
-        val folderName = doc.name ?: "folder"
+        val folderName = doc.name?.ifBlank { "folder" } ?: "folder"
         val remoteDir = session.currentRemotePath
         val transferId = UUID.randomUUID().toString()
         upsertTransfer(
             TransferRecord(
                 id = transferId,
-                fileName = "$folderName/ (folder)",
+                fileName = "$folderName/ (scanning...)",
                 remotePath = "$remoteDir/$folderName",
                 direction = TransferDirection.UPLOAD,
                 bytesTransferred = 0L,
                 totalBytes = 0L,
-                status = TransferStatus.IN_PROGRESS
+                status = TransferStatus.IN_PROGRESS,
+                detail = "Scanning local folder..."
             )
         )
         viewModelScope.launch {
-            session.sshBridge.uploadFolder(appContext, doc, remoteDir) { transferred ->
-                updateTransferProgress(transferId, transferred)
-            }.onSuccess { target ->
-                completeTransfer(transferId, 0L, "Uploaded folder to $target")
+            session.sshBridge.uploadFolder(appContext, doc, remoteDir) { prog ->
+                updateTransferFolderProgress(
+                    id = transferId,
+                    bytesTransferred = prog.bytesTransferred,
+                    totalBytes = prog.totalBytes,
+                    fileNameLabel = "$folderName/ (${prog.completedFiles}/${prog.totalFiles})",
+                    detail = prog.currentFileName
+                )
+            }.onSuccess { result ->
+                if (result.failedFiles.isEmpty()) {
+                    completeTransfer(
+                        transferId,
+                        result.totalBytes,
+                        "Uploaded ${result.transferredFiles} file(s) from $folderName/ to ${result.targetLocation}"
+                    )
+                } else if (result.transferredFiles > 0) {
+                    val summary = "Uploaded ${result.transferredFiles}/${result.totalFiles} files (${result.failedFiles.size} failed)"
+                    completeTransfer(transferId, result.totalBytes, summary)
+                    appendDiag("[Upload Folder] Failed items: ${result.failedFiles.joinToString("; ")}")
+                } else {
+                    failTransfer(transferId, "Folder upload failed: ${result.failedFiles.first()}")
+                }
                 loadRemoteDirectoryForSession(session, remoteDir, fallbackToHome = false)
             }.onFailure { err ->
                 failTransfer(transferId, err.message ?: "Folder upload failed")
@@ -2978,6 +3028,310 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun downloadRemoteFolderToDefault(entry: RemoteEntry) {
+        if (!entry.isDirectory) return
+        val state = _uiState.value
+        if (state.hasAllFilesAccess && state.localDirectoryPath.isNotBlank() && !state.localPickedOnlyMode) {
+            downloadRemoteFolderToFileDirectory(entry, state.localDirectoryPath)
+            return
+        }
+        val uriStr = state.localFolderUri
+        if (uriStr.isNotBlank() && state.localFolderWritable && !state.localPickedOnlyMode) {
+            downloadRemoteFolderToTreeUri(entry, Uri.parse(uriStr))
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            downloadRemoteFolderToDownloadsPublic(entry)
+        } else {
+            _uiState.update { it.copy(errorBanner = "Choose a writable Android folder to save ${entry.name}/") }
+        }
+    }
+
+    fun downloadRemoteFolderToTreeUri(entry: RemoteEntry, treeUri: Uri) {
+        if (!entry.isDirectory) return
+        val name = _uiState.value.activeSessionName ?: run {
+            _uiState.update { it.copy(errorBanner = "Connect a Codespace first") }
+            return
+        }
+        val session = sessions[name] ?: return
+        viewModelScope.launch {
+            val baseTree = withContext(Dispatchers.IO) { DocumentFile.fromTreeUri(appContext, treeUri) }
+            if (baseTree == null || !baseTree.exists() || !baseTree.canWrite()) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    _uiState.update { it.copy(statusBanner = "Folder was read-only; saving ${entry.name}/ to Downloads/Codespace") }
+                    downloadRemoteFolderToDownloadsPublic(entry)
+                } else {
+                    _uiState.update { it.copy(errorBanner = "Selected Android folder is not writable") }
+                }
+                return@launch
+            }
+
+            val rootFolderDoc: DocumentFile = withContext(Dispatchers.IO) {
+                baseTree.findFile(entry.name)?.takeIf { it.isDirectory }
+                    ?: baseTree.createDirectory(entry.name)
+            } ?: run {
+                _uiState.update { it.copy(errorBanner = "Cannot create folder ${entry.name} in destination") }
+                return@launch
+            }
+
+            val transferId = UUID.randomUUID().toString()
+            val targetLabel = "${baseTree.name ?: "Android Folder"}/${entry.name}"
+            upsertTransfer(
+                TransferRecord(
+                    id = transferId,
+                    fileName = "${entry.name}/ (scanning...)",
+                    remotePath = entry.fullPath,
+                    direction = TransferDirection.DOWNLOAD,
+                    bytesTransferred = 0L,
+                    totalBytes = 0L,
+                    status = TransferStatus.IN_PROGRESS,
+                    detail = "Scanning remote folder..."
+                )
+            )
+
+            val dirCache = ConcurrentHashMap<String, DocumentFile>()
+            dirCache[""] = rootFolderDoc
+
+            fun ensureSafDir(relSubdir: String): DocumentFile? {
+                if (relSubdir.isBlank()) return rootFolderDoc
+                dirCache[relSubdir]?.let { return it }
+                var currentPath = ""
+                var currentDoc: DocumentFile = rootFolderDoc
+                for (segment in relSubdir.split('/').filter { it.isNotBlank() }) {
+                    currentPath = if (currentPath.isEmpty()) segment else "$currentPath/$segment"
+                    val cached = dirCache[currentPath]
+                    if (cached != null) {
+                        currentDoc = cached
+                    } else {
+                        val existing = currentDoc.findFile(segment)
+                        val created = when {
+                            existing != null && existing.isDirectory -> existing
+                            existing != null -> {
+                                existing.delete()
+                                currentDoc.createDirectory(segment)
+                            }
+                            else -> currentDoc.createDirectory(segment)
+                        } ?: return null
+                        dirCache[currentPath] = created
+                        currentDoc = created
+                    }
+                }
+                return currentDoc
+            }
+
+            session.sshBridge.downloadFolder(
+                remoteFolderPath = entry.fullPath,
+                targetLocationLabel = targetLabel,
+                onPrepareSubdir = { relSubdir -> ensureSafDir(relSubdir) },
+                onOpenFileOutput = { relFilePath, fileName ->
+                    val parentRel = relFilePath.substringBeforeLast('/', "")
+                    val parentDoc = ensureSafDir(parentRel) ?: return@downloadFolder null
+                    parentDoc.findFile(fileName)?.delete()
+                    val created = parentDoc.createFile(guessMimeType(fileName), fileName) ?: return@downloadFolder null
+                    appContext.contentResolver.openOutputStream(created.uri, "w")
+                },
+                onProgress = { prog ->
+                    updateTransferFolderProgress(
+                        id = transferId,
+                        bytesTransferred = prog.bytesTransferred,
+                        totalBytes = prog.totalBytes,
+                        fileNameLabel = "${entry.name}/ (${prog.completedFiles}/${prog.totalFiles})",
+                        detail = prog.currentFileName
+                    )
+                }
+            ).onSuccess { result ->
+                if (result.failedFiles.isEmpty()) {
+                    completeTransfer(
+                        transferId,
+                        result.totalBytes,
+                        "Downloaded ${result.transferredFiles} file(s) to $targetLabel"
+                    )
+                } else if (result.transferredFiles > 0) {
+                    val summary = "Downloaded ${result.transferredFiles}/${result.totalFiles} files to $targetLabel (${result.failedFiles.size} failed)"
+                    completeTransfer(transferId, result.totalBytes, summary)
+                    appendDiag("[Download Folder] Failed items: ${result.failedFiles.joinToString("; ")}")
+                } else {
+                    failTransfer(transferId, "Folder download failed: ${result.failedFiles.first()}")
+                }
+                if (treeUri.toString() == _uiState.value.localFolderUri) {
+                    loadLocalFolder(treeUri)
+                }
+            }.onFailure { err ->
+                failTransfer(transferId, err.message ?: "Folder download failed")
+            }
+        }
+    }
+
+    private fun downloadRemoteFolderToFileDirectory(entry: RemoteEntry, dirPath: String) {
+        val name = _uiState.value.activeSessionName ?: run {
+            _uiState.update { it.copy(errorBanner = "Connect a Codespace first") }
+            return
+        }
+        val session = sessions[name] ?: return
+        viewModelScope.launch {
+            val baseDir = File(dirPath)
+            if (!baseDir.exists() || !baseDir.isDirectory || !baseDir.canWrite()) {
+                _uiState.update { it.copy(errorBanner = "Local directory is not writable: $dirPath") }
+                return@launch
+            }
+            val destRoot = File(baseDir, entry.name)
+            withContext(Dispatchers.IO) { destRoot.mkdirs() }
+
+            val transferId = UUID.randomUUID().toString()
+            val targetLabel = "${baseDir.name}/${entry.name}"
+            upsertTransfer(
+                TransferRecord(
+                    id = transferId,
+                    fileName = "${entry.name}/ (scanning...)",
+                    remotePath = entry.fullPath,
+                    direction = TransferDirection.DOWNLOAD,
+                    bytesTransferred = 0L,
+                    totalBytes = 0L,
+                    status = TransferStatus.IN_PROGRESS,
+                    detail = "Scanning remote folder..."
+                )
+            )
+
+            session.sshBridge.downloadFolder(
+                remoteFolderPath = entry.fullPath,
+                targetLocationLabel = targetLabel,
+                onPrepareSubdir = { relSubdir ->
+                    val dir = if (relSubdir.isBlank()) destRoot else File(destRoot, relSubdir)
+                    dir.mkdirs()
+                },
+                onOpenFileOutput = { relFilePath, _ ->
+                    val outFile = File(destRoot, relFilePath)
+                    outFile.parentFile?.mkdirs()
+                    outFile.outputStream()
+                },
+                onProgress = { prog ->
+                    updateTransferFolderProgress(
+                        id = transferId,
+                        bytesTransferred = prog.bytesTransferred,
+                        totalBytes = prog.totalBytes,
+                        fileNameLabel = "${entry.name}/ (${prog.completedFiles}/${prog.totalFiles})",
+                        detail = prog.currentFileName
+                    )
+                }
+            ).onSuccess { result ->
+                if (result.failedFiles.isEmpty()) {
+                    completeTransfer(
+                        transferId,
+                        result.totalBytes,
+                        "Downloaded ${result.transferredFiles} file(s) to $targetLabel"
+                    )
+                } else if (result.transferredFiles > 0) {
+                    val summary = "Downloaded ${result.transferredFiles}/${result.totalFiles} files to $targetLabel (${result.failedFiles.size} failed)"
+                    completeTransfer(transferId, result.totalBytes, summary)
+                    appendDiag("[Download Folder] Failed items: ${result.failedFiles.joinToString("; ")}")
+                } else {
+                    failTransfer(transferId, "Folder download failed: ${result.failedFiles.first()}")
+                }
+                loadLocalFilePath(dirPath)
+            }.onFailure { err ->
+                failTransfer(transferId, err.message ?: "Folder download failed")
+            }
+        }
+    }
+
+    fun downloadRemoteFolderToDownloadsPublic(entry: RemoteEntry) {
+        if (!entry.isDirectory) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            _uiState.update { it.copy(errorBanner = "Choose a destination folder on Android 8/9") }
+            return
+        }
+        val name = _uiState.value.activeSessionName ?: run {
+            _uiState.update { it.copy(errorBanner = "Connect a Codespace first") }
+            return
+        }
+        val session = sessions[name] ?: return
+        val transferId = UUID.randomUUID().toString()
+        val targetLabel = "Downloads/Codespace/${entry.name}"
+        upsertTransfer(
+            TransferRecord(
+                id = transferId,
+                fileName = "${entry.name}/ (scanning...)",
+                remotePath = entry.fullPath,
+                direction = TransferDirection.DOWNLOAD,
+                bytesTransferred = 0L,
+                totalBytes = 0L,
+                status = TransferStatus.IN_PROGRESS,
+                detail = "Scanning remote folder..."
+            )
+        )
+
+        val pendingUris = ConcurrentHashMap<String, Uri>()
+        viewModelScope.launch {
+            session.sshBridge.downloadFolder(
+                remoteFolderPath = entry.fullPath,
+                targetLocationLabel = targetLabel,
+                onPrepareSubdir = { _ -> },
+                onOpenFileOutput = { relFilePath, fileName ->
+                    val parentRel = relFilePath.substringBeforeLast('/', "")
+                    val mediaRelPath = if (parentRel.isBlank()) {
+                        "${Environment.DIRECTORY_DOWNLOADS}/Codespace/${entry.name}"
+                    } else {
+                        "${Environment.DIRECTORY_DOWNLOADS}/Codespace/${entry.name}/$parentRel"
+                    }
+                    val resolvedMime = guessMimeType(fileName).let { if (it == "*/*") "application/octet-stream" else it }
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                        put(MediaStore.Downloads.MIME_TYPE, resolvedMime)
+                        put(MediaStore.Downloads.RELATIVE_PATH, mediaRelPath)
+                        put(MediaStore.Downloads.IS_PENDING, 1)
+                    }
+                    val uri = appContext.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: return@downloadFolder null
+                    val stream = runCatching { appContext.contentResolver.openOutputStream(uri, "w") }.getOrNull()
+                    if (stream == null) {
+                        runCatching { appContext.contentResolver.delete(uri, null, null) }
+                        return@downloadFolder null
+                    }
+                    pendingUris[relFilePath] = uri
+                    stream
+                },
+                onFinalizeFile = { relFilePath, success ->
+                    val uri = pendingUris.remove(relFilePath) ?: return@downloadFolder
+                    if (success) {
+                        val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                        runCatching { appContext.contentResolver.update(uri, done, null, null) }
+                    } else {
+                        runCatching { appContext.contentResolver.delete(uri, null, null) }
+                    }
+                },
+                onProgress = { prog ->
+                    updateTransferFolderProgress(
+                        id = transferId,
+                        bytesTransferred = prog.bytesTransferred,
+                        totalBytes = prog.totalBytes,
+                        fileNameLabel = "${entry.name}/ (${prog.completedFiles}/${prog.totalFiles})",
+                        detail = prog.currentFileName
+                    )
+                }
+            ).onSuccess { result ->
+                if (result.failedFiles.isEmpty()) {
+                    completeTransfer(
+                        transferId,
+                        result.totalBytes,
+                        "Downloaded ${result.transferredFiles} file(s) to $targetLabel"
+                    )
+                } else if (result.transferredFiles > 0) {
+                    val summary = "Downloaded ${result.transferredFiles}/${result.totalFiles} files to $targetLabel (${result.failedFiles.size} failed)"
+                    completeTransfer(transferId, result.totalBytes, summary)
+                    appendDiag("[Download Folder] Failed items: ${result.failedFiles.joinToString("; ")}")
+                } else {
+                    failTransfer(transferId, "Folder download failed: ${result.failedFiles.first()}")
+                }
+            }.onFailure { err ->
+                pendingUris.values.forEach { uri ->
+                    runCatching { appContext.contentResolver.delete(uri, null, null) }
+                }
+                pendingUris.clear()
+                failTransfer(transferId, err.message ?: "Folder download failed")
+            }
+        }
+    }
+
     fun uploadLocalItems(items: List<LocalDocumentItem>) {
         items.forEach { item ->
             if (item.isDirectory) uploadFolderUri(item.uri)
@@ -2987,20 +3341,26 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun downloadRemoteEntriesToLocalFolder(entries: List<RemoteEntry>) {
         val state = _uiState.value
+        val files = entries.filter { !it.isDirectory }
+        val dirs = entries.filter { it.isDirectory }
         if (state.hasAllFilesAccess && state.localDirectoryPath.isNotBlank() && !state.localPickedOnlyMode) {
-            downloadMultipleToFileDirectory(entries, state.localDirectoryPath)
+            if (files.isNotEmpty()) downloadMultipleToFileDirectory(files, state.localDirectoryPath)
+            dirs.forEach { downloadRemoteFolderToFileDirectory(it, state.localDirectoryPath) }
             return
         }
         val uriStr = state.localFolderUri
         if (uriStr.isBlank() || !state.localFolderWritable) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                downloadRemoteEntriesToDownloadsPublic(entries)
+                if (files.isNotEmpty()) downloadRemoteEntriesToDownloadsPublic(files)
+                dirs.forEach { downloadRemoteFolderToDownloadsPublic(it) }
             } else {
                 _uiState.update { it.copy(errorBanner = "Grant storage access or choose a writable Android folder first") }
             }
             return
         }
-        downloadMultipleToTreeUri(entries, Uri.parse(uriStr))
+        val treeUri = Uri.parse(uriStr)
+        if (files.isNotEmpty()) downloadMultipleToTreeUri(files, treeUri)
+        dirs.forEach { downloadRemoteFolderToTreeUri(it, treeUri) }
     }
 
     private fun downloadMultipleToFileDirectory(entries: List<RemoteEntry>, dirPath: String) {
@@ -3051,107 +3411,115 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         val name = _uiState.value.activeSessionName ?: return
         val session = sessions[name] ?: return
         val fileEntries = entries.filter { !it.isDirectory }
-        if (fileEntries.isEmpty()) {
-            _uiState.update { it.copy(errorBanner = "Select one or more files to download") }
+        val dirEntries = entries.filter { it.isDirectory }
+        if (fileEntries.isEmpty() && dirEntries.isEmpty()) {
+            _uiState.update { it.copy(errorBanner = "Select one or more items to download") }
             return
         }
-        viewModelScope.launch {
-            for (entry in fileEntries) {
-                val transferId = UUID.randomUUID().toString()
-                upsertTransfer(
-                    TransferRecord(
-                        id = transferId,
-                        fileName = entry.name,
-                        remotePath = entry.fullPath,
-                        direction = TransferDirection.DOWNLOAD,
-                        bytesTransferred = 0L,
-                        totalBytes = entry.sizeBytes,
-                        status = TransferStatus.IN_PROGRESS
+        if (fileEntries.isNotEmpty()) {
+            viewModelScope.launch {
+                for (entry in fileEntries) {
+                    val transferId = UUID.randomUUID().toString()
+                    upsertTransfer(
+                        TransferRecord(
+                            id = transferId,
+                            fileName = entry.name,
+                            remotePath = entry.fullPath,
+                            direction = TransferDirection.DOWNLOAD,
+                            bytesTransferred = 0L,
+                            totalBytes = entry.sizeBytes,
+                            status = TransferStatus.IN_PROGRESS
+                        )
                     )
-                )
-                val destUri = withContext(Dispatchers.IO) {
-                    val values = ContentValues().apply {
-                        put(MediaStore.Downloads.DISPLAY_NAME, entry.name)
-                        put(MediaStore.Downloads.MIME_TYPE, guessMimeType(entry.name))
-                        put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Codespace")
-                        put(MediaStore.Downloads.IS_PENDING, 1)
+                    val destUri = withContext(Dispatchers.IO) {
+                        val values = ContentValues().apply {
+                            put(MediaStore.Downloads.DISPLAY_NAME, entry.name)
+                            put(MediaStore.Downloads.MIME_TYPE, guessMimeType(entry.name))
+                            put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Codespace")
+                            put(MediaStore.Downloads.IS_PENDING, 1)
+                        }
+                        appContext.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                     }
-                    appContext.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                }
-                if (destUri == null) {
-                    failTransfer(transferId, "Cannot create ${entry.name} in Downloads/Codespace")
-                    continue
-                }
-                session.sshBridge.downloadToUri(appContext, entry.fullPath, destUri) { transferred ->
-                    updateTransferProgress(transferId, transferred)
-                }.onSuccess { total ->
-                    withContext(Dispatchers.IO) {
-                        val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
-                        runCatching { appContext.contentResolver.update(destUri, done, null, null) }
+                    if (destUri == null) {
+                        failTransfer(transferId, "Cannot create ${entry.name} in Downloads/Codespace")
+                        continue
                     }
-                    completeTransfer(transferId, total, "Saved to Downloads/Codespace/${entry.name}")
-                }.onFailure { err ->
-                    withContext(Dispatchers.IO) {
-                        runCatching { appContext.contentResolver.delete(destUri, null, null) }
+                    session.sshBridge.downloadToUri(appContext, entry.fullPath, destUri) { transferred ->
+                        updateTransferProgress(transferId, transferred)
+                    }.onSuccess { total ->
+                        withContext(Dispatchers.IO) {
+                            val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                            runCatching { appContext.contentResolver.update(destUri, done, null, null) }
+                        }
+                        completeTransfer(transferId, total, "Saved to Downloads/Codespace/${entry.name}")
+                    }.onFailure { err ->
+                        withContext(Dispatchers.IO) {
+                            runCatching { appContext.contentResolver.delete(destUri, null, null) }
+                        }
+                        failTransfer(transferId, err.message ?: "Download failed")
                     }
-                    failTransfer(transferId, err.message ?: "Download failed")
                 }
             }
         }
+        dirEntries.forEach { downloadRemoteFolderToDownloadsPublic(it) }
     }
 
     fun downloadMultipleToTreeUri(entries: List<RemoteEntry>, treeUri: Uri) {
         val name = _uiState.value.activeSessionName ?: return
         val session = sessions[name] ?: return
         val fileEntries = entries.filter { !it.isDirectory }
-        if (fileEntries.isEmpty()) {
-            _uiState.update { it.copy(errorBanner = "Select one or more files to download") }
+        val dirEntries = entries.filter { it.isDirectory }
+        if (fileEntries.isEmpty() && dirEntries.isEmpty()) {
+            _uiState.update { it.copy(errorBanner = "Select one or more items to download") }
             return
         }
-        viewModelScope.launch {
-            val tree = withContext(Dispatchers.IO) { DocumentFile.fromTreeUri(appContext, treeUri) }
-            if (tree == null || !tree.exists() || !tree.canWrite()) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    _uiState.update { it.copy(statusBanner = "Folder was read-only; saving to Downloads/Codespace instead") }
-                    downloadRemoteEntriesToDownloadsPublic(fileEntries)
-                } else {
-                    _uiState.update { it.copy(errorBanner = "Selected Android folder is not writable") }
+        if (fileEntries.isNotEmpty()) {
+            viewModelScope.launch {
+                val tree = withContext(Dispatchers.IO) { DocumentFile.fromTreeUri(appContext, treeUri) }
+                if (tree == null || !tree.exists() || !tree.canWrite()) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        _uiState.update { it.copy(statusBanner = "Folder was read-only; saving to Downloads/Codespace instead") }
+                        downloadRemoteEntriesToDownloadsPublic(fileEntries)
+                    } else {
+                        _uiState.update { it.copy(errorBanner = "Selected Android folder is not writable") }
+                    }
+                    return@launch
                 }
-                return@launch
-            }
-            for (entry in fileEntries) {
-                val transferId = UUID.randomUUID().toString()
-                upsertTransfer(
-                    TransferRecord(
-                        id = transferId,
-                        fileName = entry.name,
-                        remotePath = entry.fullPath,
-                        direction = TransferDirection.DOWNLOAD,
-                        bytesTransferred = 0L,
-                        totalBytes = entry.sizeBytes,
-                        status = TransferStatus.IN_PROGRESS
+                for (entry in fileEntries) {
+                    val transferId = UUID.randomUUID().toString()
+                    upsertTransfer(
+                        TransferRecord(
+                            id = transferId,
+                            fileName = entry.name,
+                            remotePath = entry.fullPath,
+                            direction = TransferDirection.DOWNLOAD,
+                            bytesTransferred = 0L,
+                            totalBytes = entry.sizeBytes,
+                            status = TransferStatus.IN_PROGRESS
+                        )
                     )
-                )
-                val destDoc = withContext(Dispatchers.IO) {
-                    tree.findFile(entry.name)?.delete()
-                    tree.createFile(guessMimeType(entry.name), entry.name)
+                    val destDoc = withContext(Dispatchers.IO) {
+                        tree.findFile(entry.name)?.delete()
+                        tree.createFile(guessMimeType(entry.name), entry.name)
+                    }
+                    if (destDoc == null) {
+                        failTransfer(transferId, "Cannot create ${entry.name} in Android folder")
+                        continue
+                    }
+                    session.sshBridge.downloadToUri(appContext, entry.fullPath, destDoc.uri) { transferred ->
+                        updateTransferProgress(transferId, transferred)
+                    }.onSuccess { total ->
+                        completeTransfer(transferId, total, "Saved ${entry.name}")
+                    }.onFailure { err ->
+                        failTransfer(transferId, err.message ?: "Download failed")
+                    }
                 }
-                if (destDoc == null) {
-                    failTransfer(transferId, "Cannot create ${entry.name} in Android folder")
-                    continue
+                if (treeUri.toString() == _uiState.value.localFolderUri) {
+                    loadLocalFolder(treeUri)
                 }
-                session.sshBridge.downloadToUri(appContext, entry.fullPath, destDoc.uri) { transferred ->
-                    updateTransferProgress(transferId, transferred)
-                }.onSuccess { total ->
-                    completeTransfer(transferId, total, "Saved ${entry.name}")
-                }.onFailure { err ->
-                    failTransfer(transferId, err.message ?: "Download failed")
-                }
-            }
-            if (treeUri.toString() == _uiState.value.localFolderUri) {
-                loadLocalFolder(treeUri)
             }
         }
+        dirEntries.forEach { downloadRemoteFolderToTreeUri(it, treeUri) }
     }
 
     fun openRemoteFileWithPreview(
@@ -3343,6 +3711,31 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
             state.copy(
                 transfers = state.transfers.map {
                     if (it.id == id) it.copy(bytesTransferred = bytes) else it
+                }
+            )
+        }
+    }
+
+    private fun updateTransferFolderProgress(
+        id: String,
+        bytesTransferred: Long,
+        totalBytes: Long,
+        fileNameLabel: String,
+        detail: String
+    ) {
+        _uiState.update { state ->
+            state.copy(
+                transfers = state.transfers.map {
+                    if (it.id == id) {
+                        it.copy(
+                            fileName = fileNameLabel,
+                            bytesTransferred = bytesTransferred,
+                            totalBytes = totalBytes,
+                            detail = detail
+                        )
+                    } else {
+                        it
+                    }
                 }
             )
         }

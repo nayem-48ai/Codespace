@@ -376,38 +376,68 @@ object GitHubCodespacesClient {
         }
     }
 
+    suspend fun updateCodespaceIdleTimeout(
+        token: String,
+        codespaceName: String,
+        idleTimeoutMinutes: Int = 240
+    ): ApiResult<CodespaceInfo> = withContext(Dispatchers.IO) {
+        val clamped = idleTimeoutMinutes.coerceIn(5, 240)
+        val payload = JSONObject()
+            .put("idle_timeout_minutes", clamped)
+            .toString()
+        when (val res = request("PATCH", "/user/codespaces/$codespaceName", token, payload)) {
+            is ApiResult.Error -> res
+            is ApiResult.Success -> ApiResult.Success(parseCodespace(JSONObject(res.data)))
+        }
+    }
+
     suspend fun createCodespace(
         token: String,
         repoFullName: String,
         ref: String? = null,
         machine: String? = null,
         devcontainerPath: String? = null,
-        location: String? = null
+        location: String? = null,
+        idleTimeoutMinutes: Int = 240
     ): ApiResult<CodespaceInfo> = withContext(Dispatchers.IO) {
         val parts = repoFullName.trim().split("/")
         if (parts.size != 2 || parts[0].isBlank() || parts[1].isBlank()) {
             return@withContext ApiResult.Error("Repository must be owner/repo")
         }
-        val bodyObj = JSONObject()
-        if (!ref.isNullOrBlank()) {
-            bodyObj.put("ref", ref.trim())
+        fun buildPayload(includeIdleTimeout: Boolean): String {
+            val bodyObj = JSONObject()
+            if (!ref.isNullOrBlank()) {
+                bodyObj.put("ref", ref.trim())
+            }
+            if (!machine.isNullOrBlank()) {
+                bodyObj.put("machine", machine.trim())
+            }
+            if (!devcontainerPath.isNullOrBlank()) {
+                bodyObj.put("devcontainer_path", devcontainerPath.trim())
+            }
+            if (!location.isNullOrBlank()) {
+                bodyObj.put("location", location.trim())
+            }
+            if (includeIdleTimeout && idleTimeoutMinutes > 0) {
+                bodyObj.put("idle_timeout_minutes", idleTimeoutMinutes.coerceIn(5, 240))
+            }
+            return bodyObj.toString()
         }
-        if (!machine.isNullOrBlank()) {
-            bodyObj.put("machine", machine.trim())
-        }
-        if (!devcontainerPath.isNullOrBlank()) {
-            bodyObj.put("devcontainer_path", devcontainerPath.trim())
-        }
-        if (!location.isNullOrBlank()) {
-            bodyObj.put("location", location.trim())
-        }
-        val payload = bodyObj.toString()
+
+        var includeIdleTimeout = true
         var lastError: ApiResult.Error? = null
         repeat(3) { attempt ->
-            when (val res = request("POST", "/repos/${parts[0]}/${parts[1]}/codespaces", token, payload)) {
+            when (val res = request("POST", "/repos/${parts[0]}/${parts[1]}/codespaces", token, buildPayload(includeIdleTimeout))) {
                 is ApiResult.Success -> return@withContext ApiResult.Success(parseCodespace(JSONObject(res.data)))
                 is ApiResult.Error -> {
                     lastError = res
+                    if (includeIdleTimeout && res.code == 422 &&
+                        (res.message.contains("idle_timeout", ignoreCase = true) ||
+                            res.message.contains("timeout", ignoreCase = true))
+                    ) {
+                        includeIdleTimeout = false
+                        return@repeat
+                    }
                     if (res.code !in listOf(409, 422, 502, 503) || attempt == 2) {
                         return@withContext res
                     }
@@ -549,8 +579,13 @@ object GitHubCodespacesClient {
                     val cur = existingEntries[file.path]
                     cur == null || cur.first != expectedBlobSha || cur.second != mode
                 }
+                val legacyPathsToRemove = listOf(
+                    ".persist/sync.sh",
+                    ".persist/auto-backup.sh",
+                    ".persist/sync.log"
+                ).filter { existingEntries.containsKey(it) }
 
-                if (changedFiles.isEmpty()) {
+                if (changedFiles.isEmpty() && legacyPathsToRemove.isEmpty()) {
                     val verifiedPaths = templates.map { it.path }
                     onStep("Verified ${verifiedPaths.size} persistence files up to date.")
                     return@withContext ApiResult.Success(
@@ -580,6 +615,15 @@ object GitHubCodespacesClient {
                             .put("mode", mode)
                             .put("type", "blob")
                             .put("sha", shaVal)
+                    )
+                }
+                for (legacyPath in legacyPathsToRemove) {
+                    treeArray.put(
+                        JSONObject()
+                            .put("path", legacyPath)
+                            .put("mode", "100644")
+                            .put("type", "blob")
+                            .put("sha", JSONObject.NULL)
                     )
                 }
 

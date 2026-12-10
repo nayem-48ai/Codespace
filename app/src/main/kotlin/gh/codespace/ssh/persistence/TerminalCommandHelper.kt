@@ -5,7 +5,7 @@ object TerminalCommandHelper {
     fun shellQuote(arg: String): String = "'" + arg.replace("'", "'\"'\"'") + "'"
 
     const val PATH_EXPANSION: String =
-        "export PATH=\"\$HOME/.opencode/bin:\$HOME/.local/bin:\$HOME/.npm-global/bin:\$HOME/node_modules/.bin:\$PATH:/usr/local/bin:/usr/bin:/bin\"; " +
+        "export PATH=\"\$HOME/.opencode/bin:\$HOME/.local/bin:\$HOME/.npm-global/bin:\$HOME/node_modules/.bin:\$HOME/.cargo/bin:\$HOME/.bun/bin:\$PATH:/usr/local/bin:/usr/bin:/bin\"; " +
             "for _d in \"\$HOME/.nvm/versions/node\"/*/bin; do [ -d \"\$_d\" ] && PATH=\"\$_d:\$PATH\"; done; export PATH"
 
     private val PRIVILEGED_PREFIX_SNIPPET: String =
@@ -40,17 +40,21 @@ object TerminalCommandHelper {
         return buildString {
             append("_WS=$wsQ; ")
             append("if [ ! -d \"\$_WS\" ] && [ -d /workspaces ]; then _WS=\$(find /workspaces -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -n1); fi; ")
+            append("if [ -n \"\$_WS\" ]; then rm -f \"\$_WS/.persist/sync.sh\" \"\$_WS/.persist/auto-backup.sh\" \"\$_WS/.persist/sync.log\" 2>/dev/null || true; fi; ")
             append("if [ -n \"\$_WS\" ] && [ -f \"\$_WS/.devcontainer/restore.sh\" ]; then ")
             append("_BS=\"\$(hostname 2>/dev/null || echo cs):\$(stat -c '%Y' /proc/1 2>/dev/null || echo 0)\"; ")
             append("_SF=\"/tmp/codespace-persist-restored.\$(id -u)\"; ")
             append("if [ ! -f \"\$_SF\" ] || [ \"\$(cat \"\$_SF\" 2>/dev/null || true)\" != \"\$_BS\" ]; then ")
-            append("timeout 12 bash \"\$_WS/.devcontainer/restore.sh\" --startup >/dev/null 2>&1 || true; ")
+            append("timeout 15 bash \"\$_WS/.devcontainer/restore.sh\" --startup >/dev/null 2>&1 || true; ")
             append("fi; fi; ")
             append("if [ -n \"\$_WS\" ] && [ -d \"\$_WS/.persist/home\" ]; then ")
             append("(cd \"\$_WS/.persist/home\" && find . -mindepth 1 -maxdepth 8 -type f 2>/dev/null | while IFS= read -r _rel; do ")
             append("_rel=\${_rel#./}; _dst=\"\$HOME/\$_rel\"; ")
             append("mkdir -p \"\$(dirname \"\$_dst\")\" && [ ! -e \"\$_dst\" ] && cp -af \"\$_WS/.persist/home/\$_rel\" \"\$_dst\" 2>/dev/null || true; ")
             append("done); fi; ")
+            append("if [ -n \"\$_WS\" ] && [ -d \"\$_WS/.persist/config/opencode\" ]; then mkdir -p \"\$HOME/.config/opencode\"; cp -an \"\$_WS/.persist/config/opencode/.\" \"\$HOME/.config/opencode/\" 2>/dev/null || true; fi; ")
+            append("if [ -n \"\$_WS\" ] && [ -d \"\$_WS/.persist/opencode\" ]; then mkdir -p \"\$HOME/.local/share/opencode\"; cp -an \"\$_WS/.persist/opencode/.\" \"\$HOME/.local/share/opencode/\" 2>/dev/null || true; fi; ")
+            append("if [ -n \"\$_WS\" ] && [ -d \"\$_WS/.persist/share/opencode\" ]; then mkdir -p \"\$HOME/.local/share/opencode\"; cp -an \"\$_WS/.persist/share/opencode/.\" \"\$HOME/.local/share/opencode/\" 2>/dev/null || true; fi; ")
             append("if [ -n \"\$_WS\" ] && [ -d \"\$_WS/opencode-backup\" ]; then ")
             append("_OB=\"\$_WS/opencode-backup\"; ")
             append("mkdir -p \"\$HOME/.config/opencode\" \"\$HOME/.local/share/opencode\"; ")

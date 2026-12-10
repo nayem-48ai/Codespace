@@ -46,6 +46,22 @@ data class ShellCloseInfo(
     val sessionStillConnected: Boolean
 )
 
+data class FolderTransferProgress(
+    val currentFileName: String,
+    val completedFiles: Int,
+    val totalFiles: Int,
+    val bytesTransferred: Long,
+    val totalBytes: Long
+)
+
+data class FolderTransferResult(
+    val targetLocation: String,
+    val transferredFiles: Int,
+    val totalFiles: Int,
+    val totalBytes: Long,
+    val failedFiles: List<String> = emptyList()
+)
+
 class SshBridgeManager {
 
     @Volatile
@@ -804,50 +820,320 @@ class SshBridgeManager {
         context: Context,
         folderDoc: DocumentFile,
         remoteDir: String,
-        onProgress: (bytesTransferred: Long) -> Unit
-    ): Result<String> = withContext(Dispatchers.IO) {
+        onProgress: (FolderTransferProgress) -> Unit
+    ): Result<FolderTransferResult> = withContext(Dispatchers.IO) {
         runCatching {
             val activeSession = requireSession()
-            val sftp = activeSession.openChannel("sftp") as ChannelSftp
-            try {
-                sftp.connect(10_000)
-                val folderName = folderDoc.name?.trim()?.ifEmpty { "folder" } ?: "folder"
-                val baseRemote = "${normalizePath(remoteDir)}/$folderName"
-                var totalUploaded = 0L
+            val folderName = folderDoc.name?.trim()?.ifEmpty { "folder" } ?: "folder"
+            val baseRemote = "${normalizePath(remoteDir)}/$folderName"
 
-                fun uploadRecursive(doc: DocumentFile, currentRemoteDir: String) {
-                    runCatching { sftp.mkdir(currentRemoteDir) }
-                    for (child in doc.listFiles()) {
-                        val name = child.name ?: continue
-                        if (child.isDirectory) {
-                            uploadRecursive(child, "$currentRemoteDir/$name")
-                        } else {
-                            val childUri = child.uri
-                            val stream = if (childUri.scheme == "file") {
-                                childUri.path?.let { java.io.File(it).inputStream() }
+            val dirsToCreate = mutableListOf<String>()
+            val filesToUpload = mutableListOf<Triple<DocumentFile, String, String>>()
+            var totalBytes = 0L
+
+            fun collectLocal(doc: DocumentFile, curRemote: String, relPrefix: String) {
+                dirsToCreate.add(curRemote)
+                for (child in doc.listFiles()) {
+                    val name = child.name?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                    val nextRemote = "$curRemote/$name"
+                    val nextRel = if (relPrefix.isEmpty()) name else "$relPrefix/$name"
+                    if (child.isDirectory) {
+                        collectLocal(child, nextRemote, nextRel)
+                    } else {
+                        val size = runCatching {
+                            val u = child.uri
+                            if (u.scheme == "file" && u.path != null) {
+                                java.io.File(u.path!!).length()
                             } else {
-                                context.contentResolver.openInputStream(childUri)
-                            } ?: continue
+                                child.length().coerceAtLeast(0L)
+                            }
+                        }.getOrDefault(0L)
+                        totalBytes += size
+                        filesToUpload.add(Triple(child, nextRemote, nextRel))
+                    }
+                }
+            }
+
+            collectLocal(folderDoc, baseRemote, "")
+            val totalFiles = filesToUpload.size
+
+            val sftp = activeSession.openChannel("sftp") as ChannelSftp
+            var cumulativeBytes = 0L
+            var succeededFiles = 0
+            val failedFiles = mutableListOf<String>()
+            try {
+                sftp.connect(12_000)
+                for (dir in dirsToCreate) {
+                    ensureRemoteDirectory(sftp, dir)
+                }
+
+                for ((index, item) in filesToUpload.withIndex()) {
+                    val (childDoc, targetPath, relName) = item
+                    onProgress(
+                        FolderTransferProgress(
+                            currentFileName = relName,
+                            completedFiles = index,
+                            totalFiles = totalFiles,
+                            bytesTransferred = cumulativeBytes,
+                            totalBytes = totalBytes
+                        )
+                    )
+                    val uploadOne = runCatching {
+                        val uri = childDoc.uri
+                        try {
+                            val stream = openLocalInputStream(context, uri)
                             stream.use { input ->
-                                sftp.put(input, "$currentRemoteDir/$name", object : SftpProgressMonitor {
+                                sftp.put(input, targetPath, object : SftpProgressMonitor {
                                     override fun init(op: Int, src: String?, dest: String?, max: Long) {}
                                     override fun count(count: Long): Boolean {
-                                        totalUploaded += count
-                                        onProgress(totalUploaded)
+                                        cumulativeBytes += count
+                                        onProgress(
+                                            FolderTransferProgress(
+                                                currentFileName = relName,
+                                                completedFiles = index,
+                                                totalFiles = totalFiles,
+                                                bytesTransferred = cumulativeBytes,
+                                                totalBytes = totalBytes
+                                            )
+                                        )
                                         return true
                                     }
                                     override fun end() {}
                                 }, ChannelSftp.OVERWRITE)
                             }
+                        } catch (t: Throwable) {
+                            if (!isPermissionDenied(t)) throw t
+                            val stagingPath = "/tmp/.codespace-up-${System.nanoTime()}"
+                            openLocalInputStream(context, uri).use { input ->
+                                sftp.put(input, stagingPath, object : SftpProgressMonitor {
+                                    override fun init(op: Int, src: String?, dest: String?, max: Long) {}
+                                    override fun count(count: Long): Boolean {
+                                        cumulativeBytes += count
+                                        onProgress(
+                                            FolderTransferProgress(
+                                                currentFileName = relName,
+                                                completedFiles = index,
+                                                totalFiles = totalFiles,
+                                                bytesTransferred = cumulativeBytes,
+                                                totalBytes = totalBytes
+                                            )
+                                        )
+                                        return true
+                                    }
+                                    override fun end() {}
+                                }, ChannelSftp.OVERWRITE)
+                            }
+                            val moveCmd = buildPrivilegedShCommand(
+                                "mkdir -p \"\$(dirname \"\$2\")\" && mv -f \"\$1\" \"\$2\"",
+                                stagingPath,
+                                targetPath
+                            )
+                            val code = executeCommand(moveCmd) { _, _ -> }.getOrThrow()
+                            if (code != 0) {
+                                executeCommand("rm -f ${shellQuote(stagingPath)}") { _, _ -> }
+                                error("Privileged upload failed (exit $code)")
+                            }
                         }
                     }
+                    if (uploadOne.isSuccess) {
+                        succeededFiles++
+                    } else {
+                        failedFiles.add("$relName: ${uploadOne.exceptionOrNull()?.message ?: "failed"}")
+                    }
                 }
-
-                uploadRecursive(folderDoc, baseRemote)
-                baseRemote
             } finally {
                 sftp.disconnect()
             }
+
+            onProgress(
+                FolderTransferProgress(
+                    currentFileName = folderName,
+                    completedFiles = succeededFiles,
+                    totalFiles = totalFiles,
+                    bytesTransferred = cumulativeBytes,
+                    totalBytes = totalBytes
+                )
+            )
+            FolderTransferResult(
+                targetLocation = baseRemote,
+                transferredFiles = succeededFiles,
+                totalFiles = totalFiles,
+                totalBytes = cumulativeBytes,
+                failedFiles = failedFiles
+            )
+        }
+    }
+
+    suspend fun downloadFolder(
+        remoteFolderPath: String,
+        targetLocationLabel: String,
+        onPrepareSubdir: suspend (relativeSubdirPath: String) -> Unit,
+        onOpenFileOutput: suspend (relativeFilePath: String, fileName: String) -> OutputStream?,
+        onFinalizeFile: suspend (relativeFilePath: String, success: Boolean) -> Unit = { _, _ -> },
+        onProgress: (FolderTransferProgress) -> Unit
+    ): Result<FolderTransferResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val activeSession = requireSession()
+            val normalizedRoot = normalizePath(remoteFolderPath)
+            val sftp = activeSession.openChannel("sftp") as ChannelSftp
+            val subdirs = mutableListOf<String>()
+            val files = mutableListOf<Triple<String, String, Long>>() // fullRemote, relativePath, size
+            var totalBytes = 0L
+
+            suspend fun collectRemote(currentDir: String, relPrefix: String) {
+                val entries: List<RemoteEntry> = try {
+                    @Suppress("UNCHECKED_CAST")
+                    val raw = sftp.ls(currentDir) as Vector<ChannelSftp.LsEntry>
+                    raw.filter { it.filename != "." && it.filename != ".." && !it.attrs.isLink }
+                        .map { item ->
+                            val full = if (currentDir == "/") "/${item.filename}" else "$currentDir/${item.filename}"
+                            RemoteEntry(
+                                name = item.filename,
+                                fullPath = full,
+                                isDirectory = item.attrs.isDir,
+                                sizeBytes = item.attrs.size,
+                                permissions = item.attrs.permissionsString,
+                                modifiedEpochSec = item.attrs.mTime.toLong()
+                            )
+                        }
+                } catch (t: Throwable) {
+                    if (!isPermissionDenied(t)) throw t
+                    listDirectoryPrivileged(currentDir)
+                }
+
+                for (entry in entries) {
+                    val rel = if (relPrefix.isEmpty()) entry.name else "$relPrefix/${entry.name}"
+                    if (entry.isDirectory) {
+                        subdirs.add(rel)
+                        collectRemote(entry.fullPath, rel)
+                    } else {
+                        totalBytes += entry.sizeBytes.coerceAtLeast(0L)
+                        files.add(Triple(entry.fullPath, rel, entry.sizeBytes.coerceAtLeast(0L)))
+                    }
+                }
+            }
+
+            var cumulativeBytes = 0L
+            var succeededFiles = 0
+            val failedFiles = mutableListOf<String>()
+            try {
+                sftp.connect(12_000)
+                collectRemote(normalizedRoot, "")
+
+                onPrepareSubdir("")
+                for (subdir in subdirs) {
+                    onPrepareSubdir(subdir)
+                }
+
+                val totalFiles = files.size
+                for ((index, item) in files.withIndex()) {
+                    val (fullRemote, relPath, _) = item
+                    val fileName = relPath.substringAfterLast('/')
+                    onProgress(
+                        FolderTransferProgress(
+                            currentFileName = relPath,
+                            completedFiles = index,
+                            totalFiles = totalFiles,
+                            bytesTransferred = cumulativeBytes,
+                            totalBytes = totalBytes
+                        )
+                    )
+
+                    val outStream = onOpenFileOutput(relPath, fileName)
+                    if (outStream == null) {
+                        failedFiles.add("$relPath: cannot create local file")
+                        onFinalizeFile(relPath, false)
+                        continue
+                    }
+
+                    val dlRes = runCatching {
+                        outStream.use { out ->
+                            try {
+                                sftp.get(fullRemote, out, object : SftpProgressMonitor {
+                                    override fun init(op: Int, src: String?, dest: String?, max: Long) {}
+                                    override fun count(count: Long): Boolean {
+                                        cumulativeBytes += count
+                                        onProgress(
+                                            FolderTransferProgress(
+                                                currentFileName = relPath,
+                                                completedFiles = index,
+                                                totalFiles = totalFiles,
+                                                bytesTransferred = cumulativeBytes,
+                                                totalBytes = totalBytes
+                                            )
+                                        )
+                                        return true
+                                    }
+                                    override fun end() {}
+                                })
+                            } catch (t: Throwable) {
+                                if (!isPermissionDenied(t)) throw t
+                                var privPrev = 0L
+                                downloadPrivilegedToStream(fullRemote, out) { transferred ->
+                                    val delta = (transferred - privPrev).coerceAtLeast(0L)
+                                    privPrev = transferred
+                                    cumulativeBytes += delta
+                                    onProgress(
+                                        FolderTransferProgress(
+                                            currentFileName = relPath,
+                                            completedFiles = index,
+                                            totalFiles = totalFiles,
+                                            bytesTransferred = cumulativeBytes,
+                                            totalBytes = totalBytes
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (dlRes.isSuccess) {
+                        succeededFiles++
+                        onFinalizeFile(relPath, true)
+                    } else {
+                        failedFiles.add("$relPath: ${dlRes.exceptionOrNull()?.message ?: "failed"}")
+                        onFinalizeFile(relPath, false)
+                    }
+                }
+
+                onProgress(
+                    FolderTransferProgress(
+                        currentFileName = normalizedRoot.substringAfterLast('/'),
+                        completedFiles = succeededFiles,
+                        totalFiles = totalFiles,
+                        bytesTransferred = cumulativeBytes,
+                        totalBytes = totalBytes
+                    )
+                )
+                FolderTransferResult(
+                    targetLocation = targetLocationLabel,
+                    transferredFiles = succeededFiles,
+                    totalFiles = totalFiles,
+                    totalBytes = cumulativeBytes,
+                    failedFiles = failedFiles
+                )
+            } finally {
+                sftp.disconnect()
+            }
+        }
+    }
+
+    private suspend fun ensureRemoteDirectory(sftp: ChannelSftp, remoteDir: String) {
+        val normalized = normalizePath(remoteDir)
+        if (normalized == "/") return
+        val created = runCatching {
+            val parts = normalized.split('/').filter { it.isNotEmpty() }
+            var current = ""
+            for (part in parts) {
+                current += "/$part"
+                val exists = runCatching { sftp.stat(current) }.isSuccess
+                if (!exists) {
+                    runCatching { sftp.mkdir(current) }
+                }
+            }
+        }
+        val finalExists = runCatching { sftp.stat(normalized).isDir }.getOrDefault(false)
+        if (created.isFailure || !finalExists) {
+            executeCommand(buildPrivilegedShCommand("mkdir -p -- \"\$1\"", normalized)) { _, _ -> }
         }
     }
 
