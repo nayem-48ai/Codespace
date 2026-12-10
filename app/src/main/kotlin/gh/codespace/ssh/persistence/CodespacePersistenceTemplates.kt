@@ -24,10 +24,6 @@ object CodespacePersistenceTemplates {
     ): List<RepoTemplateFile> {
         val files = listOf(
             RepoTemplateFile(
-                path = ".devcontainer/Dockerfile",
-                content = DOCKERFILE
-            ),
-            RepoTemplateFile(
                 path = ".devcontainer/devcontainer.json",
                 content = mergeDevcontainerJson(existingDevcontainerJson)
             ),
@@ -76,7 +72,7 @@ object CodespacePersistenceTemplates {
 
     internal const val FAST_PREBUILT_IMAGE = "mcr.microsoft.com/devcontainers/universal:2"
 
-    private const val DOCKERFILE = """FROM mcr.microsoft.com/devcontainers/universal:2
+    internal const val LEGACY_V4_DOCKERFILE = """FROM mcr.microsoft.com/devcontainers/universal:2
 
 USER root
 RUN apt-get update && \
@@ -89,24 +85,33 @@ RUN apt-get update && \
 USER codespace
 """
 
+    private fun isGeneratedLegacyBuildObj(buildObj: JsonObject?): Boolean {
+        if (buildObj == null) return false
+        val dockerfile = (buildObj["dockerfile"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        val context = (buildObj["context"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        return dockerfile == "Dockerfile" &&
+            (context.isEmpty() || context == ".") &&
+            !buildObj.containsKey("args") &&
+            !buildObj.containsKey("target")
+    }
+
     internal fun mergeDevcontainerJson(existingJson: String?): String {
         val hookCmd = "bash .devcontainer/post-start.sh"
-        val defaultBuildObj = buildJsonObject {
-            put("dockerfile", "Dockerfile")
-            put("context", ".")
-        }
         if (!existingJson.isNullOrBlank()) {
             val stripped = stripJsonLineComments(existingJson)
             val parsed = runCatching { Json.parseToJsonElement(stripped).jsonObject }.getOrNull()
             if (parsed != null) {
                 val mutable = parsed.toMutableMap()
-                val existingImage = (mutable["image"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-                if (!mutable.containsKey("build") &&
-                    !mutable.containsKey("dockerFile") &&
-                    (existingImage.isEmpty() || existingImage == FAST_PREBUILT_IMAGE)
+                val existingName = (mutable["name"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                val existingBuild = runCatching { mutable["build"]?.jsonObject }.getOrNull()
+                if (existingName == "Codespace Persist" && isGeneratedLegacyBuildObj(existingBuild)) {
+                    mutable.remove("build")
+                    mutable["image"] = JsonPrimitive(FAST_PREBUILT_IMAGE)
+                } else if (!mutable.containsKey("image") &&
+                    !mutable.containsKey("build") &&
+                    !mutable.containsKey("dockerFile")
                 ) {
-                    mutable.remove("image")
-                    mutable["build"] = defaultBuildObj
+                    mutable["image"] = JsonPrimitive(FAST_PREBUILT_IMAGE)
                 }
 
                 val existingStart = cleanLegacyHookChain(
@@ -138,7 +143,7 @@ USER codespace
 
         val fresh = buildJsonObject {
             put("name", "Codespace Persist")
-            put("build", defaultBuildObj)
+            put("image", FAST_PREBUILT_IMAGE)
             put("postCreateCommand", hookCmd)
             put("postStartCommand", hookCmd)
         }
@@ -184,6 +189,7 @@ USER codespace
     private const val PERSIST_GITIGNORE = """# Never commit staging, locks, or unencrypted secret temp files
 .tmp/
 .lock
+.last-tree-digest
 *.tmp
 *.part
 raw-secrets/
@@ -219,14 +225,14 @@ collect_key_line() {
   esac
 }
 
-# 1. Environment-provided public key(s) if configured in Secrets
+# 1. Environment-provided public key(s) if configured in Secrets (instant, offline)
 if [ -n "${'$'}{CODESPACE_SSH_PUBLIC_KEY:-}" ]; then
   while IFS= read -r keyline || [ -n "${'$'}keyline" ]; do
     collect_key_line "${'$'}keyline"
   done <<< "${'$'}CODESPACE_SSH_PUBLIC_KEY"
 fi
 
-# 2. Keys stored in .persist/home/.ssh
+# 2. Keys stored in .persist/home/.ssh (instant, offline)
 if [ -f "${'$'}PERSIST_SSH/authorized_keys" ] && [ -s "${'$'}PERSIST_SSH/authorized_keys" ]; then
   while IFS= read -r keyline || [ -n "${'$'}keyline" ]; do
     collect_key_line "${'$'}keyline"
@@ -240,25 +246,7 @@ for pubfile in "${'$'}PERSIST_SSH"/*.pub; do
   done < "${'$'}pubfile"
 done
 
-# 3. Registered GitHub SSH public keys (public .keys endpoint always works regardless of token scope)
-if command -v curl >/dev/null 2>&1; then
-  for gh_login in "${'$'}{GITHUB_USER:-}" "${'$'}{GITHUB_REPOSITORY_OWNER:-}"; do
-    [ -n "${'$'}gh_login" ] || continue
-    while IFS= read -r keyline || [ -n "${'$'}keyline" ]; do
-      collect_key_line "${'$'}keyline"
-    done < <(curl -fsSL --max-time 4 "https://github.com/${'$'}gh_login.keys" 2>/dev/null || true)
-  done
-  if [ -n "${'$'}{GITHUB_TOKEN:-}" ] && command -v python3 >/dev/null 2>&1; then
-    GH_KEYS_JSON="$(curl -fsSL --max-time 4 -H "Authorization: Bearer ${'$'}GITHUB_TOKEN" -H "Accept: application/vnd.github+json" https://api.github.com/user/keys 2>/dev/null || true)"
-    if [ -n "${'$'}GH_KEYS_JSON" ]; then
-      while IFS= read -r keyline || [ -n "${'$'}keyline" ]; do
-        collect_key_line "${'$'}keyline"
-      done < <(printf '%s' "${'$'}GH_KEYS_JSON" | python3 -c "import sys,json; data=json.load(sys.stdin); print('\n'.join(k.get('key','') for k in data if isinstance(k,dict)))" 2>/dev/null || true)
-    fi
-  fi
-fi
-
-# 4. Dynamically detect active Codespace user homes and enforce StrictModes permissions
+# 3. Dynamically detect active Codespace user homes and enforce StrictModes permissions immediately
 CANDIDATE_HOMES=()
 add_home_candidate() {
   local h="${'$'}1"
@@ -279,25 +267,30 @@ for hd in /home/*; do
 done
 add_home_candidate "/root"
 
-for target_home in "${'$'}{CANDIDATE_HOMES[@]}"; do
-  [ -d "${'$'}target_home" ] || continue
-  [ -w "${'$'}target_home" ] || continue
-  chmod go-w "${'$'}target_home" 2>/dev/null || true
-  mkdir -p "${'$'}target_home/.ssh" 2>/dev/null || continue
-  chmod 700 "${'$'}target_home/.ssh" 2>/dev/null || true
-  AUTH_FILE="${'$'}target_home/.ssh/authorized_keys"
-  touch "${'$'}AUTH_FILE" 2>/dev/null || continue
-  while IFS= read -r keyline; do
-    [ -n "${'$'}keyline" ] && append_key_to_file "${'$'}keyline" "${'$'}AUTH_FILE"
-  done <<< "${'$'}COLLECTED_KEYS"
-  chmod 600 "${'$'}AUTH_FILE" 2>/dev/null || true
-  if [ "${'$'}(id -u)" -eq 0 ] && [ "${'$'}target_home" != "/root" ]; then
-    tu="${'$'}(basename "${'$'}target_home")"
-    id "${'$'}tu" >/dev/null 2>&1 && chown -R "${'$'}tu:${'$'}tu" "${'$'}target_home/.ssh" 2>/dev/null || true
-  fi
-done
+apply_keys_to_candidate_homes() {
+  local keys_blob="${'$'}1"
+  for target_home in "${'$'}{CANDIDATE_HOMES[@]}"; do
+    [ -d "${'$'}target_home" ] || continue
+    [ -w "${'$'}target_home" ] || continue
+    chmod go-w "${'$'}target_home" 2>/dev/null || true
+    mkdir -p "${'$'}target_home/.ssh" 2>/dev/null || continue
+    chmod 700 "${'$'}target_home/.ssh" 2>/dev/null || true
+    AUTH_FILE="${'$'}target_home/.ssh/authorized_keys"
+    touch "${'$'}AUTH_FILE" 2>/dev/null || continue
+    while IFS= read -r keyline; do
+      [ -n "${'$'}keyline" ] && append_key_to_file "${'$'}keyline" "${'$'}AUTH_FILE"
+    done <<< "${'$'}keys_blob"
+    chmod 600 "${'$'}AUTH_FILE" 2>/dev/null || true
+    if [ "${'$'}(id -u)" -eq 0 ] && [ "${'$'}target_home" != "/root" ]; then
+      tu="${'$'}(basename "${'$'}target_home")"
+      id "${'$'}tu" >/dev/null 2>&1 && chown -R "${'$'}tu:${'$'}tu" "${'$'}target_home/.ssh" 2>/dev/null || true
+    fi
+  done
+}
 
-# 5. Ensure seamless passwordless sudo/doas and safe /root traversal (keeping /root/.ssh 0700 StrictModes intact)
+apply_keys_to_candidate_homes "${'$'}COLLECTED_KEYS"
+
+# 4. Ensure seamless passwordless sudo/doas and safe /root traversal (keeping /root/.ssh 0700 StrictModes intact)
 configure_root_helper() {
   local detected_users=("codespace" "vscode" "node" "${'$'}(id -un 2>/dev/null || true)" "${'$'}{SUDO_USER:-}" "${'$'}{USER:-}")
   if [ -d /etc/sudoers.d ]; then
@@ -339,10 +332,14 @@ elif command -v doas >/dev/null 2>&1 && doas true >/dev/null 2>&1; then
   doas chmod 700 /root/.ssh 2>/dev/null || true
 fi
 
-# Ensure SSH server config allows publickey auth and sshd is running immediately
-if [ -f /etc/ssh/sshd_config ] && [ -w /etc/ssh/sshd_config ]; then
-  grep -q '^PubkeyAuthentication' /etc/ssh/sshd_config || echo 'PubkeyAuthentication yes' >> /etc/ssh/sshd_config
-  grep -q '^AuthorizedKeysFile' /etc/ssh/sshd_config || echo 'AuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2' >> /etc/ssh/sshd_config
+# 5. Start SSH daemon immediately (<50ms) before any network calls so port 22 is ready right away
+if [ -f /etc/ssh/sshd_config ]; then
+  if [ -w /etc/ssh/sshd_config ]; then
+    grep -q '^PubkeyAuthentication' /etc/ssh/sshd_config || echo 'PubkeyAuthentication yes' >> /etc/ssh/sshd_config
+    grep -q '^AuthorizedKeysFile' /etc/ssh/sshd_config || echo 'AuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2' >> /etc/ssh/sshd_config
+  elif command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+    sudo -n sh -c "grep -q '^PubkeyAuthentication' /etc/ssh/sshd_config || echo 'PubkeyAuthentication yes' >> /etc/ssh/sshd_config; grep -q '^AuthorizedKeysFile' /etc/ssh/sshd_config || echo 'AuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2' >> /etc/ssh/sshd_config" 2>/dev/null || true
+  fi
 fi
 
 if command -v sshd >/dev/null 2>&1 || [ -x /usr/sbin/sshd ]; then
@@ -350,6 +347,46 @@ if command -v sshd >/dev/null 2>&1 || [ -x /usr/sbin/sshd ]; then
     mkdir -p /var/run/sshd 2>/dev/null || sudo -n mkdir -p /var/run/sshd 2>/dev/null || true
     /usr/sbin/sshd 2>/dev/null || sudo -n /usr/sbin/sshd 2>/dev/null || service ssh start 2>/dev/null || sudo -n service ssh start 2>/dev/null || true
   fi
+fi
+
+# 6. Fetch GitHub registered SSH public keys asynchronously so slow/offline networks never delay sshd
+if command -v curl >/dev/null 2>&1; then
+  (
+    GH_EXTRA_KEYS=""
+    for gh_login in "${'$'}{GITHUB_USER:-}" "${'$'}{GITHUB_REPOSITORY_OWNER:-}"; do
+      [ -n "${'$'}gh_login" ] || continue
+      while IFS= read -r keyline || [ -n "${'$'}keyline" ]; do
+        case "${'$'}keyline" in
+          ssh-ed25519*|ssh-rsa*|ecdsa-sha2-*)
+            GH_EXTRA_KEYS="${'$'}GH_EXTRA_KEYS${'$'}keyline"$'\n'
+            ;;
+        esac
+      done < <(curl -fsSL --max-time 3 "https://github.com/${'$'}gh_login.keys" 2>/dev/null || true)
+    done
+    if [ -n "${'$'}{GITHUB_TOKEN:-}" ] && command -v python3 >/dev/null 2>&1; then
+      GH_KEYS_JSON="$(curl -fsSL --max-time 3 -H "Authorization: Bearer ${'$'}GITHUB_TOKEN" -H "Accept: application/vnd.github+json" https://api.github.com/user/keys 2>/dev/null || true)"
+      if [ -n "${'$'}GH_KEYS_JSON" ]; then
+        while IFS= read -r keyline || [ -n "${'$'}keyline" ]; do
+          case "${'$'}keyline" in
+            ssh-ed25519*|ssh-rsa*|ecdsa-sha2-*)
+              GH_EXTRA_KEYS="${'$'}GH_EXTRA_KEYS${'$'}keyline"$'\n'
+              ;;
+          esac
+        done < <(printf '%s' "${'$'}GH_KEYS_JSON" | python3 -c "import sys,json; data=json.load(sys.stdin); print('\n'.join(k.get('key','') for k in data if isinstance(k,dict)))" 2>/dev/null || true)
+      fi
+    fi
+    if [ -n "${'$'}GH_EXTRA_KEYS" ]; then
+      for target_home in "${'$'}{CANDIDATE_HOMES[@]}"; do
+        [ -d "${'$'}target_home" ] && [ -w "${'$'}target_home" ] || continue
+        AUTH_FILE="${'$'}target_home/.ssh/authorized_keys"
+        [ -f "${'$'}AUTH_FILE" ] || continue
+        while IFS= read -r keyline; do
+          [ -n "${'$'}keyline" ] && { grep -Fqx "${'$'}keyline" "${'$'}AUTH_FILE" 2>/dev/null || printf '%s\n' "${'$'}keyline" >> "${'$'}AUTH_FILE"; }
+        done <<< "${'$'}GH_EXTRA_KEYS"
+        chmod 600 "${'$'}AUTH_FILE" 2>/dev/null || true
+      done
+    fi
+  ) </dev/null >/dev/null 2>&1 &
 fi
 """
 
@@ -417,8 +454,17 @@ if [ "${'$'}(id -u)" -eq 0 ]; then
   done
 fi
 
-# 3. Restore persisted state immediately (detached) then capture initial boot snapshot immediately
+# 3. Install any missing base tools only on minimal custom images, then restore & capture initial boot snapshot (detached)
 nohup bash -c '
+  if ! command -v sqlite3 >/dev/null 2>&1 || ! command -v rsync >/dev/null 2>&1 || (! command -v sshd >/dev/null 2>&1 && [ ! -x /usr/sbin/sshd ]); then
+    if command -v apt-get >/dev/null 2>&1; then
+      _APT_CMD="DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssh-server sqlite3 rsync"
+      if [ "$(id -u)" -eq 0 ]; then sh -c "${'$'}_APT_CMD"; elif command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then sudo -n sh -c "${'$'}_APT_CMD"; fi
+    elif command -v apk >/dev/null 2>&1; then
+      if [ "$(id -u)" -eq 0 ]; then apk add --no-cache openssh sqlite rsync; elif command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then sudo -n apk add --no-cache openssh sqlite rsync; fi
+    fi
+    bash "${'$'}1/setup-ssh.sh" >/dev/null 2>&1 || true
+  fi
   bash "${'$'}1/restore.sh" --startup
   bash "${'$'}1/backup.sh" --quiet --reason=boot
 ' _ "${'$'}SCRIPT_DIR" </dev/null >/tmp/persist-boot.log 2>&1 &
@@ -608,6 +654,7 @@ cat > "${'$'}EXCLUDES_FILE" <<'EXEOF'
 .local/share/opencode/opencode.db-wal
 .local/share/opencode/opencode.db-shm
 .config/codespace-persist/key
+.config/codespace-persist/.container-restored
 .local/share/opencode/auth.json
 .config/opencode/auth.json
 .codex/auth.json
@@ -695,64 +742,111 @@ for cli in opencode codex claude gemini; do
 done
 mv -f "${'$'}CLI_MANIFEST_TMP" "${'$'}PERSIST_DIR/cli-packages.txt"
 
-# 4. Atomically promote staged full-${'$'}HOME snapshot into .persist/home/ via rsync
-if command -v rsync >/dev/null 2>&1; then
-  rsync -a --delete "${'$'}STAGE_HOME/" "${'$'}PERSIST_HOME/"
-else
-  rm -rf "${'$'}PERSIST_HOME"
-  mv "${'$'}STAGE_HOME" "${'$'}PERSIST_HOME"
+# 3b. Diff-aware tree digest so periodic ticks do NOT produce redundant commits when nothing changed
+DIGEST_FILE="${'$'}PERSIST_DIR/.last-tree-digest"
+compute_stage_digest() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "${'$'}STAGE_HOME" "${'$'}PERSIST_DIR/cli-packages.txt" "${'$'}{PASSKEY:+1}" <<'PYEOF'
+import hashlib, os, sys
+root, cli_path, has_key = sys.argv[1], sys.argv[2], sys.argv[3]
+h = hashlib.sha256()
+for dirpath, dirnames, filenames in os.walk(root):
+    dirnames.sort()
+    rel_dir = os.path.relpath(dirpath, root)
+    for name in sorted(filenames):
+        p = os.path.join(dirpath, name)
+        rel = name if rel_dir == '.' else os.path.join(rel_dir, name)
+        try:
+            st = os.lstat(p)
+            link = os.readlink(p) if os.path.islink(p) else ''
+            h.update(f'{rel}|{st.st_mode}|{st.st_size}|{st.st_mtime_ns}|{link}\n'.encode('utf-8', 'surrogateescape'))
+        except OSError:
+            pass
+if os.path.isfile(cli_path):
+    try:
+        h.update(open(cli_path, 'rb').read())
+    except OSError:
+        pass
+h.update(f'sec={has_key}'.encode())
+print(h.hexdigest())
+PYEOF
+  else
+    {
+      (cd "${'$'}STAGE_HOME" && find . -type f -o -type l 2>/dev/null | LC_ALL=C sort | xargs -r ls -ln 2>/dev/null) || true
+      cat "${'$'}PERSIST_DIR/cli-packages.txt" 2>/dev/null || true
+      printf 'sec=%s\n' "${'$'}{PASSKEY:+1}"
+    } | sha256sum | awk '{print ${'$'}1}'
+  fi
+}
+
+CUR_DIGEST="$(compute_stage_digest 2>/dev/null || echo '')"
+PREV_DIGEST="$(cat "${'$'}DIGEST_FILE" 2>/dev/null || echo '')"
+NEEDS_SNAPSHOT=1
+if [ "${'$'}REASON" != "manual" ] && [ -n "${'$'}CUR_DIGEST" ] && [ "${'$'}CUR_DIGEST" = "${'$'}PREV_DIGEST" ] && \
+   [ -s "${'$'}PERSIST_DIR/core.tar.gz" ] && [ -s "${'$'}PERSIST_DIR/manifest.json" ] && \
+   { [ -z "${'$'}PASSKEY" ] || [ -s "${'$'}PERSIST_DIR/secrets.enc" ]; }; then
+  NEEDS_SNAPSHOT=0
 fi
 
-# 5. Package verified core.tar.gz archive atomically as well
-CORE_TMP="${'$'}PERSIST_DIR/core.tar.gz.tmp"
-tar -czf "${'$'}CORE_TMP" -C "${'$'}PERSIST_DIR" home
-tar -tzf "${'$'}CORE_TMP" >/dev/null
-mv -f "${'$'}CORE_TMP" "${'$'}PERSIST_DIR/core.tar.gz"
-CORE_SHA="${'$'}(sha256sum "${'$'}PERSIST_DIR/core.tar.gz" | awk '{print ${'$'}1}')"
-
-# 6. Sensitive auth/SSH tier: stored AES-256 encrypted when PASSKEY is available
 SECRETS_INCLUDED="false"
-SECRETS_SHA=""
-if [ -n "${'$'}PASSKEY" ] && command -v openssl >/dev/null 2>&1; then
-  copy_nonempty_file ".local/share/opencode/auth.json" "${'$'}SECRET_HOME"
-  copy_nonempty_file ".config/opencode/auth.json" "${'$'}SECRET_HOME"
-  copy_nonempty_file ".codex/auth.json" "${'$'}SECRET_HOME"
-  copy_nonempty_file ".gemini/oauth_creds.json" "${'$'}SECRET_HOME"
-  copy_nonempty_file ".gemini/google_accounts.json" "${'$'}SECRET_HOME"
-  copy_nonempty_file ".gemini/.env" "${'$'}SECRET_HOME"
-  copy_nonempty_file ".claude/.credentials.json" "${'$'}SECRET_HOME"
-  copy_nonempty_file ".claude.json" "${'$'}SECRET_HOME"
-  copy_nonempty_file ".config/gh/hosts.yml" "${'$'}SECRET_HOME"
-  copy_nonempty_file ".npmrc" "${'$'}SECRET_HOME"
-  if [ -d "${'$'}HOME/.ssh" ]; then
-    mkdir -p "${'$'}SECRET_HOME/.ssh"
-    for f in "${'$'}HOME/.ssh"/*; do
-      [ -f "${'$'}f" ] || continue
-      case "${'$'}(basename "${'$'}f")" in
-        *.pub|authorized_keys|config|known_hosts|agent*) continue ;;
-        *) cp -a "${'$'}f" "${'$'}SECRET_HOME/.ssh/" 2>/dev/null || true ;;
-      esac
-    done
+if [ "${'$'}NEEDS_SNAPSHOT" -eq 1 ]; then
+  # 4. Atomically promote staged full-${'$'}HOME snapshot into .persist/home/ via rsync
+  if command -v rsync >/dev/null 2>&1; then
+    rsync -a --delete "${'$'}STAGE_HOME/" "${'$'}PERSIST_HOME/"
+  else
+    rm -rf "${'$'}PERSIST_HOME"
+    mv "${'$'}STAGE_HOME" "${'$'}PERSIST_HOME"
   fi
 
-  SECRET_TAR="${'$'}STAGE/secrets.tar.gz"
-  tar -czf "${'$'}SECRET_TAR" -C "${'$'}STAGE/secrets" home
-  SEC_TMP="${'$'}PERSIST_DIR/secrets.enc.tmp"
-  export PERSIST_PASSKEY="${'$'}PASSKEY"
-  openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt -pass env:PERSIST_PASSKEY -in "${'$'}SECRET_TAR" -out "${'$'}SEC_TMP"
-  unset PERSIST_PASSKEY
-  if [ -s "${'$'}SEC_TMP" ]; then
-    mv -f "${'$'}SEC_TMP" "${'$'}PERSIST_DIR/secrets.enc"
-    SECRETS_INCLUDED="true"
-    SECRETS_SHA="${'$'}(sha256sum "${'$'}PERSIST_DIR/secrets.enc" | awk '{print ${'$'}1}')"
-  fi
-else
-  log "Notice: CODESPACE_PERSIST_KEY not set — skipping sensitive auth/SSH files so secrets are never exposed."
-fi
+  # 5. Package verified core.tar.gz archive atomically as well (deterministic gzip header)
+  CORE_TMP="${'$'}PERSIST_DIR/core.tar.gz.tmp"
+  GZIP=-n tar -czf "${'$'}CORE_TMP" -C "${'$'}PERSIST_DIR" home
+  tar -tzf "${'$'}CORE_TMP" >/dev/null
+  mv -f "${'$'}CORE_TMP" "${'$'}PERSIST_DIR/core.tar.gz"
+  CORE_SHA="${'$'}(sha256sum "${'$'}PERSIST_DIR/core.tar.gz" | awk '{print ${'$'}1}')"
 
-# 7. Write atomic manifest.json
-MANIFEST_TMP="${'$'}PERSIST_DIR/manifest.json.tmp"
-cat > "${'$'}MANIFEST_TMP" <<EOF
+  # 6. Sensitive auth/SSH tier: stored AES-256 encrypted when PASSKEY is available
+  SECRETS_SHA=""
+  if [ -n "${'$'}PASSKEY" ] && command -v openssl >/dev/null 2>&1; then
+    copy_nonempty_file ".local/share/opencode/auth.json" "${'$'}SECRET_HOME"
+    copy_nonempty_file ".config/opencode/auth.json" "${'$'}SECRET_HOME"
+    copy_nonempty_file ".codex/auth.json" "${'$'}SECRET_HOME"
+    copy_nonempty_file ".gemini/oauth_creds.json" "${'$'}SECRET_HOME"
+    copy_nonempty_file ".gemini/google_accounts.json" "${'$'}SECRET_HOME"
+    copy_nonempty_file ".gemini/.env" "${'$'}SECRET_HOME"
+    copy_nonempty_file ".claude/.credentials.json" "${'$'}SECRET_HOME"
+    copy_nonempty_file ".claude.json" "${'$'}SECRET_HOME"
+    copy_nonempty_file ".config/gh/hosts.yml" "${'$'}SECRET_HOME"
+    copy_nonempty_file ".npmrc" "${'$'}SECRET_HOME"
+    if [ -d "${'$'}HOME/.ssh" ]; then
+      mkdir -p "${'$'}SECRET_HOME/.ssh"
+      for f in "${'$'}HOME/.ssh"/*; do
+        [ -f "${'$'}f" ] || continue
+        case "${'$'}(basename "${'$'}f")" in
+          *.pub|authorized_keys|config|known_hosts|agent*) continue ;;
+          *) cp -a "${'$'}f" "${'$'}SECRET_HOME/.ssh/" 2>/dev/null || true ;;
+        esac
+      done
+    fi
+
+    SECRET_TAR="${'$'}STAGE/secrets.tar.gz"
+    GZIP=-n tar -czf "${'$'}SECRET_TAR" -C "${'$'}STAGE/secrets" home
+    SEC_TMP="${'$'}PERSIST_DIR/secrets.enc.tmp"
+    export PERSIST_PASSKEY="${'$'}PASSKEY"
+    openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt -pass env:PERSIST_PASSKEY -in "${'$'}SECRET_TAR" -out "${'$'}SEC_TMP"
+    unset PERSIST_PASSKEY
+    if [ -s "${'$'}SEC_TMP" ]; then
+      mv -f "${'$'}SEC_TMP" "${'$'}PERSIST_DIR/secrets.enc"
+      SECRETS_INCLUDED="true"
+      SECRETS_SHA="${'$'}(sha256sum "${'$'}PERSIST_DIR/secrets.enc" | awk '{print ${'$'}1}')"
+    fi
+  else
+    log "Notice: CODESPACE_PERSIST_KEY not set — skipping sensitive auth/SSH files so secrets are never exposed."
+  fi
+
+  # 7. Write atomic manifest.json
+  MANIFEST_TMP="${'$'}PERSIST_DIR/manifest.json.tmp"
+  cat > "${'$'}MANIFEST_TMP" <<EOF
 {
   "version": 4,
   "updatedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
@@ -765,9 +859,13 @@ cat > "${'$'}MANIFEST_TMP" <<EOF
   "secretsSha256": "${'$'}SECRETS_SHA"
 }
 EOF
-mv -f "${'$'}MANIFEST_TMP" "${'$'}PERSIST_DIR/manifest.json"
+  mv -f "${'$'}MANIFEST_TMP" "${'$'}PERSIST_DIR/manifest.json"
+  [ -n "${'$'}CUR_DIGEST" ] && printf '%s' "${'$'}CUR_DIGEST" > "${'$'}DIGEST_FILE" 2>/dev/null || true
+else
+  [ -s "${'$'}PERSIST_DIR/secrets.enc" ] && SECRETS_INCLUDED="true"
+fi
 
-# 8. Commit & push safely to remote (handles detached HEAD cleanly without failing!)
+# 8. Commit & push safely to remote (handles detached HEAD cleanly & retries unpushed commits without failing!)
 cd "${'$'}REPO_ROOT"
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   export GIT_TERMINAL_PROMPT=0
@@ -775,26 +873,41 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   if [ -n "${'$'}{GITHUB_TOKEN:-}" ]; then
     git config --global credential.helper '!f() { [ -n "${'$'}{GITHUB_TOKEN:-}" ] && { echo "username=x-access-token"; echo "password=${'$'}{GITHUB_TOKEN}"; }; }; f' 2>/dev/null || true
   fi
-  git rm -f --ignore-unmatch .persist/sync.sh .persist/auto-backup.sh .persist/sync.log >/dev/null 2>&1 || true
-  git add -f .persist/home .persist/core.tar.gz .persist/manifest.json .persist/.gitignore .persist/README.md 2>/dev/null || true
-  for opt_persist in .persist/secrets.enc .persist/cli-packages.txt .persist/workspace; do
-    [ -e "${'$'}opt_persist" ] && git add -f "${'$'}opt_persist" 2>/dev/null || true
-  done
-  if ! git diff --cached --quiet; then
-    git -c user.name="Codespace Persist" -c user.email="persist@codespace.local" commit -m "chore(persist): sync snapshot (${'$'}REASON)" --no-verify </dev/null >/dev/null 2>&1 || true
-    if git remote get-url origin >/dev/null 2>&1; then
-      run_git_net() {
-        if command -v timeout >/dev/null 2>&1; then
-          GIT_TERMINAL_PROMPT=0 timeout 25 git -c credential.helper='!f() { [ -n "${'$'}{GITHUB_TOKEN:-}" ] && { echo "username=x-access-token"; echo "password=${'$'}{GITHUB_TOKEN}"; }; }; f' "${'$'}@" </dev/null >/dev/null 2>&1
-        else
-          GIT_TERMINAL_PROMPT=0 git -c credential.helper='!f() { [ -n "${'$'}{GITHUB_TOKEN:-}" ] && { echo "username=x-access-token"; echo "password=${'$'}{GITHUB_TOKEN}"; }; }; f' "${'$'}@" </dev/null >/dev/null 2>&1
-        fi
-      }
-      CUR_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo HEAD)"
-      TARGET_BRANCH="${'$'}CUR_BRANCH"
-      if [ "${'$'}TARGET_BRANCH" = "HEAD" ] || [ -z "${'$'}TARGET_BRANCH" ]; then
-        TARGET_BRANCH="$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's@^origin/@@' || true)"
-        [ -n "${'$'}TARGET_BRANCH" ] || TARGET_BRANCH="main"
+  DID_COMMIT=0
+  if [ "${'$'}NEEDS_SNAPSHOT" -eq 1 ]; then
+    git rm -f --ignore-unmatch .persist/sync.sh .persist/auto-backup.sh .persist/sync.log >/dev/null 2>&1 || true
+    git add -f .persist/home .persist/core.tar.gz .persist/manifest.json .persist/.gitignore .persist/README.md 2>/dev/null || true
+    for opt_persist in .persist/secrets.enc .persist/cli-packages.txt .persist/workspace; do
+      [ -e "${'$'}opt_persist" ] && git add -f "${'$'}opt_persist" 2>/dev/null || true
+    done
+    if ! git diff --cached --quiet; then
+      if git -c user.name="Codespace Persist" -c user.email="persist@codespace.local" commit -m "chore(persist): sync snapshot (${'$'}REASON)" --no-verify </dev/null >/dev/null 2>&1; then
+        DID_COMMIT=1
+      fi
+    fi
+  fi
+
+  if git remote get-url origin >/dev/null 2>&1; then
+    run_git_net() {
+      if command -v timeout >/dev/null 2>&1; then
+        GIT_TERMINAL_PROMPT=0 timeout 25 git -c credential.helper='!f() { [ -n "${'$'}{GITHUB_TOKEN:-}" ] && { echo "username=x-access-token"; echo "password=${'$'}{GITHUB_TOKEN}"; }; }; f' "${'$'}@" </dev/null >/dev/null 2>&1
+      else
+        GIT_TERMINAL_PROMPT=0 git -c credential.helper='!f() { [ -n "${'$'}{GITHUB_TOKEN:-}" ] && { echo "username=x-access-token"; echo "password=${'$'}{GITHUB_TOKEN}"; }; }; f' "${'$'}@" </dev/null >/dev/null 2>&1
+      fi
+    }
+    CUR_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo HEAD)"
+    TARGET_BRANCH="${'$'}CUR_BRANCH"
+    if [ "${'$'}TARGET_BRANCH" = "HEAD" ] || [ -z "${'$'}TARGET_BRANCH" ]; then
+      TARGET_BRANCH="$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's@^origin/@@' || true)"
+      [ -n "${'$'}TARGET_BRANCH" ] || TARGET_BRANCH="main"
+    fi
+    NEEDS_PUSH="${'$'}DID_COMMIT"
+    if [ "${'$'}NEEDS_PUSH" -eq 0 ] && git show-ref --verify --quiet "refs/remotes/origin/${'$'}TARGET_BRANCH"; then
+      AHEAD_COUNT="$(git rev-list --count "refs/remotes/origin/${'$'}TARGET_BRANCH..HEAD" 2>/dev/null || echo 0)"
+      [ "${'$'}{AHEAD_COUNT:-0}" -gt 0 ] && NEEDS_PUSH=1
+    fi
+    if [ "${'$'}NEEDS_PUSH" -eq 1 ]; then
+      if [ "${'$'}CUR_BRANCH" = "HEAD" ] || [ -z "${'$'}CUR_BRANCH" ]; then
         git branch -f "${'$'}TARGET_BRANCH" HEAD 2>/dev/null || true
         run_git_net fetch origin "${'$'}TARGET_BRANCH" || true
         if git show-ref --verify --quiet "refs/remotes/origin/${'$'}TARGET_BRANCH"; then
@@ -803,12 +916,12 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
           fi
         fi
         if ! run_git_net push origin "HEAD:${'$'}TARGET_BRANCH"; then
-          run_git_net pull --rebase --autostash origin "${'$'}TARGET_BRANCH" || true
+          run_git_net pull --rebase --autostash origin "${'$'}TARGET_BRANCH" || git rebase --abort 2>/dev/null || true
           run_git_net push origin "HEAD:${'$'}TARGET_BRANCH" || log "Offline or push deferred (detached HEAD); local .persist snapshot safely preserved."
         fi
       else
         if ! run_git_net push origin HEAD; then
-          run_git_net pull --rebase --autostash origin "${'$'}TARGET_BRANCH" || true
+          run_git_net pull --rebase --autostash origin "${'$'}TARGET_BRANCH" || git rebase --abort 2>/dev/null || true
           run_git_net push origin HEAD || log "Offline or push deferred; local .persist snapshot safely preserved."
         fi
       fi
@@ -816,7 +929,7 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   fi
 fi
 
-log "Backup complete (reason=${'$'}REASON, secrets=${'$'}SECRETS_INCLUDED)"
+log "Backup complete (reason=${'$'}REASON, updated=${'$'}NEEDS_SNAPSHOT, secrets=${'$'}SECRETS_INCLUDED)"
 """
 
     private const val RESTORE_SH = """#!/usr/bin/env bash
@@ -901,40 +1014,46 @@ if [ ! -d "/tmp/persist-pre-restore.bak" ]; then
 fi
 
 SRC_HOME=""
-if [ -d "${'$'}PERSIST_HOME" ] && [ -n "${'$'}(ls -A "${'$'}PERSIST_HOME" 2>/dev/null)" ]; then
-  SRC_HOME="${'$'}PERSIST_HOME"
-elif [ -f "${'$'}PERSIST_DIR/core.tar.gz" ]; then
+# Prefer verified core.tar.gz first because tar preserves exact symlinks, +x bits, and mtimes across months of git clones; fall back to .persist/home
+if [ -f "${'$'}PERSIST_DIR/core.tar.gz" ] && [ -s "${'$'}PERSIST_DIR/core.tar.gz" ]; then
+  CORE_VALID=1
   if ! tar -tzf "${'$'}PERSIST_DIR/core.tar.gz" >/dev/null 2>&1; then
-    log "ERROR: core.tar.gz failed integrity check; aborting restore."
-    exit 1
-  fi
-  if [ -f "${'$'}PERSIST_DIR/manifest.json" ] && command -v python3 >/dev/null 2>&1; then
+    CORE_VALID=0
+  elif [ -f "${'$'}PERSIST_DIR/manifest.json" ] && command -v python3 >/dev/null 2>&1; then
     EXPECTED_SHA="$(python3 -c "import json; print(json.load(open('${'$'}PERSIST_DIR/manifest.json')).get('coreSha256',''))" 2>/dev/null || true)"
     ACTUAL_SHA="$(sha256sum "${'$'}PERSIST_DIR/core.tar.gz" | awk '{print ${'$'}1}')"
     if [ -n "${'$'}EXPECTED_SHA" ] && [ "${'$'}EXPECTED_SHA" != "${'$'}ACTUAL_SHA" ]; then
-      log "ERROR: core.tar.gz SHA-256 mismatch; aborting restore."
-      exit 1
+      log "Warning: core.tar.gz SHA-256 mismatch; falling back to .persist/home."
+      CORE_VALID=0
     fi
   fi
-  mkdir -p "${'$'}STAGE/core"
-  tar -xzf "${'$'}PERSIST_DIR/core.tar.gz" -C "${'$'}STAGE/core"
-  [ -d "${'$'}STAGE/core/home" ] && SRC_HOME="${'$'}STAGE/core/home"
+  if [ "${'$'}CORE_VALID" -eq 1 ]; then
+    mkdir -p "${'$'}STAGE/core"
+    tar -xzf "${'$'}PERSIST_DIR/core.tar.gz" -C "${'$'}STAGE/core" 2>/dev/null || true
+    [ -d "${'$'}STAGE/core/home" ] && SRC_HOME="${'$'}STAGE/core/home"
+  fi
 fi
+if [ -z "${'$'}SRC_HOME" ] && [ -d "${'$'}PERSIST_HOME" ] && [ -n "${'$'}(ls -A "${'$'}PERSIST_HOME" 2>/dev/null)" ]; then
+  SRC_HOME="${'$'}PERSIST_HOME"
+fi
+
+OVERWRITE_OLDER=0
 
 merge_tree() {
   local src="${'$'}1"
   local dst="${'$'}2"
+  local force_override="${'$'}{3:-${'$'}OVERWRITE_OLDER}"
   [ -d "${'$'}src" ] || return 0
   mkdir -p "${'$'}dst"
   if command -v rsync >/dev/null 2>&1; then
-    # Ignore vanishing/empty files; preserve newer local changes unless --force is passed
-    if [ "${'$'}FORCE" -eq 1 ]; then
+    # On fresh/rebuilt containers (OVERWRITE_OLDER=1) or --force, restore unconditionally regardless of base-image mtimes; on same-container restarts preserve newer local changes
+    if [ "${'$'}FORCE" -eq 1 ] || [ "${'$'}force_override" -eq 1 ]; then
       rsync -a --min-size=1 "${'$'}src/" "${'$'}dst/" 2>/dev/null || true
     else
       rsync -a --update --min-size=1 "${'$'}src/" "${'$'}dst/" 2>/dev/null || true
     fi
   else
-    if [ "${'$'}FORCE" -eq 1 ]; then
+    if [ "${'$'}FORCE" -eq 1 ] || [ "${'$'}force_override" -eq 1 ]; then
       cp -a "${'$'}src/." "${'$'}dst/" 2>/dev/null || true
     else
       cp -au "${'$'}src/." "${'$'}dst/" 2>/dev/null || cp -a "${'$'}src/." "${'$'}dst/" 2>/dev/null || true
@@ -947,7 +1066,7 @@ copy_file_safe() {
   local dst="${'$'}2"
   [ -f "${'$'}src" ] && [ -s "${'$'}src" ] || return 0
   mkdir -p "${'$'}(dirname "${'$'}dst")"
-  if [ "${'$'}FORCE" -eq 1 ] || [ ! -f "${'$'}dst" ] || [ ! -s "${'$'}dst" ] || [ "${'$'}src" -nt "${'$'}dst" ]; then
+  if [ "${'$'}FORCE" -eq 1 ] || [ "${'$'}OVERWRITE_OLDER" -eq 1 ] || [ ! -f "${'$'}dst" ] || [ ! -s "${'$'}dst" ] || [ "${'$'}src" -nt "${'$'}dst" ]; then
     cp -a "${'$'}src" "${'$'}dst" 2>/dev/null || true
   fi
 }
@@ -985,7 +1104,7 @@ restore_opencode_backup_to_home() {
     chmod 600 "${'$'}oc_share/auth.json" "${'$'}oc_cfg/auth.json" 2>/dev/null || true
   fi
   if [ -f "${'$'}OPENCODE_BACKUP_DIR/opencode.db" ] && [ -s "${'$'}OPENCODE_BACKUP_DIR/opencode.db" ]; then
-    if [ "${'$'}FORCE" -eq 1 ] || [ ! -f "${'$'}oc_share/opencode.db" ] || [ ! -s "${'$'}oc_share/opencode.db" ] || [ "${'$'}OPENCODE_BACKUP_DIR/opencode.db" -nt "${'$'}oc_share/opencode.db" ]; then
+    if [ "${'$'}FORCE" -eq 1 ] || [ "${'$'}OVERWRITE_OLDER" -eq 1 ] || [ ! -f "${'$'}oc_share/opencode.db" ] || [ ! -s "${'$'}oc_share/opencode.db" ] || [ "${'$'}OPENCODE_BACKUP_DIR/opencode.db" -nt "${'$'}oc_share/opencode.db" ]; then
       rm -f "${'$'}oc_share/opencode.db-wal" "${'$'}oc_share/opencode.db-shm" 2>/dev/null || true
       copy_file_safe "${'$'}OPENCODE_BACKUP_DIR/opencode.db" "${'$'}oc_share/opencode.db"
     fi
@@ -1040,7 +1159,7 @@ fi
 
 # Restore any persisted workspace overlay files cleanly
 if [ -d "${'$'}PERSIST_DIR/workspace" ]; then
-  merge_tree "${'$'}PERSIST_DIR/workspace" "${'$'}REPO_ROOT"
+  merge_tree "${'$'}PERSIST_DIR/workspace" "${'$'}REPO_ROOT" 0
 fi
 
 # Dynamically collect target user homes: current HOME + active non-root devcontainer user homes
@@ -1069,29 +1188,37 @@ for target_home in "${'$'}{TARGET_HOMES[@]}"; do
   [ -d "${'$'}target_home" ] || continue
   [ -w "${'$'}target_home" ] || continue
 
+  # Per-container initialization marker (never committed/backed up): absent on fresh/rebuilt containers even months later
+  CONTAINER_MARKER="${'$'}target_home/.config/codespace-persist/.container-restored"
+  if [ ! -f "${'$'}CONTAINER_MARKER" ]; then
+    OVERWRITE_OLDER=1
+  else
+    OVERWRITE_OLDER=0
+  fi
+
   if [ -n "${'$'}SRC_HOME" ]; then
     if [ -f "${'$'}SRC_HOME/.local/share/opencode/opencode.db" ] && [ -s "${'$'}SRC_HOME/.local/share/opencode/opencode.db" ]; then
-      if [ "${'$'}FORCE" -eq 1 ] || [ ! -f "${'$'}target_home/.local/share/opencode/opencode.db" ] || [ "${'$'}SRC_HOME/.local/share/opencode/opencode.db" -nt "${'$'}target_home/.local/share/opencode/opencode.db" ]; then
+      if [ "${'$'}FORCE" -eq 1 ] || [ "${'$'}OVERWRITE_OLDER" -eq 1 ] || [ ! -f "${'$'}target_home/.local/share/opencode/opencode.db" ] || [ "${'$'}SRC_HOME/.local/share/opencode/opencode.db" -nt "${'$'}target_home/.local/share/opencode/opencode.db" ]; then
         rm -f "${'$'}target_home/.local/share/opencode/opencode.db-wal" "${'$'}target_home/.local/share/opencode/opencode.db-shm" 2>/dev/null || true
       fi
     fi
-    # On fresh container boot, restore backed-up shell dotfiles if target hasn't been persisted yet
-    if [ "${'$'}IS_FRESH_BOOT" -eq 1 ]; then
+    # On fresh container boot/init, restore backed-up shell dotfiles even if base-image dotfiles have newer mtimes
+    if [ "${'$'}IS_FRESH_BOOT" -eq 1 ] || [ "${'$'}OVERWRITE_OLDER" -eq 1 ]; then
       for rc_dot in .bashrc .profile .zshrc .bash_profile .gitconfig .tmux.conf; do
         if [ -f "${'$'}SRC_HOME/${'$'}rc_dot" ] && [ -s "${'$'}SRC_HOME/${'$'}rc_dot" ]; then
-          if [ ! -f "${'$'}target_home/${'$'}rc_dot" ] || ! grep -Fq "${'$'}HOOK_MARKER" "${'$'}target_home/${'$'}rc_dot" 2>/dev/null; then
+          if [ "${'$'}OVERWRITE_OLDER" -eq 1 ] || [ ! -f "${'$'}target_home/${'$'}rc_dot" ] || ! grep -Fq "${'$'}HOOK_MARKER" "${'$'}target_home/${'$'}rc_dot" 2>/dev/null; then
             cp -a "${'$'}SRC_HOME/${'$'}rc_dot" "${'$'}target_home/${'$'}rc_dot" 2>/dev/null || true
           fi
         fi
       done
     fi
-    merge_tree "${'$'}SRC_HOME" "${'$'}target_home"
+    merge_tree "${'$'}SRC_HOME" "${'$'}target_home" "${'$'}OVERWRITE_OLDER"
   fi
 
   migrate_legacy_persist_to_home "${'$'}target_home"
 
   if [ -n "${'$'}SECRET_STAGE_HOME" ]; then
-    merge_tree "${'$'}SECRET_STAGE_HOME" "${'$'}target_home"
+    merge_tree "${'$'}SECRET_STAGE_HOME" "${'$'}target_home" "${'$'}OVERWRITE_OLDER"
   fi
 
   restore_opencode_backup_to_home "${'$'}target_home"
@@ -1139,6 +1266,9 @@ for target_home in "${'$'}{TARGET_HOMES[@]}"; do
     "${'$'}target_home/.config/gh/hosts.yml"; do
     [ -f "${'$'}authfile" ] && chmod 600 "${'$'}authfile" 2>/dev/null || true
   done
+
+  mkdir -p "${'$'}target_home/.config/codespace-persist" 2>/dev/null || true
+  printf '%s\n' "${'$'}BOOT_SIG" > "${'$'}CONTAINER_MARKER" 2>/dev/null || true
 
   if [ "${'$'}(id -u)" -eq 0 ] && [ "${'$'}target_home" != "/root" ]; then
     target_user="${'$'}(basename "${'$'}target_home")"

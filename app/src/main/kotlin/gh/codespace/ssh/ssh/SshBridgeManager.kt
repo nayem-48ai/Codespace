@@ -224,7 +224,7 @@ class SshBridgeManager {
         stdioProxy: GhStdioJschProxy,
         identities: List<SshIdentityMaterial> = emptyList(),
         passphrase: String = "",
-        timeoutMs: Long = 35_000L,
+        timeoutMs: Long = 45_000L,
         onStage: (String) -> Unit = {}
     ): Result<String> = withContext(Dispatchers.IO) {
         val parentJob = coroutineContext[Job]
@@ -326,13 +326,19 @@ class SshBridgeManager {
             }
 
             val authStageHint = Thread {
-                try {
-                    Thread.sleep(1_200L)
-                } catch (_: InterruptedException) {
-                    return@Thread
-                }
-                if (!completed.get() && stdioProxy.isAlive()) {
-                    onStage("SSH auth ($resolvedUser)...")
+                val stages = listOf(
+                    1_500L to "SSH handshake ($resolvedUser)...",
+                    10_500L to "Waiting for SSH port 22 on container...",
+                    14_000L to "Waiting for sshd / container boot ($resolvedUser)..."
+                )
+                for ((sleepMs, label) in stages) {
+                    try {
+                        Thread.sleep(sleepMs)
+                    } catch (_: InterruptedException) {
+                        return@Thread
+                    }
+                    if (completed.get() || !stdioProxy.isAlive()) break
+                    onStage(label)
                 }
             }.apply {
                 name = "SshStageHint-$codespaceName"

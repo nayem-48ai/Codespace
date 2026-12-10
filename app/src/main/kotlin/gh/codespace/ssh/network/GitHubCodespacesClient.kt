@@ -398,7 +398,7 @@ object GitHubCodespacesClient {
         machine: String? = null,
         devcontainerPath: String? = null,
         location: String? = null,
-        idleTimeoutMinutes: Int = 240
+        idleTimeoutMinutes: Int? = null
     ): ApiResult<CodespaceInfo> = withContext(Dispatchers.IO) {
         val parts = repoFullName.trim().split("/")
         if (parts.size != 2 || parts[0].isBlank() || parts[1].isBlank()) {
@@ -418,7 +418,7 @@ object GitHubCodespacesClient {
             if (!location.isNullOrBlank()) {
                 bodyObj.put("location", location.trim())
             }
-            if (includeIdleTimeout && idleTimeoutMinutes > 0) {
+            if (includeIdleTimeout && idleTimeoutMinutes != null && idleTimeoutMinutes > 0) {
                 bodyObj.put("idle_timeout_minutes", idleTimeoutMinutes.coerceIn(5, 240))
             }
             return bodyObj.toString()
@@ -579,11 +579,16 @@ object GitHubCodespacesClient {
                     val cur = existingEntries[file.path]
                     cur == null || cur.first != expectedBlobSha || cur.second != mode
                 }
-                val legacyPathsToRemove = listOf(
-                    ".persist/sync.sh",
-                    ".persist/auto-backup.sh",
-                    ".persist/sync.log"
-                ).filter { existingEntries.containsKey(it) }
+                val legacyDockerfileSha = computeGitBlobSha1(CodespacePersistenceTemplates.LEGACY_V4_DOCKERFILE)
+                val legacyPathsToRemove = buildList {
+                    for (legacyPath in listOf(".persist/sync.sh", ".persist/auto-backup.sh", ".persist/sync.log")) {
+                        if (existingEntries.containsKey(legacyPath)) add(legacyPath)
+                    }
+                    val existingDockerfile = existingEntries[".devcontainer/Dockerfile"]
+                    if (existingDockerfile != null && existingDockerfile.first == legacyDockerfileSha) {
+                        add(".devcontainer/Dockerfile")
+                    }
+                }
 
                 if (changedFiles.isEmpty() && legacyPathsToRemove.isEmpty()) {
                     val verifiedPaths = templates.map { it.path }
