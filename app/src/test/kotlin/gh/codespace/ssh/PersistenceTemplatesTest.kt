@@ -84,6 +84,7 @@ class PersistenceTemplatesTest {
         assertTrue("Expected atomic rsync staging", backupSh.contains("rsync -a --delete"))
         assertTrue("Never run project-wide git add -A", !backupSh.contains("git add -A"))
         assertTrue("Stage only .persist/ files", backupSh.contains("git add -f .persist/home .persist/core.tar.gz .persist/manifest.json .persist/.gitignore .persist/README.md"))
+        assertTrue("Expected CLI package manifest tracking", backupSh.contains("cli-packages.txt"))
         assertTrue("Expected OpenCode DB, shell, skills and configs", backupSh.contains("opencode.db") && backupSh.contains(".config/opencode") && backupSh.contains("shell"))
         assertTrue("Expected Codex, Gemini, Claude, gh coverage",
             backupSh.contains(".codex") && backupSh.contains(".gemini") && backupSh.contains(".claude") && backupSh.contains(".config/gh"))
@@ -121,6 +122,8 @@ class PersistenceTemplatesTest {
         val postStartSh = files.getValue(".devcontainer/post-start.sh").content
         assertTrue("Expected synchronous setup-ssh call", postStartSh.contains("setup-ssh.sh"))
         assertTrue("Expected detached non-blocking restore", postStartSh.contains("nohup bash") && postStartSh.contains("persist-boot.log"))
+        assertTrue("Expected .bashrc, .profile, and .zshrc wiring",
+            postStartSh.contains(".bashrc") && postStartSh.contains(".profile") && postStartSh.contains(".zshrc") && postStartSh.contains("CODESPACE_PERSIST_REPO_ROOT"))
         assertTrue("Expected non-interactive git credential helper in post-start.sh",
             postStartSh.contains("GIT_TERMINAL_PROMPT=0") && postStartSh.contains("x-access-token") && postStartSh.contains("GITHUB_TOKEN"))
 
@@ -130,6 +133,9 @@ class PersistenceTemplatesTest {
 
         val restoreSh = files.getValue(".devcontainer/restore.sh").content
         assertTrue("Expected immediate ssh setup call", restoreSh.contains("setup-ssh.sh"))
+        assertTrue("Expected flock -w 8 synchronization", restoreSh.contains("flock -w 8 9"))
+        assertTrue("Expected IS_FRESH_BOOT shell dotfile restore", restoreSh.contains("IS_FRESH_BOOT") && restoreSh.contains(".zshrc"))
+        assertTrue("Expected cli-packages.txt auto-reinstall", restoreSh.contains("cli-packages.txt"))
         assertTrue("Expected StrictModes target_home chmod go-w on restore", restoreSh.contains("chmod go-w \"\$target_home\""))
         assertTrue("Expected WAL/SHM cleanup on restore", restoreSh.contains("opencode.db-wal"))
         assertTrue("Expected secret key chmod 600 enforcement", restoreSh.contains("chmod 600"))
@@ -147,6 +153,7 @@ class PersistenceTemplatesTest {
         val shellHook = files.getValue(".devcontainer/shell-hook.sh").content
         assertTrue("Never attach auto-backup to PROMPT_COMMAND", !shellHook.contains("PROMPT_COMMAND"))
         assertTrue("Expected EXIT SIGHUP trap", shellHook.contains("EXIT SIGHUP"))
+        assertTrue("Expected auto-restore check in shell hook", shellHook.contains("/tmp/codespace-persist-restored.") && shellHook.contains(".nvm/versions/node"))
 
         val loopSh = files.getValue(".devcontainer/auto-backup-loop.sh").content
         assertTrue("Expected 15-minute default loop", loopSh.contains("INTERVAL=900"))
@@ -221,15 +228,16 @@ class PersistenceTemplatesTest {
         val openCodeCmd = TerminalCommandHelper.buildAgentLaunchCommand("opencode", ws)
         assertTrue(openCodeCmd.contains(".opencode/bin") && openCodeCmd.contains("opencode-backup") && openCodeCmd.contains("opencode.ai/install"))
         assertTrue(openCodeCmd.contains("apk add --no-cache") && openCodeCmd.contains("apt-get update"))
+        assertTrue(openCodeCmd.contains("opencode --version") && openCodeCmd.contains("nvm.sh") && openCodeCmd.contains("opencode-ai"))
 
         val codexCmd = TerminalCommandHelper.buildAgentLaunchCommand("codex", ws)
-        assertTrue(codexCmd.contains("@openai/codex") && codexCmd.contains(".npm-global"))
+        assertTrue(codexCmd.contains("@openai/codex") && codexCmd.contains(".npm-global") && codexCmd.contains("restore.sh"))
 
         val claudeCmd = TerminalCommandHelper.buildAgentLaunchCommand("claude", ws)
-        assertTrue(claudeCmd.contains("@anthropic-ai/claude-code"))
+        assertTrue(claudeCmd.contains("@anthropic-ai/claude-code") && claudeCmd.contains("restore.sh"))
 
         val geminiCmd = TerminalCommandHelper.buildAgentLaunchCommand("gemini", ws)
-        assertTrue(geminiCmd.contains("@google/gemini-cli"))
+        assertTrue(geminiCmd.contains("@google/gemini-cli") && geminiCmd.contains("restore.sh"))
 
         val installAllCmd = TerminalCommandHelper.buildAgentLaunchCommand("install_all", ws)
         assertTrue(
@@ -257,5 +265,62 @@ class PersistenceTemplatesTest {
             errorMessage = null
         )
         assertTrue(okDiag.contains("exit=0: OK"))
+    }
+
+    @Test
+    fun remoteFileTypeClassifierAndEditorStateWorkCorrectly() {
+        val classifier = gh.codespace.ssh.data.RemoteFileTypeClassifier
+        val editableFiles = listOf(
+            "index.html", "styles.css", "app.js", "server.ts", "Dashboard.tsx",
+            "package.json", "README.md", "deploy.sh", "main.py", "MainActivity.kt",
+            "AndroidManifest.xml", "compose.yml", "settings.toml", ".env",
+            "notes.txt", ".bashrc", "Dockerfile", "Makefile"
+        )
+        editableFiles.forEach { name ->
+            assertTrue("Expected $name to be editable in Code Editor", classifier.isEditableCodeOrTextFile(name))
+            assertTrue("Expected $name not to be treated as binary/media", !classifier.isExplicitBinaryOrMedia(name))
+        }
+
+        val binaryAndMediaFiles = listOf(
+            "podcast.mp3", "voice.wav", "clip.mp4", "movie.mkv",
+            "bundle.zip", "app.apks", "release.apk", "backup.tar.gz",
+            "photo.png", "avatar.jpg", "opencode.db", "opencode.db-wal",
+            "libnative.so", "manual.pdf", "font.ttf"
+        )
+        binaryAndMediaFiles.forEach { name ->
+            assertTrue("Expected $name to remain external/binary", !classifier.isEditableCodeOrTextFile(name))
+            assertTrue("Expected $name to flag explicit binary/media", classifier.isExplicitBinaryOrMedia(name))
+        }
+
+        assertEquals("HTML", classifier.detectLanguageLabel("index.html"))
+        assertEquals("TypeScript", classifier.detectLanguageLabel("Dashboard.tsx"))
+        assertEquals("Kotlin", classifier.detectLanguageLabel("MainActivity.kt"))
+        assertEquals("Shell", classifier.detectLanguageLabel(".bashrc"))
+        assertEquals("Dockerfile", classifier.detectLanguageLabel("Dockerfile"))
+
+        val cleanState = gh.codespace.ssh.data.CodeEditorState(
+            remotePath = "/workspaces/repo/main.py",
+            fileName = "main.py",
+            initialContent = "print('hi')\nprint('bye')",
+            content = "print('hi')\nprint('bye')",
+            isNewFile = false
+        )
+        assertTrue(!cleanState.isDirty)
+        assertEquals(2, cleanState.lineCount)
+        assertEquals("Python", cleanState.languageLabel)
+
+        val editedState = cleanState.copy(content = "print('updated')")
+        assertTrue(editedState.isDirty)
+        assertEquals(1, editedState.lineCount)
+
+        val newFileState = gh.codespace.ssh.data.CodeEditorState(
+            remotePath = "/workspaces/repo/script.sh",
+            fileName = "script.sh",
+            initialContent = "",
+            content = "",
+            isNewFile = true
+        )
+        assertTrue(newFileState.isDirty)
+        assertEquals("Shell", newFileState.languageLabel)
     }
 }

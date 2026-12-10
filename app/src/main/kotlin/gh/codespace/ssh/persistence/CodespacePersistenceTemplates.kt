@@ -295,24 +295,41 @@ if command -v git >/dev/null 2>&1; then
   git config --global credential.helper '!f() { [ -n "${'$'}{GITHUB_TOKEN:-}" ] && { echo "username=x-access-token"; echo "password=${'$'}{GITHUB_TOKEN}"; }; }; f' 2>/dev/null || true
 fi
 
-# 2. Wire interactive shell exit hook & CLI aliases idempotently
+# 2. Wire interactive shell startup & exit hooks (.bashrc, .profile, .zshrc) across container user homes
 HOOK_MARKER="# >>> codespace-persist >>>"
 HOOK_END="# <<< codespace-persist <<<"
 HOOK_BLOCK="${'$'}(cat <<EOF
 ${'$'}HOOK_MARKER
+export CODESPACE_PERSIST_REPO_ROOT="${'$'}REPO_ROOT"
 if [ -f "${'$'}REPO_ROOT/.devcontainer/shell-hook.sh" ]; then
-  source "${'$'}REPO_ROOT/.devcontainer/shell-hook.sh"
+  . "${'$'}REPO_ROOT/.devcontainer/shell-hook.sh"
 fi
 ${'$'}HOOK_END
 EOF
 )"
 
-for rc_file in "${'$'}HOME/.bashrc" "${'$'}HOME/.profile"; do
-  touch "${'$'}rc_file"
-  if ! grep -Fq "${'$'}HOOK_MARKER" "${'$'}rc_file" 2>/dev/null; then
-    printf '\n%s\n' "${'$'}HOOK_BLOCK" >> "${'$'}rc_file"
+wire_rc_for_home() {
+  local th="${'$'}1"
+  [ -d "${'$'}th" ] && [ -w "${'$'}th" ] || return 0
+  for rc_name in .bashrc .profile .zshrc; do
+    local rc_file="${'$'}th/${'$'}rc_name"
+    touch "${'$'}rc_file" 2>/dev/null || continue
+    if ! grep -Fq "${'$'}HOOK_MARKER" "${'$'}rc_file" 2>/dev/null; then
+      printf '\n%s\n' "${'$'}HOOK_BLOCK" >> "${'$'}rc_file" 2>/dev/null || true
+    fi
+  done
+  if [ "${'$'}(id -u)" -eq 0 ] && [ "${'$'}th" != "/root" ]; then
+    local tu="${'$'}(basename "${'$'}th")"
+    id "${'$'}tu" >/dev/null 2>&1 && chown "${'$'}tu:${'$'}tu" "${'$'}th/.bashrc" "${'$'}th/.profile" "${'$'}th/.zshrc" 2>/dev/null || true
   fi
-done
+}
+
+wire_rc_for_home "${'$'}HOME"
+if [ "${'$'}(id -u)" -eq 0 ]; then
+  for uh in /home/codespace /home/vscode /home/node; do
+    [ "${'$'}uh" != "${'$'}HOME" ] && wire_rc_for_home "${'$'}uh"
+  done
+fi
 
 # 3. Restore persisted state detached in background so slow restores/network never block SSH
 nohup bash "${'$'}SCRIPT_DIR/restore.sh" --startup </dev/null >/tmp/persist-boot.log 2>&1 &
@@ -330,11 +347,35 @@ nohup bash "${'$'}SCRIPT_DIR/auto-backup-loop.sh" </dev/null >/tmp/codespace-per
 echo "${'$'}!" > "${'$'}PID_FILE"
 """
 
-    private const val SHELL_HOOK_SH = """# Sourced automatically in Codespace interactive shells
-export CODESPACE_PERSIST_REPO_ROOT="$(cd "$(dirname "${'$'}{BASH_SOURCE[0]}")/.." && pwd)"
+    private const val SHELL_HOOK_SH = """# Sourced automatically in Codespace bash/zsh/login shells
+if [ -z "${'$'}{CODESPACE_PERSIST_REPO_ROOT:-}" ]; then
+  if [ -n "${'$'}{BASH_SOURCE[0]:-}" ]; then
+    export CODESPACE_PERSIST_REPO_ROOT="$(cd "$(dirname "${'$'}{BASH_SOURCE[0]}")/.." && pwd)"
+  elif [ -n "${'$'}{0:-}" ] && [ -f "${'$'}(dirname "${'$'}0")/restore.sh" ]; then
+    export CODESPACE_PERSIST_REPO_ROOT="$(cd "${'$'}(dirname "${'$'}0")/.." && pwd)"
+  fi
+fi
+
+# Ensure CLI tool binary directories are always on PATH
+export PATH="${'$'}HOME/.opencode/bin:${'$'}HOME/.local/bin:${'$'}HOME/.npm-global/bin:${'$'}HOME/node_modules/.bin:${'$'}PATH:/usr/local/bin:/usr/bin:/bin"
+if [ -d "${'$'}HOME/.nvm/versions/node" ]; then
+  for _nvm_bin in "${'$'}HOME/.nvm/versions/node"/*/bin; do
+    [ -d "${'$'}_nvm_bin" ] && export PATH="${'$'}_nvm_bin:${'$'}PATH"
+  done
+fi
+
 KEY_FILE="${'$'}HOME/.config/codespace-persist/key"
 if [ -z "${'$'}{CODESPACE_PERSIST_KEY:-}" ] && [ -r "${'$'}KEY_FILE" ]; then
   export CODESPACE_PERSIST_KEY="${'$'}(tr -d '\r\n' < "${'$'}KEY_FILE")"
+fi
+
+# Auto-trigger idempotent startup restore if this container boot has not yet restored for this user
+if [ -n "${'$'}{CODESPACE_PERSIST_REPO_ROOT:-}" ] && [ -f "${'$'}CODESPACE_PERSIST_REPO_ROOT/.devcontainer/restore.sh" ]; then
+  _CS_BOOT_SIG="$(hostname 2>/dev/null || echo 'cs'):$(stat -c '%Y' /proc/1 2>/dev/null || echo '0')"
+  _CS_STAMP="/tmp/codespace-persist-restored.${'$'}(id -u)"
+  if [ ! -f "${'$'}_CS_STAMP" ] || [ "$(cat "${'$'}_CS_STAMP" 2>/dev/null || true)" != "${'$'}_CS_BOOT_SIG" ]; then
+    nohup bash "${'$'}CODESPACE_PERSIST_REPO_ROOT/.devcontainer/restore.sh" --startup </dev/null >/tmp/persist-boot.log 2>&1 &
+  fi
 fi
 
 persist-backup() {
@@ -348,7 +389,7 @@ persist-restore() {
 case "${'$'}-" in
   *i*)
     _codespace_persist_on_exit() {
-      if [ -f "${'$'}CODESPACE_PERSIST_REPO_ROOT/.devcontainer/backup.sh" ]; then
+      if [ -f "${'$'}{CODESPACE_PERSIST_REPO_ROOT:-}/.devcontainer/backup.sh" ]; then
         bash "${'$'}CODESPACE_PERSIST_REPO_ROOT/.devcontainer/backup.sh" --quiet --reason=shell-exit >/dev/null 2>&1 || true
       fi
     }
@@ -553,8 +594,35 @@ if [ -d "${'$'}HOME/.claude" ]; then
   done
 fi
 
-# 6. GitHub CLI non-secret config
+# 6. GitHub CLI non-secret config & user CLI state/binaries (<45MB per file for safe git sync)
 copy_nonempty_file ".config/gh/config.yml" "${'$'}STAGE_HOME"
+copy_nonempty_file ".npmrc" "${'$'}STAGE_HOME"
+for extra_dir in .local/state/opencode .local/share/claude .local/share/codex .local/share/gemini; do
+  sync_nonempty_dir "${'$'}extra_dir" "${'$'}STAGE_HOME"
+done
+
+for bin_dir in .local/bin .opencode/bin; do
+  if [ -d "${'$'}HOME/${'$'}bin_dir" ]; then
+    mkdir -p "${'$'}STAGE_HOME/${'$'}bin_dir"
+    while IFS= read -r bfile; do
+      [ -f "${'$'}bfile" ] || continue
+      rel="${'$'}{bfile#${'$'}HOME/}"
+      mkdir -p "${'$'}STAGE_HOME/${'$'}(dirname "${'$'}rel")"
+      cp -a "${'$'}bfile" "${'$'}STAGE_HOME/${'$'}rel" 2>/dev/null || true
+    done < <(find "${'$'}HOME/${'$'}bin_dir" -maxdepth 2 -type f -size -45M 2>/dev/null || true)
+  fi
+done
+
+# Record installed CLI tools so rebuilt containers can restore missing CLIs automatically
+export PATH="${'$'}HOME/.opencode/bin:${'$'}HOME/.local/bin:${'$'}HOME/.npm-global/bin:${'$'}HOME/node_modules/.bin:${'$'}PATH:/usr/local/bin:/usr/bin:/bin"
+CLI_MANIFEST_TMP="${'$'}PERSIST_DIR/cli-packages.txt.tmp"
+: > "${'$'}CLI_MANIFEST_TMP"
+for cli in opencode codex claude gemini; do
+  if command -v "${'$'}cli" >/dev/null 2>&1; then
+    printf '%s\n' "${'$'}cli" >> "${'$'}CLI_MANIFEST_TMP"
+  fi
+done
+mv -f "${'$'}CLI_MANIFEST_TMP" "${'$'}PERSIST_DIR/cli-packages.txt"
 
 # Atomically promote staged snapshot into .persist/home/ via rsync
 if command -v rsync >/dev/null 2>&1; then
@@ -636,9 +704,9 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     git config --global credential.helper '!f() { [ -n "${'$'}{GITHUB_TOKEN:-}" ] && { echo "username=x-access-token"; echo "password=${'$'}{GITHUB_TOKEN}"; }; }; f' 2>/dev/null || true
   fi
   git add -f .persist/home .persist/core.tar.gz .persist/manifest.json .persist/.gitignore .persist/README.md 2>/dev/null || true
-  if [ -f ".persist/secrets.enc" ]; then
-    git add -f .persist/secrets.enc 2>/dev/null || true
-  fi
+  for opt_persist in .persist/secrets.enc .persist/cli-packages.txt .persist/workspace; do
+    [ -e "${'$'}opt_persist" ] && git add -f "${'$'}opt_persist" 2>/dev/null || true
+  done
   if ! git diff --cached --quiet; then
     git -c user.name="Codespace Persist" -c user.email="persist@codespace.local" commit -m "chore(persist): sync snapshot (${'$'}REASON)" --no-verify </dev/null >/dev/null 2>&1 || true
     if git remote get-url origin >/dev/null 2>&1; then
@@ -702,17 +770,19 @@ fi
 # Per-container-boot stamp in ephemeral /tmp so container reboots/restarts always re-run restore cleanly
 BOOT_SIG="$(hostname 2>/dev/null || echo 'cs'):$(stat -c '%Y' /proc/1 2>/dev/null || echo '0')"
 STAMP_FILE="/tmp/codespace-persist-restored.${'$'}(id -u)"
+
+LOCK_FILE="/tmp/persist-backup.lock"
+exec 9>"${'$'}LOCK_FILE"
+if ! flock -w 8 9; then
+  log "Another backup/restore sync is active; skipping restore."
+  exit 0
+fi
+
+# Check stamp AFTER acquiring lock so concurrent callers wait for active boot restore to complete
 if [ "${'$'}STARTUP" -eq 1 ] && [ "${'$'}FORCE" -eq 0 ] && [ -f "${'$'}STAMP_FILE" ]; then
   if [ "$(cat "${'$'}STAMP_FILE" 2>/dev/null || true)" = "${'$'}BOOT_SIG" ]; then
     exit 0
   fi
-fi
-
-LOCK_FILE="/tmp/persist-backup.lock"
-exec 9>"${'$'}LOCK_FILE"
-if ! flock -n 9; then
-  log "Another backup/restore sync is active; skipping restore."
-  exit 0
 fi
 
 STAGE="$(mktemp -d /tmp/codespace-persist-restore.XXXXXX)"
@@ -722,9 +792,11 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 # Keep one safety copy of container default shell configs per boot
+IS_FRESH_BOOT=0
 if [ ! -d "/tmp/persist-pre-restore.bak" ]; then
+  IS_FRESH_BOOT=1
   mkdir -p /tmp/persist-pre-restore.bak
-  cp -a "${'$'}HOME/.bashrc" "${'$'}HOME/.profile" /tmp/persist-pre-restore.bak/ 2>/dev/null || true
+  cp -a "${'$'}HOME/.bashrc" "${'$'}HOME/.profile" "${'$'}HOME/.zshrc" /tmp/persist-pre-restore.bak/ 2>/dev/null || true
 fi
 
 SRC_HOME=""
@@ -871,8 +943,9 @@ HOOK_MARKER="# >>> codespace-persist >>>"
 HOOK_END="# <<< codespace-persist <<<"
 HOOK_BLOCK="${'$'}(cat <<EOF
 ${'$'}HOOK_MARKER
+export CODESPACE_PERSIST_REPO_ROOT="${'$'}REPO_ROOT"
 if [ -f "${'$'}REPO_ROOT/.devcontainer/shell-hook.sh" ]; then
-  source "${'$'}REPO_ROOT/.devcontainer/shell-hook.sh"
+  . "${'$'}REPO_ROOT/.devcontainer/shell-hook.sh"
 fi
 ${'$'}HOOK_END
 EOF
@@ -888,6 +961,16 @@ for target_home in "${'$'}{TARGET_HOMES[@]}"; do
         rm -f "${'$'}target_home/.local/share/opencode/opencode.db-wal" "${'$'}target_home/.local/share/opencode/opencode.db-shm" 2>/dev/null || true
       fi
     fi
+    # On fresh container boot, restore backed-up shell dotfiles if target hasn't been persisted yet
+    if [ "${'$'}IS_FRESH_BOOT" -eq 1 ]; then
+      for rc_dot in .bashrc .profile .zshrc .bash_profile .gitconfig .tmux.conf; do
+        if [ -f "${'$'}SRC_HOME/${'$'}rc_dot" ] && [ -s "${'$'}SRC_HOME/${'$'}rc_dot" ]; then
+          if [ ! -f "${'$'}target_home/${'$'}rc_dot" ] || ! grep -Fq "${'$'}HOOK_MARKER" "${'$'}target_home/${'$'}rc_dot" 2>/dev/null; then
+            cp -a "${'$'}SRC_HOME/${'$'}rc_dot" "${'$'}target_home/${'$'}rc_dot" 2>/dev/null || true
+          fi
+        fi
+      done
+    fi
     merge_tree "${'$'}SRC_HOME" "${'$'}target_home"
   fi
 
@@ -897,8 +980,15 @@ for target_home in "${'$'}{TARGET_HOMES[@]}"; do
 
   restore_opencode_backup_to_home "${'$'}target_home"
 
-  # Re-ensure shell hook sourcing even after restoring .bashrc / .profile
-  for rc_file in "${'$'}target_home/.bashrc" "${'$'}target_home/.profile"; do
+  # Ensure restored user binaries are executable
+  for bdir in "${'$'}target_home/.local/bin" "${'$'}target_home/.opencode/bin"; do
+    if [ -d "${'$'}bdir" ]; then
+      chmod +x "${'$'}bdir"/* 2>/dev/null || true
+    fi
+  done
+
+  # Re-ensure shell hook sourcing across .bashrc, .profile, and .zshrc even after restoring dotfiles
+  for rc_file in "${'$'}target_home/.bashrc" "${'$'}target_home/.profile" "${'$'}target_home/.zshrc"; do
     touch "${'$'}rc_file"
     if ! grep -Fq "${'$'}HOOK_MARKER" "${'$'}rc_file" 2>/dev/null; then
       printf '\n%s\n' "${'$'}HOOK_BLOCK" >> "${'$'}rc_file"
@@ -932,15 +1022,47 @@ for target_home in "${'$'}{TARGET_HOMES[@]}"; do
     target_user="${'$'}(basename "${'$'}target_home")"
     if id "${'$'}target_user" >/dev/null 2>&1; then
       chown -R "${'$'}target_user:${'$'}target_user" \
-        "${'$'}target_home/.bashrc" "${'$'}target_home/.profile" "${'$'}target_home/.bash_history" \
+        "${'$'}target_home/.bashrc" "${'$'}target_home/.profile" "${'$'}target_home/.zshrc" "${'$'}target_home/.bash_history" \
         "${'$'}target_home/.ssh" "${'$'}target_home/.config" "${'$'}target_home/.local" \
-        "${'$'}target_home/.codex" "${'$'}target_home/.gemini" "${'$'}target_home/.claude" \
+        "${'$'}target_home/.opencode" "${'$'}target_home/.codex" "${'$'}target_home/.gemini" "${'$'}target_home/.claude" \
         "${'$'}target_home/.agents" "${'$'}target_home/WORK_HISTORY.md" 2>/dev/null || true
     fi
   fi
 done
 
 bash "${'$'}SCRIPT_DIR/setup-ssh.sh" >/dev/null 2>&1 || true
+
+# Reinstall recorded CLI packages detached if missing after container rebuild
+if [ -f "${'$'}PERSIST_DIR/cli-packages.txt" ] && [ -s "${'$'}PERSIST_DIR/cli-packages.txt" ]; then
+  export PATH="${'$'}HOME/.opencode/bin:${'$'}HOME/.local/bin:${'$'}HOME/.npm-global/bin:${'$'}HOME/node_modules/.bin:${'$'}PATH:/usr/local/bin:/usr/bin:/bin"
+  MISSING_CLIS=""
+  while IFS= read -r cli_name || [ -n "${'$'}cli_name" ]; do
+    [ -n "${'$'}cli_name" ] || continue
+    if ! command -v "${'$'}cli_name" >/dev/null 2>&1; then
+      MISSING_CLIS="${'$'}MISSING_CLIS ${'$'}cli_name"
+    fi
+  done < "${'$'}PERSIST_DIR/cli-packages.txt"
+  if [ -n "${'$'}MISSING_CLIS" ]; then
+    nohup bash -c '
+      export PATH="${'$'}HOME/.opencode/bin:${'$'}HOME/.local/bin:${'$'}HOME/.npm-global/bin:${'$'}PATH:/usr/local/bin:/usr/bin:/bin"
+      if command -v npm >/dev/null 2>&1; then
+        _NP=$(npm config get prefix 2>/dev/null || echo /usr/local)
+        if [ ! -w "${'$'}_NP" ]; then
+          mkdir -p "${'$'}HOME/.npm-global/bin" && npm config set prefix "${'$'}HOME/.npm-global" >/dev/null 2>&1 || true
+          export PATH="${'$'}HOME/.npm-global/bin:${'$'}PATH"
+        fi
+      fi
+      for c in '"${'$'}MISSING_CLIS"'; do
+        case "${'$'}c" in
+          opencode) (curl -fsSL https://opencode.ai/install | bash) || npm install -g opencode-ai || true ;;
+          codex) npm install -g @openai/codex || true ;;
+          claude) npm install -g @anthropic-ai/claude-code || true ;;
+          gemini) npm install -g @google/gemini-cli || true ;;
+        esac
+      done
+    ' </dev/null >/tmp/persist-cli-install.log 2>&1 &
+  fi
+fi
 
 printf '%s' "${'$'}BOOT_SIG" > "${'$'}STAMP_FILE" 2>/dev/null || true
 log "Restore complete (persist=${'$'}HAS_PERSIST, opencodeBackup=${'$'}HAS_OPENCODE_BACKUP, secrets=${'$'}SECRETS_RESTORED)"

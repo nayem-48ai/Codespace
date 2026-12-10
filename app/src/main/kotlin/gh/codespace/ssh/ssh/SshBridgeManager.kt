@@ -20,6 +20,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStream
@@ -961,6 +963,102 @@ class SshBridgeManager {
             return total
         } finally {
             exec.disconnect()
+        }
+    }
+
+    suspend fun readTextFile(
+        remotePath: String,
+        maxBytes: Int = 2 * 1024 * 1024
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val activeSession = requireSession()
+            val normalized = normalizePath(remotePath)
+            val baos = ByteArrayOutputStream()
+            try {
+                val sftp = activeSession.openChannel("sftp") as ChannelSftp
+                try {
+                    sftp.connect(10_000)
+                    sftp.get(normalized).use { input ->
+                        val buf = ByteArray(16_384)
+                        var total = 0
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            total += n
+                            if (total > maxBytes) {
+                                error("File exceeds ${maxBytes / (1024 * 1024)} MB editor limit. Use Download instead.")
+                            }
+                            baos.write(buf, 0, n)
+                        }
+                    }
+                } finally {
+                    sftp.disconnect()
+                }
+            } catch (t: Throwable) {
+                if (!isPermissionDenied(t)) throw t
+                baos.reset()
+                downloadPrivilegedToStream(normalized, baos) { transferred ->
+                    if (transferred > maxBytes) {
+                        error("File exceeds ${maxBytes / (1024 * 1024)} MB editor limit. Use Download instead.")
+                    }
+                }
+            }
+            val bytes = baos.toByteArray()
+            val probeLen = minOf(bytes.size, 4096)
+            for (i in 0 until probeLen) {
+                if (bytes[i] == 0.toByte()) {
+                    error("Binary file detected (cannot edit as text)")
+                }
+            }
+            String(bytes, Charsets.UTF_8)
+        }
+    }
+
+    suspend fun writeTextFile(
+        remotePath: String,
+        content: String
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        runCatching {
+            val activeSession = requireSession()
+            val normalized = normalizePath(remotePath)
+            val bytes = content.toByteArray(Charsets.UTF_8)
+            try {
+                val sftp = activeSession.openChannel("sftp") as ChannelSftp
+                try {
+                    sftp.connect(10_000)
+                    ByteArrayInputStream(bytes).use { input ->
+                        sftp.put(input, normalized, ChannelSftp.OVERWRITE)
+                    }
+                } finally {
+                    sftp.disconnect()
+                }
+            } catch (t: Throwable) {
+                if (!isPermissionDenied(t)) throw t
+                val stagingPath = "/tmp/.codespace-edit-${System.nanoTime()}"
+                val sftpStage = activeSession.openChannel("sftp") as ChannelSftp
+                try {
+                    sftpStage.connect(10_000)
+                    ByteArrayInputStream(bytes).use { input ->
+                        sftpStage.put(input, stagingPath, ChannelSftp.OVERWRITE)
+                    }
+                } finally {
+                    sftpStage.disconnect()
+                }
+                val errLines = mutableListOf<String>()
+                val moveCmd = buildPrivilegedShCommand(
+                    "if [ -e \"\$2\" ]; then cat \"\$1\" > \"\$2\" && rm -f \"\$1\"; else mkdir -p \"\$(dirname \"\$2\")\" && mv -f \"\$1\" \"\$2\"; fi",
+                    stagingPath,
+                    normalized
+                )
+                val code = executeCommand(moveCmd) { line, isErr ->
+                    if (isErr) errLines.add(line)
+                }.getOrThrow()
+                if (code != 0) {
+                    executeCommand("rm -f ${shellQuote(stagingPath)}") { _, _ -> }
+                    error(errLines.lastOrNull { it.isNotBlank() } ?: "Privileged save failed (exit $code)")
+                }
+            }
+            bytes.size.toLong()
         }
     }
 

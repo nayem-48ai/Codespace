@@ -22,7 +22,9 @@ import androidx.lifecycle.viewModelScope
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import gh.codespace.ssh.bootstrap.BootstrapManager
+import gh.codespace.ssh.data.CodeEditorState
 import gh.codespace.ssh.data.CodespaceInfo
+import gh.codespace.ssh.data.RemoteFileTypeClassifier
 import gh.codespace.ssh.data.CodespaceMachine
 import gh.codespace.ssh.data.CodespaceState
 import gh.codespace.ssh.data.DevcontainerConfigOption
@@ -129,6 +131,7 @@ data class CodespaceUiState(
     val hasAllFilesAccess: Boolean = false,
     val localDirectoryPath: String = "",
     val localItems: List<LocalDocumentItem> = emptyList(),
+    val codeEditor: CodeEditorState? = null,
     val terminalFontSizeSp: Float = SecureCredentialStore.DEFAULT_TERMINAL_FONT_SIZE_SP,
     val terminalAutoFit: Boolean = true,
     val terminalTextColorArgb: Int = SecureCredentialStore.DEFAULT_TERMINAL_TEXT_COLOR_ARGB,
@@ -1131,8 +1134,20 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
     fun stopCodespace(codespaceName: String) {
         val token = _uiState.value.auth.token
         if (token.isBlank()) return
-        disconnectSession(codespaceName)
+        val active = sessions[codespaceName]
         viewModelScope.launch {
+            if (active != null && active.sshBridge.isConnected) {
+                _uiState.update {
+                    it.copy(statusBanner = "Backing up before stopping ${active.codespace.displayName}...")
+                }
+                withTimeoutOrNull(8_000L) {
+                    val ws = shellQuote(active.remoteWorkspacePath)
+                    active.sshBridge.executeCommand(
+                        "if [ -f $ws/.devcontainer/backup.sh ]; then bash $ws/.devcontainer/backup.sh --quiet --reason=stop; fi"
+                    ) { _, _ -> }
+                }
+            }
+            disconnectSession(codespaceName, skipBackup = true)
             when (val res = GitHubCodespacesClient.stopCodespace(token, codespaceName)) {
                 is ApiResult.Error -> {
                     if (res.isNotFound) handleMissingCodespace(codespaceName)
@@ -1826,16 +1841,16 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         publishSessionTabs()
     }
 
-    fun disconnectSession(codespaceName: String) {
+    fun disconnectSession(codespaceName: String, skipBackup: Boolean = false) {
         val removed = sessions.remove(codespaceName) ?: return
         removed.connectJob?.cancel()
         synchronized(sessionOrder) { sessionOrder.remove(codespaceName) }
         viewModelScope.launch {
-            if (removed.sshBridge.isConnected) {
+            if (!skipBackup && removed.sshBridge.isConnected) {
                 withTimeoutOrNull(7_000L) {
                     val ws = shellQuote(removed.remoteWorkspacePath)
                     removed.sshBridge.executeCommand(
-                        "if [ -x $ws/.devcontainer/backup.sh ]; then bash $ws/.devcontainer/backup.sh --quiet --reason=disconnect; fi"
+                        "if [ -f $ws/.devcontainer/backup.sh ]; then bash $ws/.devcontainer/backup.sh --quiet --reason=disconnect; fi"
                     ) { _, _ -> }
                 }
             }
@@ -2470,6 +2485,162 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                     _uiState.update { it.copy(errorBanner = err.message ?: "Extract failed") }
                 }
         }
+    }
+
+    fun openRemoteCodeEditor(entry: RemoteEntry) {
+        if (entry.isDirectory) return
+        val name = _uiState.value.activeSessionName ?: run {
+            _uiState.update { it.copy(errorBanner = "Connect a Codespace first") }
+            return
+        }
+        val session = sessions[name] ?: return
+        if (!RemoteFileTypeClassifier.isEditableCodeOrTextFile(entry.name, entry.sizeBytes)) {
+            _uiState.update { it.copy(errorBanner = "${entry.name} is a binary/media file; use Open Externally or Download.") }
+            return
+        }
+        _uiState.update {
+            it.copy(
+                codeEditor = CodeEditorState(
+                    remotePath = entry.fullPath,
+                    fileName = entry.name,
+                    isLoading = true
+                )
+            )
+        }
+        viewModelScope.launch {
+            session.sshBridge.readTextFile(entry.fullPath)
+                .onSuccess { loaded ->
+                    _uiState.update { state ->
+                        val current = state.codeEditor
+                        if (current?.remotePath == entry.fullPath) {
+                            state.copy(
+                                codeEditor = current.copy(
+                                    initialContent = loaded,
+                                    content = loaded,
+                                    isLoading = false,
+                                    errorMessage = null
+                                )
+                            )
+                        } else {
+                            state
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { state ->
+                        val current = state.codeEditor
+                        if (current?.remotePath == entry.fullPath) {
+                            state.copy(
+                                codeEditor = current.copy(
+                                    isLoading = false,
+                                    errorMessage = err.message ?: "Unable to read ${entry.name}"
+                                )
+                            )
+                        } else {
+                            state
+                        }
+                    }
+                }
+        }
+    }
+
+    fun openNewRemoteCodeEditor(fileName: String) {
+        val name = _uiState.value.activeSessionName ?: run {
+            _uiState.update { it.copy(errorBanner = "Connect a Codespace first") }
+            return
+        }
+        val session = sessions[name] ?: return
+        val cleaned = fileName.trim()
+        if (cleaned.isEmpty() || cleaned.contains('/')) {
+            _uiState.update { it.copy(errorBanner = "Enter a valid file name without '/'") }
+            return
+        }
+        val dir = session.currentRemotePath
+        val fullPath = if (dir == "/") "/$cleaned" else "$dir/$cleaned"
+        _uiState.update {
+            it.copy(
+                codeEditor = CodeEditorState(
+                    remotePath = fullPath,
+                    fileName = cleaned,
+                    initialContent = "",
+                    content = "",
+                    isNewFile = true,
+                    isLoading = false,
+                    errorMessage = null
+                )
+            )
+        }
+    }
+
+    fun updateCodeEditorContent(newContent: String) {
+        _uiState.update { state ->
+            val current = state.codeEditor ?: return@update state
+            state.copy(codeEditor = current.copy(content = newContent, errorMessage = null))
+        }
+    }
+
+    fun toggleCodeEditorWordWrap() {
+        _uiState.update { state ->
+            val current = state.codeEditor ?: return@update state
+            state.copy(codeEditor = current.copy(wordWrap = !current.wordWrap))
+        }
+    }
+
+    fun saveCodeEditorFile() {
+        val editor = _uiState.value.codeEditor ?: return
+        if (editor.isLoading || editor.isSaving) return
+        val sessionName = _uiState.value.activeSessionName ?: run {
+            _uiState.update {
+                it.copy(codeEditor = editor.copy(errorMessage = "Codespace SSH session is disconnected"))
+            }
+            return
+        }
+        val session = sessions[sessionName] ?: return
+        _uiState.update {
+            it.copy(codeEditor = editor.copy(isSaving = true, errorMessage = null))
+        }
+        viewModelScope.launch {
+            session.sshBridge.writeTextFile(editor.remotePath, editor.content)
+                .onSuccess { writtenBytes ->
+                    _uiState.update { state ->
+                        val latest = state.codeEditor
+                        val updatedEditor = if (latest?.remotePath == editor.remotePath) {
+                            latest.copy(
+                                initialContent = editor.content,
+                                isNewFile = false,
+                                isSaving = false,
+                                errorMessage = null
+                            )
+                        } else {
+                            latest
+                        }
+                        state.copy(
+                            codeEditor = updatedEditor,
+                            statusBanner = "Saved ${editor.fileName} (${writtenBytes} B)"
+                        )
+                    }
+                    loadRemoteDirectoryForSession(session, session.currentRemotePath, fallbackToHome = false)
+                }
+                .onFailure { err ->
+                    _uiState.update { state ->
+                        val latest = state.codeEditor
+                        if (latest?.remotePath == editor.remotePath) {
+                            state.copy(
+                                codeEditor = latest.copy(
+                                    isSaving = false,
+                                    errorMessage = err.message ?: "Failed to save ${editor.fileName}"
+                                )
+                            )
+                        } else {
+                            state
+                        }
+                    }
+                }
+        }
+    }
+
+    fun closeCodeEditor() {
+        _uiState.update { it.copy(codeEditor = null) }
     }
 
     fun setLocalFolderUri(treeUri: Uri): Boolean {

@@ -57,6 +57,7 @@ import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.NoteAdd
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Unarchive
@@ -103,6 +104,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import gh.codespace.ssh.data.LocalDocumentItem
 import gh.codespace.ssh.data.RemoteEntry
+import gh.codespace.ssh.data.RemoteFileTypeClassifier
 import gh.codespace.ssh.data.TransferDirection
 import gh.codespace.ssh.data.TransferRecord
 import gh.codespace.ssh.data.TransferStatus
@@ -137,6 +139,8 @@ fun FileBridgeScreen(
 
     var showNewFolderDialog by remember { mutableStateOf(false) }
     var newFolderName by remember { mutableStateOf("") }
+    var showNewFileDialog by remember { mutableStateOf(false) }
+    var newFileName by remember { mutableStateOf("") }
     var renameTarget by remember { mutableStateOf<RemoteEntry?>(null) }
     var renameInput by remember { mutableStateOf("") }
     var compressTargets by remember { mutableStateOf<List<RemoteEntry>>(emptyList()) }
@@ -313,6 +317,47 @@ fun FileBridgeScreen(
         )
     }
 
+    if (showNewFileDialog) {
+        AlertDialog(
+            onDismissRequest = { showNewFileDialog = false },
+            title = { Text("New Code / Text File") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "In ${uiState.remotePath}",
+                        fontFamily = MonoFontFamily,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = newFileName,
+                        onValueChange = { newFileName = it },
+                        label = { Text("File name (e.g. app.py, index.html, .env)") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("new_remote_file_input")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val target = newFileName.trim()
+                        newFileName = ""
+                        showNewFileDialog = false
+                        viewModel.openNewRemoteCodeEditor(target)
+                    },
+                    enabled = newFileName.isNotBlank() && !newFileName.contains('/'),
+                    modifier = Modifier.testTag("create_new_remote_file_confirm")
+                ) { Text("Create & Edit") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNewFileDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
     renameTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { renameTarget = null },
@@ -424,6 +469,35 @@ fun FileBridgeScreen(
         )
     }
 
+    uiState.codeEditor?.let { editor ->
+        RemoteCodeEditorDialog(
+            editorState = editor,
+            onContentChange = { viewModel.updateCodeEditorContent(it) },
+            onToggleWrap = { viewModel.toggleCodeEditorWordWrap() },
+            onSave = { viewModel.saveCodeEditorFile() },
+            onOpenExternally = if (!editor.isNewFile) {
+                {
+                    val fallbackEntry = uiState.remoteEntries.firstOrNull { it.fullPath == editor.remotePath }
+                        ?: RemoteEntry(
+                            name = editor.fileName,
+                            fullPath = editor.remotePath,
+                            isDirectory = false,
+                            sizeBytes = 0L,
+                            permissions = "-rw-r--r--",
+                            modifiedEpochSec = 0L
+                        )
+                    viewModel.closeCodeEditor()
+                    viewModel.openRemoteFileWithPreview(fallbackEntry) { uri, mime ->
+                        openContentUri(uri, mime)
+                    }
+                }
+            } else {
+                null
+            },
+            onClose = { viewModel.closeCodeEditor() }
+        )
+    }
+
     activeActionEntry?.let { entry ->
         ModalBottomSheet(
             onDismissRequest = { activeActionEntry = null },
@@ -436,6 +510,10 @@ fun FileBridgeScreen(
                 entry = entry,
                 hasLocalFolder = hasWritableLocalTarget,
                 localFolderName = uiState.localFolderName,
+                onEditInCodeEditor = {
+                    activeActionEntry = null
+                    viewModel.openRemoteCodeEditor(entry)
+                },
                 onDownloadToPane = {
                     activeActionEntry = null
                     triggerSmartDownload(listOf(entry))
@@ -596,6 +674,16 @@ fun FileBridgeScreen(
                 }
 
                 IconButton(
+                    onClick = { showNewFileDialog = true },
+                    enabled = isSshConnected,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .testTag("sftp_new_file_button")
+                ) {
+                    Icon(Icons.Filled.NoteAdd, contentDescription = "New remote file", modifier = Modifier.size(19.dp))
+                }
+
+                IconButton(
                     onClick = { showNewFolderDialog = true },
                     enabled = isSshConnected,
                     modifier = Modifier.size(40.dp)
@@ -637,8 +725,12 @@ fun FileBridgeScreen(
                             },
                             onClearSelection = { selectedRemotePaths = emptySet() },
                             onEntryOpen = { entry ->
-                                if (entry.isDirectory) viewModel.loadRemoteDirectory(entry.fullPath)
-                                else activeActionEntry = entry
+                                when {
+                                    entry.isDirectory -> viewModel.loadRemoteDirectory(entry.fullPath)
+                                    RemoteFileTypeClassifier.isEditableCodeOrTextFile(entry.name, entry.sizeBytes) ->
+                                        viewModel.openRemoteCodeEditor(entry)
+                                    else -> activeActionEntry = entry
+                                }
                             },
                             onEntryMenu = { entry -> activeActionEntry = entry },
                             onBatchDownload = { entries -> triggerSmartDownload(entries) },
@@ -696,8 +788,12 @@ fun FileBridgeScreen(
                             },
                             onClearSelection = { selectedRemotePaths = emptySet() },
                             onEntryOpen = { entry ->
-                                if (entry.isDirectory) viewModel.loadRemoteDirectory(entry.fullPath)
-                                else activeActionEntry = entry
+                                when {
+                                    entry.isDirectory -> viewModel.loadRemoteDirectory(entry.fullPath)
+                                    RemoteFileTypeClassifier.isEditableCodeOrTextFile(entry.name, entry.sizeBytes) ->
+                                        viewModel.openRemoteCodeEditor(entry)
+                                    else -> activeActionEntry = entry
+                                }
                             },
                             onEntryMenu = { entry -> activeActionEntry = entry },
                             onBatchDownload = { entries -> triggerSmartDownload(entries) },
@@ -770,8 +866,12 @@ fun FileBridgeScreen(
                             },
                             onClearSelection = { selectedRemotePaths = emptySet() },
                             onEntryOpen = { entry ->
-                                if (entry.isDirectory) viewModel.loadRemoteDirectory(entry.fullPath)
-                                else activeActionEntry = entry
+                                when {
+                                    entry.isDirectory -> viewModel.loadRemoteDirectory(entry.fullPath)
+                                    RemoteFileTypeClassifier.isEditableCodeOrTextFile(entry.name, entry.sizeBytes) ->
+                                        viewModel.openRemoteCodeEditor(entry)
+                                    else -> activeActionEntry = entry
+                                }
                             },
                             onEntryMenu = { entry -> activeActionEntry = entry },
                             onBatchDownload = { entries -> triggerSmartDownload(entries) },
@@ -1518,6 +1618,7 @@ private fun RemoteEntryActionSheet(
     entry: RemoteEntry,
     hasLocalFolder: Boolean,
     localFolderName: String,
+    onEditInCodeEditor: () -> Unit,
     onDownloadToPane: () -> Unit,
     onDownloadSaveAs: () -> Unit,
     onOpen: () -> Unit,
@@ -1532,6 +1633,7 @@ private fun RemoteEntryActionSheet(
             lower.endsWith(".tar") || lower.endsWith(".tar.gz") ||
             lower.endsWith(".tgz") || lower.endsWith(".tar.bz2") || lower.endsWith(".tar.xz")
         )
+    val isEditableText = !entry.isDirectory && RemoteFileTypeClassifier.isEditableCodeOrTextFile(entry.name, entry.sizeBytes)
 
     Column(
         modifier = Modifier
@@ -1558,6 +1660,14 @@ private fun RemoteEntryActionSheet(
         HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
 
         if (!entry.isDirectory) {
+            if (isEditableText) {
+                ActionSheetRow(
+                    icon = Icons.Filled.Code,
+                    label = "Edit in Code Editor",
+                    tint = EmeraldMint,
+                    onClick = onEditInCodeEditor
+                )
+            }
             if (hasLocalFolder) {
                 ActionSheetRow(
                     icon = Icons.Filled.Download,
@@ -1574,7 +1684,7 @@ private fun RemoteEntryActionSheet(
             )
             ActionSheetRow(
                 icon = Icons.AutoMirrored.Filled.OpenInNew,
-                label = "Open / Preview",
+                label = if (isEditableText) "Open Externally" else "Open / Preview",
                 tint = MaterialTheme.colorScheme.primary,
                 onClick = onOpen
             )

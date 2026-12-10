@@ -5,7 +5,7 @@ object TerminalCommandHelper {
     fun shellQuote(arg: String): String = "'" + arg.replace("'", "'\"'\"'") + "'"
 
     const val PATH_EXPANSION: String =
-        "export PATH=\"\$HOME/.opencode/bin:\$HOME/.local/bin:\$HOME/.npm-global/bin:\$HOME/node_modules/.bin:/usr/local/bin:/usr/bin:/bin:\$PATH\"; " +
+        "export PATH=\"\$HOME/.opencode/bin:\$HOME/.local/bin:\$HOME/.npm-global/bin:\$HOME/node_modules/.bin:\$PATH:/usr/local/bin:/usr/bin:/bin\"; " +
             "for _d in \"\$HOME/.nvm/versions/node\"/*/bin; do [ -d \"\$_d\" ] && PATH=\"\$_d:\$PATH\"; done; export PATH"
 
     private val PRIVILEGED_PREFIX_SNIPPET: String =
@@ -18,8 +18,15 @@ object TerminalCommandHelper {
         "$PRIVILEGED_PREFIX_SNIPPET; " +
             "if ! command -v curl >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1 || ! command -v bash >/dev/null 2>&1; then " +
             "echo '[setup] Checking system packages (nodejs, npm, curl, bash)...'; " +
-            "if command -v apk >/dev/null 2>&1; then \$_SUDO apk add --no-cache nodejs npm curl bash || true; " +
-            "elif command -v apt-get >/dev/null 2>&1; then (\$_SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -qq && \$_SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates bash nodejs npm) || true; fi; " +
+            "if command -v apk >/dev/null 2>&1; then \$_SUDO apk add --no-cache nodejs npm curl bash ca-certificates libstdc++ libgcc || true; " +
+            "elif command -v apt-get >/dev/null 2>&1; then (\$_SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -qq && \$_SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates bash nodejs npm) || true; " +
+            "elif command -v dnf >/dev/null 2>&1; then \$_SUDO dnf install -y -q curl nodejs npm bash || true; fi; " +
+            "fi; " +
+            "if ! command -v npm >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then " +
+            "echo '[setup] Installing user-space Node via nvm...'; " +
+            "curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash >/dev/null 2>&1 || true; " +
+            "[ -s \"\$HOME/.nvm/nvm.sh\" ] && . \"\$HOME/.nvm/nvm.sh\" && nvm install --lts >/dev/null 2>&1 || true; " +
+            "for _d in \"\$HOME/.nvm/versions/node\"/*/bin; do [ -d \"\$_d\" ] && export PATH=\"\$_d:\$PATH\"; done; " +
             "fi; " +
             "if command -v npm >/dev/null 2>&1; then " +
             "_NP=\$(npm config get prefix 2>/dev/null || echo /usr/local); " +
@@ -33,8 +40,14 @@ object TerminalCommandHelper {
         return buildString {
             append("_WS=$wsQ; ")
             append("if [ ! -d \"\$_WS\" ] && [ -d /workspaces ]; then _WS=\$(find /workspaces -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -n1); fi; ")
+            append("if [ -n \"\$_WS\" ] && [ -f \"\$_WS/.devcontainer/restore.sh\" ]; then ")
+            append("_BS=\"\$(hostname 2>/dev/null || echo cs):\$(stat -c '%Y' /proc/1 2>/dev/null || echo 0)\"; ")
+            append("_SF=\"/tmp/codespace-persist-restored.\$(id -u)\"; ")
+            append("if [ ! -f \"\$_SF\" ] || [ \"\$(cat \"\$_SF\" 2>/dev/null || true)\" != \"\$_BS\" ]; then ")
+            append("timeout 12 bash \"\$_WS/.devcontainer/restore.sh\" --startup >/dev/null 2>&1 || true; ")
+            append("fi; fi; ")
             append("if [ -n \"\$_WS\" ] && [ -d \"\$_WS/.persist/home\" ]; then ")
-            append("(cd \"\$_WS/.persist/home\" && find . -mindepth 1 -maxdepth 4 -type f 2>/dev/null | while IFS= read -r _rel; do ")
+            append("(cd \"\$_WS/.persist/home\" && find . -mindepth 1 -maxdepth 8 -type f 2>/dev/null | while IFS= read -r _rel; do ")
             append("_rel=\${_rel#./}; _dst=\"\$HOME/\$_rel\"; ")
             append("mkdir -p \"\$(dirname \"\$_dst\")\" && [ ! -e \"\$_dst\" ] && cp -af \"\$_WS/.persist/home/\$_rel\" \"\$_dst\" 2>/dev/null || true; ")
             append("done); fi; ")
@@ -72,16 +85,20 @@ object TerminalCommandHelper {
             "opencode" -> buildString {
                 append(PATH_EXPANSION).append("; ")
                 append(restorePrefix).append("; ")
-                append("if ! command -v opencode >/dev/null 2>&1; then ")
-                append("echo '[opencode] Not found in PATH; installing...'; ")
+                append("if ! command -v opencode >/dev/null 2>&1 || ! opencode --version >/dev/null 2>&1; then ")
+                append("echo '[opencode] Not found or unusable in PATH; installing...'; ")
                 append(ENSURE_NODE_AND_CURL_SNIPPET).append("; ")
-                append("(curl -fsSL https://opencode.ai/install | bash) || npm install -g opencode-ai; ")
+                append("(curl -fsSL https://opencode.ai/install | bash) || true; ")
                 append(PATH_EXPANSION).append("; hash -r 2>/dev/null || true; ")
+                append("if ! command -v opencode >/dev/null 2>&1 || ! opencode --version >/dev/null 2>&1; then ")
+                append("npm install -g opencode-ai; hash -r 2>/dev/null || true; ")
+                append("fi; ")
                 append("fi; ")
                 append("if command -v opencode >/dev/null 2>&1; then opencode; else echo 'opencode install failed — check network or npm output'; fi")
             }
             "codex" -> buildString {
                 append(PATH_EXPANSION).append("; ")
+                append(restorePrefix).append("; ")
                 append("if ! command -v codex >/dev/null 2>&1; then ")
                 append("echo '[codex] Not found in PATH; installing @openai/codex...'; ")
                 append(ENSURE_NODE_AND_CURL_SNIPPET).append("; ")
@@ -91,6 +108,7 @@ object TerminalCommandHelper {
             }
             "claude" -> buildString {
                 append(PATH_EXPANSION).append("; ")
+                append(restorePrefix).append("; ")
                 append("if ! command -v claude >/dev/null 2>&1; then ")
                 append("echo '[claude] Not found in PATH; installing @anthropic-ai/claude-code...'; ")
                 append(ENSURE_NODE_AND_CURL_SNIPPET).append("; ")
@@ -100,6 +118,7 @@ object TerminalCommandHelper {
             }
             "gemini" -> buildString {
                 append(PATH_EXPANSION).append("; ")
+                append(restorePrefix).append("; ")
                 append("if ! command -v gemini >/dev/null 2>&1; then ")
                 append("echo '[gemini] Not found in PATH; installing @google/gemini-cli...'; ")
                 append(ENSURE_NODE_AND_CURL_SNIPPET).append("; ")
@@ -112,7 +131,11 @@ object TerminalCommandHelper {
                 append(ENSURE_NODE_AND_CURL_SNIPPET).append("; ")
                 append(restorePrefix).append("; ")
                 append("echo '[agents] Installing/updating OpenCode, Codex, Claude, Gemini...'; ")
-                append("if ! command -v opencode >/dev/null 2>&1; then (curl -fsSL https://opencode.ai/install | bash) || npm install -g opencode-ai; fi; ")
+                append("if ! command -v opencode >/dev/null 2>&1 || ! opencode --version >/dev/null 2>&1; then ")
+                append("(curl -fsSL https://opencode.ai/install | bash) || true; ")
+                append(PATH_EXPANSION).append("; hash -r 2>/dev/null || true; ")
+                append("if ! command -v opencode >/dev/null 2>&1 || ! opencode --version >/dev/null 2>&1; then npm install -g opencode-ai; fi; ")
+                append("fi; ")
                 append("npm install -g @openai/codex @anthropic-ai/claude-code @google/gemini-cli; ")
                 append(PATH_EXPANSION).append("; hash -r 2>/dev/null || true; ")
                 append("for _c in opencode codex claude gemini; do command -v \"\$_c\" >/dev/null 2>&1 && echo \"[ok] \$_c -> \$(command -v \$_c)\" || echo \"[missing] \$_c\"; done")
