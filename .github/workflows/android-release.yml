@@ -93,6 +93,42 @@ jobs:
             echo "No release APK found to attach."
             exit 1
           fi
+          RELEASE_NOTES_FILE=$(mktemp)
+          cat > "$RELEASE_NOTES_FILE" <<'EOF'
+          # Codespace for Android (__RELEASE_TAG__)
+
+          A native, **100% open-source** Android client for managing GitHub Codespaces over SSH & SFTP—with an interactive PTY terminal, dual-pane file manager, built-in code editor, and automated `.persist` backup & restore.
+
+          ---
+
+          ## Privacy, Security & Open-Source Guarantee
+
+          - **Open Source & Verifiable**: Built transparently directly from the public source code in this repository—inspect every line of code before installing.
+          - **Zero Data Goes to Admins or Third Parties**: There are **no admin servers, no analytics, and no telemetry**. The app communicates directly only with official GitHub APIs and your own Codespace container.
+          - **Local Encrypted Storage**: Your GitHub token, Ed25519 SSH keypair, and optional `.persist` passphrase are stored strictly on your device using Android Keystore (`EncryptedSharedPreferences`), and synced workspace secrets are encrypted with **AES-256** and **libsodium sealed boxes**.
+
+          ---
+
+          ## How to Connect to GitHub
+
+          ### Option 1: Sign in with GitHub (Device Flow — Recommended)
+          1. Install and open **Codespace**, then tap **Sign in with GitHub**.
+          2. Tap **Copy Code & Open GitHub** to open GitHub's verification page in your browser.
+          3. Paste the 8-character code and approve the authorization request.
+          4. Return to the app—your account connects automatically and manages your SSH key & Codespace tunnels for you.
+
+          ### Option 2: Personal Access Token (PAT)
+          1. On the sign-in screen, tap **Or use Personal Access Token**.
+          2. On GitHub, go to **Settings → Developer settings → Personal access tokens → Tokens (classic)** and generate a token with these scopes:
+             - `codespace`
+             - `repo`
+             - `write:public_key` (or `admin:public_key`)
+          3. Paste the token into the app and tap **Verify & Sign In**.
+
+          > **Tip:** Tap the top-left **`i`** button (**Account & Runtime**) anytime to set a `CODESPACE_PERSIST_KEY` passphrase for encrypted `.persist/secrets.enc` backups across Codespace rebuilds.
+          EOF
+          sed -i "s/__RELEASE_TAG__/${RELEASE_TAG}/g" "$RELEASE_NOTES_FILE"
+
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git tag -f "$RELEASE_TAG" "${GITHUB_SHA}"
@@ -100,11 +136,12 @@ jobs:
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "${APK_FILES[@]}" --clobber
             gh release edit "$RELEASE_TAG" \
-              --title "$RELEASE_TAG" \
-              --notes "Automated Codespace Android release $RELEASE_TAG"
+              --title "Codespace for Android ${RELEASE_TAG}" \
+              --notes-file "$RELEASE_NOTES_FILE"
           else
             gh release create "$RELEASE_TAG" "${APK_FILES[@]}" \
               --target "${GITHUB_SHA}" \
-              --title "$RELEASE_TAG" \
-              --notes "Automated Codespace Android release $RELEASE_TAG"
+              --title "Codespace for Android ${RELEASE_TAG}" \
+              --notes-file "$RELEASE_NOTES_FILE"
           fi
+          rm -f "$RELEASE_NOTES_FILE"
