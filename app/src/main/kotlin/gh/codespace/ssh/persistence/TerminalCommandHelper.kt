@@ -20,6 +20,9 @@ object TerminalCommandHelper {
             append("if [ ! -f \"\$_SF\" ] || [ \"\$(cat \"\$_SF\" 2>/dev/null || true)\" != \"\$_BS\" ]; then ")
             append("timeout 15 bash \"\$_WS/.devcontainer/restore.sh\" --startup >/dev/null 2>&1 || true; ")
             append("fi; fi; ")
+            append("if [ -n \"\$_WS\" ] && [ -f \"\$_WS/.persist/home.tar.gz\" ] && [ ! -f \"/tmp/codespace-persist-restored.\$(id -u)\" ]; then ")
+            append("(tar -xzf \"\$_WS/.persist/home.tar.gz\" -C /tmp 2>/dev/null && [ -d /tmp/home ] && cp -an /tmp/home/. \"\$HOME/\" 2>/dev/null && rm -rf /tmp/home) || true; ")
+            append("fi; ")
             append("if [ -n \"\$_WS\" ] && [ -d \"\$_WS/.persist/home\" ]; then ")
             append("(cd \"\$_WS/.persist/home\" && find . -mindepth 1 -maxdepth 8 -type f 2>/dev/null | while IFS= read -r _rel; do ")
             append("_rel=\${_rel#./}; _dst=\"\$HOME/\$_rel\"; ")
@@ -71,10 +74,10 @@ object TerminalCommandHelper {
 
     fun buildAgentLaunchCommand(agent: String, workspacePath: String = ""): String {
         return when (agent.lowercase()) {
-            "opencode" -> "[ -d \"\$HOME/.opencode/bin\" ] && PATH=\"\$HOME/.opencode/bin:\$PATH\"; opencode"
-            "codex" -> "[ -d \"\$HOME/.npm-global/bin\" ] && PATH=\"\$HOME/.npm-global/bin:\$PATH\"; codex"
-            "claude" -> "[ -d \"\$HOME/.npm-global/bin\" ] && PATH=\"\$HOME/.npm-global/bin:\$PATH\"; claude"
-            "gemini" -> "[ -d \"\$HOME/.npm-global/bin\" ] && PATH=\"\$HOME/.npm-global/bin:\$PATH\"; gemini"
+            "opencode" -> "export PATH=\"\$HOME/.opencode/bin:\$HOME/.local/bin:\$HOME/.npm-global/bin:\$HOME/.bun/bin:\$PATH\"; opencode"
+            "codex" -> "export PATH=\"\$HOME/.npm-global/bin:\$HOME/.local/bin:\$HOME/.bun/bin:\$PATH\"; codex"
+            "claude" -> "export PATH=\"\$HOME/.npm-global/bin:\$HOME/.local/bin:\$HOME/.bun/bin:\$PATH\"; claude"
+            "gemini" -> "export PATH=\"\$HOME/.npm-global/bin:\$HOME/.local/bin:\$HOME/.bun/bin:\$PATH\"; gemini"
             "install_all" -> buildAgentsInstallCommand(CLI_AGENTS.map { it.id })
             else -> agent
         }

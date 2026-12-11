@@ -581,7 +581,13 @@ object GitHubCodespacesClient {
                 }
                 val legacyDockerfileSha = computeGitBlobSha1(CodespacePersistenceTemplates.LEGACY_V4_DOCKERFILE)
                 val legacyPathsToRemove = buildList {
-                    for (legacyPath in listOf(".persist/sync.sh", ".persist/auto-backup.sh", ".persist/sync.log")) {
+                    for (legacyPath in listOf(
+                        ".persist/sync.sh",
+                        ".persist/auto-backup.sh",
+                        ".persist/sync.log",
+                        ".devcontainer/setup-ssh.sh",
+                        ".devcontainer/post-start.sh"
+                    )) {
                         if (existingEntries.containsKey(legacyPath)) add(legacyPath)
                     }
                     val existingDockerfile = existingEntries[".devcontainer/Dockerfile"]

@@ -1988,7 +1988,7 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
             append("umask 077 && mkdir -p ~/.config/codespace-persist && ")
             append("printf '%s' '$passkeyB64' | base64 -d > ~/.config/codespace-persist/key && ")
             append("chmod 600 ~/.config/codespace-persist/key && ")
-            append("if [ -f $ws/.devcontainer/post-start.sh ]; then bash $ws/.devcontainer/post-start.sh >/tmp/codespace-post-start.log 2>&1 || true; fi; ")
+            append("if [ -f $ws/.devcontainer/boot.sh ]; then bash $ws/.devcontainer/boot.sh >/tmp/codespace-boot.log 2>&1 || true; fi; ")
             append(fallbackRestore)
         }
         withTimeoutOrNull(14_000L) {
@@ -2061,9 +2061,9 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         val ws = session.remoteWorkspacePath
-        // Retire conflicting legacy .persist scripts before writing unified .devcontainer scripts
+        // Retire conflicting legacy scripts before writing unified .devcontainer scripts
         session.sshBridge.executeCommand(
-            "rm -f ${shellQuote("$ws/.persist/sync.sh")} ${shellQuote("$ws/.persist/auto-backup.sh")} ${shellQuote("$ws/.persist/sync.log")} 2>/dev/null || true"
+            "rm -f ${shellQuote("$ws/.persist/sync.sh")} ${shellQuote("$ws/.persist/auto-backup.sh")} ${shellQuote("$ws/.persist/sync.log")} ${shellQuote("$ws/.devcontainer/setup-ssh.sh")} ${shellQuote("$ws/.devcontainer/post-start.sh")} 2>/dev/null || true"
         ) { _, _ -> }
         val existingRes = mutableListOf<String>()
         session.sshBridge.executeCommand(

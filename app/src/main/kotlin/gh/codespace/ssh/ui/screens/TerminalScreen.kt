@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.only
@@ -56,7 +57,6 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -82,6 +82,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -1318,58 +1322,33 @@ private fun TerminalDrawerContent(
         }
 
         Text("Run CLI Agents in Codespace", style = MaterialTheme.typography.labelLarge)
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            TerminalCommandHelper.CLI_AGENTS.forEach { agent ->
+                val itemWeight = if (agent.id == "opencode") 1.22f else 0.93f
                 OutlinedButton(
                     onClick = {
                         onSendCommand(
-                            TerminalCommandHelper.buildAgentLaunchCommand("opencode", uiState.remoteWorkspacePath)
+                            TerminalCommandHelper.buildAgentLaunchCommand(agent.id, uiState.remoteWorkspacePath)
                         )
                     },
                     enabled = isPtyRunning,
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
                     modifier = Modifier
-                        .weight(1f)
+                        .weight(itemWeight)
                         .minimumInteractiveComponentSize()
-                        .testTag("drawer_agent_opencode")
-                ) { Text("OpenCode", maxLines = 1, softWrap = false) }
-                OutlinedButton(
-                    onClick = {
-                        onSendCommand(
-                            TerminalCommandHelper.buildAgentLaunchCommand("codex", uiState.remoteWorkspacePath)
-                        )
-                    },
-                    enabled = isPtyRunning,
-                    modifier = Modifier
-                        .weight(1f)
-                        .minimumInteractiveComponentSize()
-                        .testTag("drawer_agent_codex")
-                ) { Text("Codex", maxLines = 1, softWrap = false) }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                    onClick = {
-                        onSendCommand(
-                            TerminalCommandHelper.buildAgentLaunchCommand("claude", uiState.remoteWorkspacePath)
-                        )
-                    },
-                    enabled = isPtyRunning,
-                    modifier = Modifier
-                        .weight(1f)
-                        .minimumInteractiveComponentSize()
-                        .testTag("drawer_agent_claude")
-                ) { Text("Claude", maxLines = 1, softWrap = false) }
-                OutlinedButton(
-                    onClick = {
-                        onSendCommand(
-                            TerminalCommandHelper.buildAgentLaunchCommand("gemini", uiState.remoteWorkspacePath)
-                        )
-                    },
-                    enabled = isPtyRunning,
-                    modifier = Modifier
-                        .weight(1f)
-                        .minimumInteractiveComponentSize()
-                        .testTag("drawer_agent_gemini")
-                ) { Text("Gemini", maxLines = 1, softWrap = false) }
+                        .testTag("drawer_agent_${agent.id}")
+                ) {
+                    Text(
+                        text = agent.displayName,
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
 
@@ -1380,7 +1359,7 @@ private fun TerminalDrawerContent(
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
-                modifier = Modifier.padding(12.dp),
+                modifier = Modifier.padding(10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 val allSelected = selectedInstallAgents.size == allAgentIds.size
@@ -1406,39 +1385,76 @@ private fun TerminalDrawerContent(
                     }
                 }
 
-                @OptIn(ExperimentalLayoutApi::class)
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.fillMaxWidth()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     TerminalCommandHelper.CLI_AGENTS.forEach { agent ->
                         val checked = agent.id in selectedInstallAgents
-                        FilterChip(
-                            selected = checked,
-                            onClick = {
-                                selectedInstallAgents = if (checked) {
-                                    selectedInstallAgents - agent.id
-                                } else {
-                                    selectedInstallAgents + agent.id
-                                }
+                        val chipWeight = if (agent.id == "opencode") 1.24f else 0.92f
+                        Surface(
+                            color = if (checked) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surface
                             },
-                            label = { Text(agent.displayName, maxLines = 1, softWrap = false) },
-                            leadingIcon = if (checked) {
-                                {
+                            contentColor = if (checked) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(
+                                width = 1.dp,
+                                color = if (checked) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.outline
+                                }
+                            ),
+                            modifier = Modifier
+                                .weight(chipWeight)
+                                .heightIn(min = 38.dp)
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(8.dp))
+                                .semantics {
+                                    selected = checked
+                                    role = Role.Checkbox
+                                }
+                                .clickable {
+                                    selectedInstallAgents = if (checked) {
+                                        selectedInstallAgents - agent.id
+                                    } else {
+                                        selectedInstallAgents + agent.id
+                                    }
+                                }
+                                .testTag("drawer_install_chip_${agent.id}")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 4.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (checked) {
                                     Icon(
                                         imageVector = Icons.Filled.Check,
                                         contentDescription = "${agent.displayName} selected",
-                                        modifier = Modifier.size(16.dp)
+                                        modifier = Modifier.size(12.dp)
                                     )
+                                    Spacer(Modifier.width(2.dp))
                                 }
-                            } else {
-                                null
-                            },
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("drawer_install_chip_${agent.id}")
-                        )
+                                Text(
+                                    text = agent.displayName,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (checked) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
                     }
                 }
 
