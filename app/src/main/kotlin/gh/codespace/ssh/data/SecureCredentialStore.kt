@@ -97,18 +97,38 @@ class SecureCredentialStore(context: Context) {
         prefs.edit().putString(KEY_SSH_KEY_PASSPHRASE, passphrase).apply()
     }
 
-    fun getTerminalFontSizeSp(): Float =
-        prefs.getFloat(KEY_TERMINAL_FONT_SIZE_SP, DEFAULT_TERMINAL_FONT_SIZE_SP).coerceIn(6.5f, 18.0f)
-
-    fun saveTerminalFontSizeSp(sizeSp: Float) {
-        prefs.edit().putFloat(KEY_TERMINAL_FONT_SIZE_SP, sizeSp.coerceIn(6.5f, 18.0f)).apply()
+    fun getTerminalFontSizeSp(): Float {
+        migrateLegacyAutoFitDefaultIfNeeded()
+        return prefs.getFloat(KEY_TERMINAL_FONT_SIZE_SP, DEFAULT_TERMINAL_FONT_SIZE_SP).coerceIn(6.5f, 18.0f)
     }
 
-    fun getTerminalAutoFit(): Boolean =
-        prefs.getBoolean(KEY_TERMINAL_AUTO_FIT, true)
+    fun saveTerminalFontSizeSp(sizeSp: Float) {
+        prefs.edit()
+            .putBoolean(KEY_FONT_DEFAULT_V2_MIGRATED, true)
+            .putFloat(KEY_TERMINAL_FONT_SIZE_SP, sizeSp.coerceIn(6.5f, 18.0f))
+            .apply()
+    }
+
+    fun getTerminalAutoFit(): Boolean {
+        migrateLegacyAutoFitDefaultIfNeeded()
+        return prefs.getBoolean(KEY_TERMINAL_AUTO_FIT, false)
+    }
 
     fun saveTerminalAutoFit(autoFit: Boolean) {
-        prefs.edit().putBoolean(KEY_TERMINAL_AUTO_FIT, autoFit).apply()
+        prefs.edit()
+            .putBoolean(KEY_FONT_DEFAULT_V2_MIGRATED, true)
+            .putBoolean(KEY_TERMINAL_AUTO_FIT, autoFit)
+            .apply()
+    }
+
+    private fun migrateLegacyAutoFitDefaultIfNeeded() {
+        if (prefs.getBoolean(KEY_FONT_DEFAULT_V2_MIGRATED, false)) return
+        val editor = prefs.edit().putBoolean(KEY_FONT_DEFAULT_V2_MIGRATED, true)
+        if (prefs.getBoolean(KEY_TERMINAL_AUTO_FIT, false)) {
+            editor.putBoolean(KEY_TERMINAL_AUTO_FIT, false)
+            editor.putFloat(KEY_TERMINAL_FONT_SIZE_SP, DEFAULT_TERMINAL_FONT_SIZE_SP)
+        }
+        editor.apply()
     }
 
     fun getTerminalTextColorArgb(): Int =
@@ -119,7 +139,7 @@ class SecureCredentialStore(context: Context) {
     }
 
     companion object {
-        const val DEFAULT_TERMINAL_FONT_SIZE_SP = 9.0f
+        const val DEFAULT_TERMINAL_FONT_SIZE_SP = 10.0f
         const val DEFAULT_TERMINAL_TEXT_COLOR_ARGB = 0xFFE6EDF3.toInt()
 
         private const val KEY_GITHUB_TOKEN = "github_oauth_token"
@@ -132,6 +152,7 @@ class SecureCredentialStore(context: Context) {
         private const val KEY_SSH_KEY_PASSPHRASE = "ssh_private_key_passphrase"
         private const val KEY_TERMINAL_FONT_SIZE_SP = "terminal_font_size_sp"
         private const val KEY_TERMINAL_AUTO_FIT = "terminal_auto_fit"
+        private const val KEY_FONT_DEFAULT_V2_MIGRATED = "terminal_font_default_10sp_migrated"
         private const val KEY_TERMINAL_TEXT_COLOR_ARGB = "terminal_text_color_argb"
     }
 }

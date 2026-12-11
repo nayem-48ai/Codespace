@@ -300,10 +300,6 @@ fun TerminalScreen(
                         viewModel.retryConnectActive(activeSession?.codespaceName)
                     }
                     showDrawer = false
-                },
-                onSwitchCodespaces = {
-                    showDrawer = false
-                    onOpenCodespaces()
                 }
             )
         }
@@ -1063,8 +1059,7 @@ private fun TerminalDrawerContent(
     onSendCommand: (String) -> Unit,
     onCopyBuffer: () -> Unit,
     onClear: () -> Unit,
-    onRestartShell: () -> Unit,
-    onSwitchCodespaces: () -> Unit
+    onRestartShell: () -> Unit
 ) {
     val activeSession = uiState.activeSession
     val activeCs = uiState.codespaces.firstOrNull { it.name == uiState.activeSessionName }
@@ -1074,7 +1069,7 @@ private fun TerminalDrawerContent(
         mutableStateOf(String.format("#%06X", selectedColorArgb and 0xFFFFFF))
     }
     val allAgentIds = remember { TerminalCommandHelper.CLI_AGENTS.map { it.id } }
-    var selectedInstallAgents by remember { mutableStateOf(allAgentIds.toSet()) }
+    var selectedInstallAgents by remember { mutableStateOf(emptySet<String>()) }
 
     Column(
         modifier = Modifier
@@ -1251,42 +1246,67 @@ private fun TerminalDrawerContent(
                         color = MaterialTheme.colorScheme.primary
                     )
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     FilledTonalButton(
                         onClick = onBackupNow,
                         enabled = isConnected && !uiState.isPersistSyncing,
-                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp),
                         modifier = Modifier
-                            .weight(1f)
+                            .weight(1.1f)
+                            .minimumInteractiveComponentSize()
                             .testTag("drawer_persist_backup_button")
                     ) {
-                        Icon(Icons.Filled.Backup, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Backup Now", maxLines = 1)
+                        Icon(Icons.Filled.Backup, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = "Backup Now",
+                            fontSize = 11.5.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                     OutlinedButton(
                         onClick = onRestoreNow,
                         enabled = isConnected && !uiState.isPersistSyncing,
-                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp),
                         modifier = Modifier
-                            .weight(1f)
+                            .weight(0.9f)
+                            .minimumInteractiveComponentSize()
                             .testTag("drawer_persist_restore_button")
                     ) {
-                        Icon(Icons.Filled.Restore, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Restore", maxLines = 1)
+                        Icon(Icons.Filled.Restore, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = "Restore",
+                            fontSize = 11.5.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
-                }
-                OutlinedButton(
-                    onClick = onInjectPersistence,
-                    enabled = activeSession != null && !uiState.isPersistSyncing,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("drawer_persist_inject_button")
-                ) {
-                    Icon(Icons.Filled.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Install / Sync .devcontainer Scripts")
+                    OutlinedButton(
+                        onClick = onInjectPersistence,
+                        enabled = activeSession != null && !uiState.isPersistSyncing,
+                        contentPadding = PaddingValues(horizontal = 6.dp),
+                        modifier = Modifier
+                            .weight(1.15f)
+                            .minimumInteractiveComponentSize()
+                            .testTag("drawer_persist_inject_button")
+                    ) {
+                        Icon(Icons.Filled.Sync, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = "Install / Sync",
+                            fontSize = 11.5.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }
@@ -1486,37 +1506,61 @@ private fun TerminalDrawerContent(
             }
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = onCopyBuffer, modifier = Modifier.weight(1f)) {
-                Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Copy Output")
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            OutlinedButton(
+                onClick = onCopyBuffer,
+                contentPadding = PaddingValues(horizontal = 6.dp),
+                modifier = Modifier
+                    .weight(1.05f)
+                    .minimumInteractiveComponentSize()
+                    .testTag("drawer_copy_output_button")
+            ) {
+                Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    text = "Copy Output",
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
-            OutlinedButton(onClick = onClear, enabled = isPtyRunning, modifier = Modifier.weight(1f)) {
-                Text("Clear (Ctrl+L)")
+            OutlinedButton(
+                onClick = onClear,
+                enabled = isPtyRunning,
+                contentPadding = PaddingValues(horizontal = 6.dp),
+                modifier = Modifier
+                    .weight(0.75f)
+                    .minimumInteractiveComponentSize()
+                    .testTag("drawer_clear_button")
+            ) {
+                Text(
+                    text = "Clear",
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
-        }
-
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = onRestartShell,
                 enabled = activeSession != null && !isConnecting,
+                contentPadding = PaddingValues(horizontal = 6.dp),
                 modifier = Modifier
-                    .weight(1f)
+                    .weight(1.1f)
+                    .minimumInteractiveComponentSize()
                     .testTag("drawer_restart_shell_button")
             ) {
                 Text(
-                    if (activeSession?.isConnected == false) "Reconnect Shell"
-                    else "Restart Shell"
+                    text = if (activeSession?.isConnected == false) "Reconnect" else "Restart Shell",
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
                 )
-            }
-            FilledTonalButton(
-                onClick = onSwitchCodespaces,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("drawer_switch_codespace_button")
-            ) {
-                Text("Switch Codespace")
             }
         }
         Spacer(Modifier.height(12.dp))

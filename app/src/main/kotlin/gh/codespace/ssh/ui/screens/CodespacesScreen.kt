@@ -1,5 +1,8 @@
 package gh.codespace.ssh.ui.screens
 
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -25,6 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -37,6 +41,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.NetworkCheck
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
@@ -84,6 +89,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
@@ -686,13 +692,13 @@ private fun CodespaceCard(
                 FilledTonalButton(
                     onClick = onOpenFiles,
                     enabled = sessionTab?.isConnecting != true,
-                    contentPadding = PaddingValues(horizontal = 10.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp),
                     modifier = Modifier
                         .weight(1f)
                         .minimumInteractiveComponentSize()
                 ) {
                     Icon(Icons.Filled.FolderOpen, contentDescription = "SFTP files", modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(5.dp))
+                    Spacer(Modifier.width(4.dp))
                     Text("Files", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                 }
 
@@ -700,14 +706,14 @@ private fun CodespaceCard(
                     OutlinedButton(
                         onClick = onInjectPersist,
                         enabled = !isPersistBusy,
-                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp),
                         modifier = Modifier
                             .weight(1.25f)
                             .minimumInteractiveComponentSize()
                             .testTag("inject_persist_cs_${cs.name}")
                     ) {
                         Icon(Icons.Filled.Sync, contentDescription = "Sync persistence backup scripts", modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(5.dp))
+                        Spacer(Modifier.width(4.dp))
                         Text("Sync .persist", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                 }
@@ -715,58 +721,27 @@ private fun CodespaceCard(
                 if (cs.state == CodespaceState.AVAILABLE || cs.state == CodespaceState.STARTING) {
                     OutlinedButton(
                         onClick = onStop,
-                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp),
                         modifier = Modifier
                             .weight(0.9f)
                             .minimumInteractiveComponentSize()
                     ) {
                         Icon(Icons.Filled.Stop, contentDescription = "Stop codespace", modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(5.dp))
+                        Spacer(Modifier.width(4.dp))
                         Text("Stop", maxLines = 1, softWrap = false)
                     }
                 } else if (cs.state == CodespaceState.SHUTDOWN) {
                     OutlinedButton(
                         onClick = onStart,
-                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp),
                         modifier = Modifier
                             .weight(0.9f)
                             .minimumInteractiveComponentSize()
                     ) {
                         Icon(Icons.Filled.PlayArrow, contentDescription = "Start codespace", modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(5.dp))
+                        Spacer(Modifier.width(4.dp))
                         Text("Start", maxLines = 1, softWrap = false)
                     }
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedButton(
-                    onClick = onChangeMachine,
-                    contentPadding = PaddingValues(horizontal = 10.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .minimumInteractiveComponentSize()
-                        .testTag("change_machine_cs_${cs.name}")
-                ) {
-                    Icon(Icons.Filled.Memory, contentDescription = "Change machine type", modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text("Machine Type", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
-                }
-
-                OutlinedButton(
-                    onClick = onTestDiagnostics,
-                    contentPadding = PaddingValues(horizontal = 10.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .minimumInteractiveComponentSize()
-                        .testTag("test_diag_cs_${cs.name}")
-                ) {
-                    Icon(Icons.Filled.NetworkCheck, contentDescription = "Test connection and run diagnostics", modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text("Diagnostics", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -1425,6 +1400,7 @@ private fun AccountEnvironmentSheet(
     onRebootstrap: () -> Unit,
     onSignOut: () -> Unit
 ) {
+    val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
     var showKey by remember { mutableStateOf(false) }
     var passkeyText by remember(initialPersistKey) { mutableStateOf(initialPersistKey) }
@@ -1433,6 +1409,131 @@ private fun AccountEnvironmentSheet(
     var showImportKeyForm by remember { mutableStateOf(false) }
     var customPrivKeyText by remember { mutableStateOf("") }
     var customPubKeyText by remember { mutableStateOf("") }
+    var showAboutDeveloperDialog by remember { mutableStateOf(false) }
+
+    val telegramHandle = "@Tnayem48"
+    val telegramUrl = "https://t.me/Tnayem48"
+
+    fun openTelegramProfile() {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(telegramUrl)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching {
+            context.startActivity(intent)
+        }.onFailure {
+            clipboardManager.setText(AnnotatedString(telegramUrl))
+            Toast.makeText(
+                context,
+                "Telegram link copied ($telegramHandle)",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    if (showAboutDeveloperDialog) {
+        AlertDialog(
+            onDismissRequest = { showAboutDeveloperDialog = false },
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Person,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Text("About Developer")
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Codespace SSH for Android — portable GitHub Codespaces terminal, SFTP file bridge, and automated .persist backup workspace.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Surface(
+                        onClick = { openTelegramProfile() },
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                        shape = MaterialTheme.shapes.medium,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .minimumInteractiveComponentSize()
+                            .testTag("developer_telegram_link")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Telegram: $telegramHandle",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = telegramUrl,
+                                    fontFamily = MonoFontFamily,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    clipboardManager.setText(AnnotatedString(telegramUrl))
+                                    Toast.makeText(
+                                        context,
+                                        "Copied $telegramHandle ($telegramUrl)",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                },
+                                modifier = Modifier.minimumInteractiveComponentSize()
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.ContentCopy,
+                                    contentDescription = "Copy Telegram link",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                contentDescription = "Open Telegram",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { openTelegramProfile() },
+                    modifier = Modifier.minimumInteractiveComponentSize()
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Open Telegram")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showAboutDeveloperDialog = false },
+                    modifier = Modifier.minimumInteractiveComponentSize()
+                ) {
+                    Text("Close")
+                }
+            }
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -1657,6 +1758,50 @@ private fun AccountEnvironmentSheet(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(10.dp)
+                )
+            }
+        }
+
+        Surface(
+            onClick = { showAboutDeveloperDialog = true },
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+            shape = MaterialTheme.shapes.medium,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            modifier = Modifier
+                .fillMaxWidth()
+                .minimumInteractiveComponentSize()
+                .testTag("about_developer_button")
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Person,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Column {
+                        Text("About Developer", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = "Telegram $telegramHandle • Tap for info & contact",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                    contentDescription = "Open developer info",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
                 )
             }
         }

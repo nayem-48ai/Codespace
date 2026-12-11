@@ -136,7 +136,7 @@ data class CodespaceUiState(
     val localItems: List<LocalDocumentItem> = emptyList(),
     val codeEditor: CodeEditorState? = null,
     val terminalFontSizeSp: Float = SecureCredentialStore.DEFAULT_TERMINAL_FONT_SIZE_SP,
-    val terminalAutoFit: Boolean = true,
+    val terminalAutoFit: Boolean = false,
     val terminalTextColorArgb: Int = SecureCredentialStore.DEFAULT_TERMINAL_TEXT_COLOR_ARGB,
     val transfers: List<TransferRecord> = emptyList(),
     val diagnostics: List<String> = emptyList(),
