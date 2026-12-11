@@ -26,7 +26,10 @@ class PersistenceTemplatesTest {
 
         assertEquals("Custom Stack", obj["name"]?.jsonPrimitive?.content)
         assertEquals("mcr.microsoft.com/devcontainers/base:ubuntu", obj["image"]?.jsonPrimitive?.content)
+        assertEquals("vscode", obj["remoteUser"]?.jsonPrimitive?.content)
         assertTrue(obj["features"]?.jsonObject?.containsKey(CodespacePersistenceTemplates.SSHD_FEATURE_ID) == true)
+        assertTrue(obj["features"]?.jsonObject?.containsKey(CodespacePersistenceTemplates.GH_CLI_FEATURE_ID) == true)
+        assertTrue(obj["features"]?.jsonObject?.containsKey(CodespacePersistenceTemplates.NODE_FEATURE_ID) == true)
         assertEquals(
             "npm install && bash .devcontainer/boot.sh",
             obj["postStartCommand"]?.jsonPrimitive?.content
@@ -35,18 +38,28 @@ class PersistenceTemplatesTest {
     }
 
     @Test
-    fun mergeDevcontainerJsonUsesUbuntu2404WithSshdFeatureAndRemovesLegacySshdHooks() {
+    fun mergeDevcontainerJsonUsesDockerfileVscodeWithToolsFeaturesAndRemovesLegacySshdHooks() {
         val first = CodespacePersistenceTemplates.mergeDevcontainerJson(null)
         val obj = Json.parseToJsonElement(first).jsonObject
         assertEquals("Codespace", obj["name"]?.jsonPrimitive?.content)
-        assertEquals("mcr.microsoft.com/devcontainers/base:ubuntu-24.04", obj["image"]?.jsonPrimitive?.content)
+        assertEquals("Dockerfile", obj["build"]?.jsonObject?.get("dockerfile")?.jsonPrimitive?.content)
+        assertEquals(".", obj["build"]?.jsonObject?.get("context")?.jsonPrimitive?.content)
+        assertEquals("vscode", obj["remoteUser"]?.jsonPrimitive?.content)
         assertEquals(
             "latest",
             obj["features"]?.jsonObject?.get(CodespacePersistenceTemplates.SSHD_FEATURE_ID)?.jsonObject?.get("version")?.jsonPrimitive?.content
         )
+        assertEquals(
+            "latest",
+            obj["features"]?.jsonObject?.get(CodespacePersistenceTemplates.GH_CLI_FEATURE_ID)?.jsonObject?.get("version")?.jsonPrimitive?.content
+        )
+        assertEquals(
+            "latest",
+            obj["features"]?.jsonObject?.get(CodespacePersistenceTemplates.NODE_FEATURE_ID)?.jsonObject?.get("version")?.jsonPrimitive?.content
+        )
         assertEquals("bash .devcontainer/boot.sh", obj["postStartCommand"]?.jsonPrimitive?.content)
         assertTrue(!obj.containsKey("postCreateCommand"))
-        assertTrue(!obj.containsKey("build"))
+        assertTrue(!obj.containsKey("image"))
         val second = CodespacePersistenceTemplates.mergeDevcontainerJson(first)
         assertEquals(first, second)
 
@@ -60,22 +73,40 @@ class PersistenceTemplatesTest {
         """.trimIndent()
         val upgradedV4 = Json.parseToJsonElement(CodespacePersistenceTemplates.mergeDevcontainerJson(generatedV4)).jsonObject
         assertEquals("Codespace", upgradedV4["name"]?.jsonPrimitive?.content)
-        assertEquals(CodespacePersistenceTemplates.FAST_PREBUILT_IMAGE, upgradedV4["image"]?.jsonPrimitive?.content)
+        assertEquals("Dockerfile", upgradedV4["build"]?.jsonObject?.get("dockerfile")?.jsonPrimitive?.content)
+        assertEquals("vscode", upgradedV4["remoteUser"]?.jsonPrimitive?.content)
         assertTrue(upgradedV4["features"]?.jsonObject?.containsKey(CodespacePersistenceTemplates.SSHD_FEATURE_ID) == true)
+        assertTrue(upgradedV4["features"]?.jsonObject?.containsKey(CodespacePersistenceTemplates.GH_CLI_FEATURE_ID) == true)
+        assertTrue(upgradedV4["features"]?.jsonObject?.containsKey(CodespacePersistenceTemplates.NODE_FEATURE_ID) == true)
         assertEquals("bash .devcontainer/boot.sh", upgradedV4["postStartCommand"]?.jsonPrimitive?.content)
         assertTrue(!upgradedV4.containsKey("postCreateCommand"))
-        assertTrue(!upgradedV4.containsKey("build"))
+        assertTrue(!upgradedV4.containsKey("image"))
+
+        val legacyPrebuiltOnly = """
+            {
+              "name": "Codespace",
+              "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
+              "features": { "ghcr.io/devcontainers/features/sshd:1": { "version": "latest" } },
+              "postStartCommand": "bash .devcontainer/boot.sh"
+            }
+        """.trimIndent()
+        val upgradedUbuntu = Json.parseToJsonElement(CodespacePersistenceTemplates.mergeDevcontainerJson(legacyPrebuiltOnly)).jsonObject
+        assertEquals("Dockerfile", upgradedUbuntu["build"]?.jsonObject?.get("dockerfile")?.jsonPrimitive?.content)
+        assertEquals("vscode", upgradedUbuntu["remoteUser"]?.jsonPrimitive?.content)
+        assertTrue(!upgradedUbuntu.containsKey("image"))
 
         val legacyUniversal = """
             {
               "name": "Universal Codespace",
               "image": "mcr.microsoft.com/devcontainers/universal:2",
+              "remoteUser": "codespace",
               "postCreateCommand": "sudo apt-get update && sudo apt-get install -y openssh-server && bash .devcontainer/post-start.sh",
               "postStartCommand": "bash .devcontainer/post-start.sh && curl -fsSL https://opencode.ai/install | bash"
             }
         """.trimIndent()
         val upgraded = Json.parseToJsonElement(CodespacePersistenceTemplates.mergeDevcontainerJson(legacyUniversal)).jsonObject
-        assertEquals(CodespacePersistenceTemplates.FAST_PREBUILT_IMAGE, upgraded["image"]?.jsonPrimitive?.content)
+        assertEquals("Dockerfile", upgraded["build"]?.jsonObject?.get("dockerfile")?.jsonPrimitive?.content)
+        assertEquals("vscode", upgraded["remoteUser"]?.jsonPrimitive?.content)
         assertTrue(upgraded["features"]?.jsonObject?.containsKey(CodespacePersistenceTemplates.SSHD_FEATURE_ID) == true)
         assertEquals("bash .devcontainer/boot.sh", upgraded["postStartCommand"]?.jsonPrimitive?.content)
         assertTrue(!upgraded.containsKey("postCreateCommand"))
@@ -93,6 +124,7 @@ class PersistenceTemplatesTest {
         val merged = Json.parseToJsonElement(CodespacePersistenceTemplates.mergeDevcontainerJson(customBuild)).jsonObject
         assertEquals("Existing Build Stack", merged["name"]?.jsonPrimitive?.content)
         assertEquals("CustomDockerfile", merged["build"]?.jsonObject?.get("dockerfile")?.jsonPrimitive?.content)
+        assertEquals("vscode", merged["remoteUser"]?.jsonPrimitive?.content)
         assertTrue(merged["features"]?.jsonObject?.containsKey("ghcr.io/devcontainers/features/node:1") == true)
         assertTrue(merged["features"]?.jsonObject?.containsKey(CodespacePersistenceTemplates.SSHD_FEATURE_ID) == true)
         assertTrue(merged.containsKey("customizations"))
@@ -101,18 +133,18 @@ class PersistenceTemplatesTest {
     }
 
     @Test
-    fun buildTemplateFilesCoversSshdFeatureRootCaptureIsolatedWorktreeRunMarkerAndBashSyntax() {
+    fun buildTemplateFilesCoversDockerfileVscodeCredHelperIsolatedWorktreeRunMarkerAndBashSyntax() {
         val files = CodespacePersistenceTemplates.buildTemplateFiles(
             existingDevcontainerJson = null,
             isPrivateRepo = false
         ).associateBy { it.path }
 
-        assertTrue(!files.containsKey(".devcontainer/Dockerfile"))
         assertTrue(!files.containsKey(".devcontainer/setup-ssh.sh"))
         assertTrue(!files.containsKey(".devcontainer/post-start.sh"))
         assertTrue(CodespacePersistenceTemplates.LEGACY_V4_DOCKERFILE.contains("FROM mcr.microsoft.com/devcontainers/universal:2"))
 
         val requiredPaths = listOf(
+            ".devcontainer/Dockerfile",
             ".devcontainer/devcontainer.json",
             ".devcontainer/boot.sh",
             ".devcontainer/restore.sh",
@@ -123,11 +155,20 @@ class PersistenceTemplatesTest {
             ".persist/.gitignore",
             ".persist/README.md"
         )
-        assertEquals(9, files.size)
+        assertEquals(10, files.size)
         requiredPaths.forEach { path ->
             val template = files[path]
             assertTrue("Missing non-blank template $path", template != null && template.content.isNotBlank())
         }
+
+        val dockerfile = files.getValue(".devcontainer/Dockerfile").content
+        assertTrue(dockerfile.contains("FROM mcr.microsoft.com/devcontainers/base:ubuntu-24.04"))
+        assertTrue(dockerfile.contains("python3"))
+        assertTrue(dockerfile.contains("sqlite3"))
+        assertTrue(dockerfile.contains("openssh-server"))
+        assertTrue(dockerfile.contains("ca-certificates"))
+        assertTrue(dockerfile.contains("curl"))
+        assertTrue(dockerfile.contains("USER vscode"))
 
         // Validate generated shell scripts with bash -n when bash is available
         if (File("/bin/bash").canExecute() || File("/usr/bin/bash").canExecute()) {
@@ -141,12 +182,13 @@ class PersistenceTemplatesTest {
         }
 
         val devcontainerJson = files.getValue(".devcontainer/devcontainer.json").content
-        assertTrue(devcontainerJson.contains("mcr.microsoft.com/devcontainers/base:ubuntu-24.04"))
+        assertTrue(devcontainerJson.contains("\"dockerfile\": \"Dockerfile\""))
+        assertTrue(devcontainerJson.contains("\"remoteUser\": \"vscode\""))
         assertTrue(devcontainerJson.contains("ghcr.io/devcontainers/features/sshd:1"))
+        assertTrue(devcontainerJson.contains("ghcr.io/devcontainers/features/github-cli:1"))
+        assertTrue(devcontainerJson.contains("ghcr.io/devcontainers/features/node:1"))
         assertTrue(devcontainerJson.contains("bash .devcontainer/boot.sh"))
         assertTrue(!devcontainerJson.contains("postCreateCommand"))
-        assertTrue(!devcontainerJson.contains("\"dockerfile\": \"Dockerfile\""))
-        assertTrue(!devcontainerJson.contains("apt-get install"))
         assertTrue(!devcontainerJson.contains(".persist/sync.sh"))
 
         val config = files.getValue(".devcontainer/.persist-config").content
@@ -155,8 +197,11 @@ class PersistenceTemplatesTest {
 
         val bootSh = files.getValue(".devcontainer/boot.sh").content
         assertTrue("boot.sh must NEVER touch sshd_config or launch sshd", !bootSh.contains("sshd_config") && !bootSh.contains("/usr/sbin/sshd"))
-        assertTrue("boot.sh must quietly install sqlite3 if missing in detached background",
-            bootSh.contains("command -v sqlite3") && bootSh.contains("apt-get install -y -qq sqlite3"))
+        assertTrue("boot.sh must resolve vscode before codespace and configure credential helper cleanly",
+            bootSh.contains("vscode codespace node") &&
+                bootSh.contains("git-cred-helper.sh") &&
+                bootSh.contains("credential.helper") &&
+                bootSh.contains("CODESPACE_GIT_TOKEN"))
         assertTrue("boot.sh must retire legacy setup-ssh.sh & post-start.sh", bootSh.contains("setup-ssh.sh") && bootSh.contains("post-start.sh") && bootSh.contains(".persist/sync.sh"))
         assertTrue("boot.sh must detach restore and post-start backup",
             bootSh.contains("nohup bash") && bootSh.contains("restore.sh") && bootSh.contains("--reason=post-start") && bootSh.contains("/tmp/codespace-persist.log"))
@@ -177,10 +222,12 @@ class PersistenceTemplatesTest {
             backupSh.contains(".last-tree-digest") && backupSh.contains("NEEDS_SNAPSHOT") && backupSh.contains("GZIP=-n"))
         assertTrue("Never run project-wide git add -A or mutate user real index with git reset",
             !backupSh.contains("git add -A") && !backupSh.contains("git reset -q HEAD -- .persist") && !backupSh.contains("git status --porcelain --untracked-files=no"))
-        assertTrue("Expected isolated git worktree + GIT_INDEX_FILE commit & refs/persist/latest push",
+        assertTrue("Expected isolated git worktree + GIT_INDEX_FILE commit & refs/persist/latest push with non-interactive token auth",
             backupSh.contains("worktree add --detach --no-checkout") &&
                 backupSh.contains("GIT_INDEX_FILE=") &&
                 backupSh.contains("commit-tree") &&
+                backupSh.contains("-c credential.helper=") &&
+                backupSh.contains("CODESPACE_GIT_TOKEN") &&
                 backupSh.contains("refs/persist/latest") &&
                 backupSh.contains("refs/heads/\$TARGET_BRANCH") &&
                 backupSh.contains("timeout 25 git"))
@@ -193,6 +240,7 @@ class PersistenceTemplatesTest {
         assertTrue("Never hardcode custom usernames", !restoreSh.contains("Tnayem48"))
         assertTrue("restore.sh must NEVER touch sshd_config or run setup-ssh.sh", !restoreSh.contains("sshd_config") && !restoreSh.contains("setup-ssh.sh"))
         assertTrue("restore.sh must use /run tmpfs boot marker instead of /proc/1", !restoreSh.contains("/proc/1") && restoreSh.contains("/run/codespace-persist"))
+        assertTrue("Expected dynamic /home/vscode fallback", restoreSh.contains("/home/vscode"))
         assertTrue("Expected flock -w 8 synchronization", restoreSh.contains("flock -w 8 9"))
         assertTrue("Expected IS_FRESH_BOOT shell dotfile restore", restoreSh.contains("IS_FRESH_BOOT") && restoreSh.contains(".zshrc"))
         assertTrue("Expected per-container restore marker for unconditional long-gap restores",
@@ -436,4 +484,82 @@ class PersistenceTemplatesTest {
         assertTrue(newFileState.isDirty)
         assertEquals("Shell", newFileState.languageLabel)
     }
+
+    @Test
+    fun libsodiumSealedBoxEncryptsDecryptsAndRejectsTampering() {
+        val recipientSk = ByteArray(32) { i -> (i + 1).toByte() }
+        val recipientPk = ByteArray(32)
+        org.bouncycastle.math.ec.rfc7748.X25519.generatePublicKey(recipientSk, 0, recipientPk, 0)
+
+        val ephemeralSk = ByteArray(32) { i -> (0xA0 + i).toByte() }
+        val plaintext = "ghp_superSecretTokenValue_1234567890".toByteArray(Charsets.UTF_8)
+
+        val sealed = gh.codespace.ssh.network.GitHubCodespacesClient.sealBoxBytes(
+            recipientPublicKey = recipientPk,
+            plaintext = plaintext,
+            ephemeralPrivateKeyOverride = ephemeralSk
+        )
+        // libsodium crypto_box_seal adds 32-byte epk + 16-byte Poly1305 MAC = 48 bytes overhead
+        assertEquals(48 + plaintext.size, sealed.size)
+
+        // Deterministic check with fixed ephemeral key
+        val sealedAgain = gh.codespace.ssh.network.GitHubCodespacesClient.sealBoxBytes(
+            recipientPublicKey = recipientPk,
+            plaintext = plaintext,
+            ephemeralPrivateKeyOverride = ephemeralSk
+        )
+        assertTrue(sealed.contentEquals(sealedAgain))
+
+        val unsealed = gh.codespace.ssh.network.GitHubCodespacesClient.unsealBoxBytes(
+            recipientPrivateKey = recipientSk,
+            recipientPublicKey = recipientPk,
+            sealedBox = sealed
+        )
+        assertTrue(plaintext.contentEquals(unsealed))
+
+        // Base64 public key helper check
+        val pkB64 = java.util.Base64.getEncoder().encodeToString(recipientPk)
+        val sealedB64 = gh.codespace.ssh.network.GitHubCodespacesClient.sealSecretForGitHub(pkB64, "my-persist-passkey")
+        val unsealedText = gh.codespace.ssh.network.GitHubCodespacesClient.unsealBoxBytes(
+            recipientPrivateKey = recipientSk,
+            recipientPublicKey = recipientPk,
+            sealedBox = java.util.Base64.getDecoder().decode(sealedB64)
+        ).toString(Charsets.UTF_8)
+        assertEquals("my-persist-passkey", unsealedText)
+
+        // Flipping a byte in MAC or ciphertext must fail Poly1305 verification
+        val tampered = sealed.copyOf().apply { this[40] = (this[40].toInt() xor 0xFF).toByte() }
+        var rejected = false
+        try {
+            gh.codespace.ssh.network.GitHubCodespacesClient.unsealBoxBytes(recipientSk, recipientPk, tampered)
+        } catch (_: IllegalArgumentException) {
+            rejected = true
+        }
+        assertTrue("Tampered sealed box must be rejected", rejected)
+    }
+
+    @Test
+    fun redactSensitiveMasksTokensAndPasskeys() {
+        val raw = "curl -H 'Authorization: Bearer secret_bearer_999' https://x-access-token:ghp_AbCdEfGhIjKlMnOpQrStUvWxYz123456@github.com " +
+            "pat=github_pat_11AAAAA_secret9876543210 " +
+            "CODESPACE_PERSIST_KEY=my-ultra-passphrase " +
+            "custom=myCustomSecretValue42"
+
+        val redacted = gh.codespace.ssh.network.GitHubCodespacesClient.redactSensitive(
+            raw,
+            "myCustomSecretValue42",
+            "my-ultra-passphrase"
+        )
+
+        assertTrue(!redacted.contains("secret_bearer_999"))
+        assertTrue(!redacted.contains("ghp_AbCdEfGhIjKlMnOpQrStUvWxYz123456"))
+        assertTrue(!redacted.contains("github_pat_11AAAAA_secret9876543210"))
+        assertTrue(!redacted.contains("my-ultra-passphrase"))
+        assertTrue(!redacted.contains("myCustomSecretValue42"))
+        assertTrue(redacted.contains("Authorization: Bearer ***"))
+        assertTrue(redacted.contains("x-access-token:***"))
+        assertTrue(redacted.contains("github_pat_***"))
+        assertTrue(redacted.contains("CODESPACE_PERSIST_KEY=***"))
+    }
 }
+

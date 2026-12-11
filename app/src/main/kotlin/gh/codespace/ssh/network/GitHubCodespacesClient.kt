@@ -18,6 +18,12 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import org.bouncycastle.crypto.digests.Blake2bDigest
+import org.bouncycastle.crypto.engines.XSalsa20Engine
+import org.bouncycastle.crypto.macs.Poly1305
+import org.bouncycastle.crypto.params.KeyParameter
+import org.bouncycastle.crypto.params.ParametersWithIV
+import org.bouncycastle.math.ec.rfc7748.X25519
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.OutputStreamWriter
@@ -25,6 +31,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.Base64
 
 sealed class ApiResult<out T> {
@@ -47,6 +54,25 @@ sealed class TokenPollResult {
     data object Pending : TokenPollResult()
     data class SlowDown(val extraSeconds: Int = 5) : TokenPollResult()
     data class Failed(val message: String) : TokenPollResult()
+}
+
+data class CodespaceSecretsSyncResult(
+    val persistKeySynced: Boolean,
+    val tokenSynced: Boolean,
+    val notes: List<String> = emptyList()
+)
+
+data class PersistRemoteVerification(
+    val commitSha: String? = null,
+    val commitMessage: String? = null,
+    val hasSyncCommit: Boolean = false,
+    val manifestFound: Boolean = false,
+    val secretsEncrypted: Boolean = false,
+    val homeSha256: String? = null,
+    val updatedAt: String? = null
+) {
+    val isComplete: Boolean
+        get() = hasSyncCommit && manifestFound && secretsEncrypted
 }
 
 object GitHubCodespacesClient {
@@ -579,7 +605,6 @@ object GitHubCodespacesClient {
                     val cur = existingEntries[file.path]
                     cur == null || cur.first != expectedBlobSha || cur.second != mode
                 }
-                val legacyDockerfileSha = computeGitBlobSha1(CodespacePersistenceTemplates.LEGACY_V4_DOCKERFILE)
                 val legacyPathsToRemove = buildList {
                     for (legacyPath in listOf(
                         ".persist/sync.sh",
@@ -589,10 +614,6 @@ object GitHubCodespacesClient {
                         ".devcontainer/post-start.sh"
                     )) {
                         if (existingEntries.containsKey(legacyPath)) add(legacyPath)
-                    }
-                    val existingDockerfile = existingEntries[".devcontainer/Dockerfile"]
-                    if (existingDockerfile != null && existingDockerfile.first == legacyDockerfileSha) {
-                        add(".devcontainer/Dockerfile")
                     }
                 }
 
@@ -917,6 +938,432 @@ object GitHubCodespacesClient {
         )
     }
 
+    suspend fun syncCodespaceSecrets(
+        token: String,
+        persistKey: String,
+        repoFullName: String? = null
+    ): CodespaceSecretsSyncResult = withContext(Dispatchers.IO) {
+        if (token.isBlank()) {
+            return@withContext CodespaceSecretsSyncResult(
+                persistKeySynced = false,
+                tokenSynced = false,
+                notes = listOf("GitHub sign-in required for Codespaces secret sync.")
+            )
+        }
+        val notes = mutableListOf<String>()
+        var persistKeySynced = false
+        var tokenSynced = false
+
+        val cleanRepo = repoFullName?.trim()?.takeIf { it.contains("/") }
+        var repoId: Long? = null
+        if (cleanRepo != null) {
+            val parts = cleanRepo.split("/", limit = 2)
+            val owner = encode(parts[0].trim())
+            val repo = encode(parts[1].trim())
+            val repoObjRes = request("GET", "/repos/$owner/$repo", token)
+            if (repoObjRes is ApiResult.Success) {
+                repoId = runCatching { JSONObject(repoObjRes.data).optLong("id", 0L) }
+                    .getOrNull()
+                    ?.takeIf { it > 0L }
+            }
+        }
+
+        val scopesToTry = buildList {
+            if (cleanRepo != null) {
+                val parts = cleanRepo.split("/", limit = 2)
+                val owner = encode(parts[0].trim())
+                val repo = encode(parts[1].trim())
+                add("/repos/$owner/$repo/codespaces/secrets" to null)
+            }
+            add("/user/codespaces/secrets" to repoId)
+        }
+
+        for ((scopePrefix, targetRepoId) in scopesToTry) {
+            val pubKeyRes = fetchPublicKeyForSecrets(token, scopePrefix)
+            if (pubKeyRes !is ApiResult.Success) {
+                val errMsg = (pubKeyRes as ApiResult.Error).message
+                notes.add("Secrets key ($scopePrefix): ${redactSensitive(errMsg, token, persistKey)}")
+                continue
+            }
+            val (keyId, publicKeyB64) = pubKeyRes.data
+
+            if (persistKey.isNotBlank()) {
+                val keyPut = upsertEncryptedSecret(
+                    token = token,
+                    scopePrefix = scopePrefix,
+                    secretName = "CODESPACE_PERSIST_KEY",
+                    secretPlaintext = persistKey,
+                    keyId = keyId,
+                    publicKeyB64 = publicKeyB64,
+                    selectedRepoId = targetRepoId
+                )
+                if (keyPut is ApiResult.Success) {
+                    persistKeySynced = true
+                } else if (keyPut is ApiResult.Error) {
+                    notes.add("CODESPACE_PERSIST_KEY ($scopePrefix): ${redactSensitive(keyPut.message, token, persistKey)}")
+                }
+            }
+
+            // Try GITHUB_TOKEN first; if GitHub reserves the GITHUB_* secret prefix (HTTP 422), also set CODESPACE_GIT_TOKEN
+            val ghTokPut = upsertEncryptedSecret(
+                token = token,
+                scopePrefix = scopePrefix,
+                secretName = "GITHUB_TOKEN",
+                secretPlaintext = token,
+                keyId = keyId,
+                publicKeyB64 = publicKeyB64,
+                selectedRepoId = targetRepoId
+            )
+            if (ghTokPut is ApiResult.Success) {
+                tokenSynced = true
+            } else if (ghTokPut is ApiResult.Error) {
+                if (ghTokPut.code != 422) {
+                    notes.add("GITHUB_TOKEN ($scopePrefix): ${redactSensitive(ghTokPut.message, token, persistKey)}")
+                }
+            }
+
+            val altTokPut = upsertEncryptedSecret(
+                token = token,
+                scopePrefix = scopePrefix,
+                secretName = "CODESPACE_GIT_TOKEN",
+                secretPlaintext = token,
+                keyId = keyId,
+                publicKeyB64 = publicKeyB64,
+                selectedRepoId = targetRepoId
+            )
+            if (altTokPut is ApiResult.Success) {
+                tokenSynced = true
+            } else if (altTokPut is ApiResult.Error && ghTokPut is ApiResult.Error) {
+                notes.add("CODESPACE_GIT_TOKEN ($scopePrefix): ${redactSensitive(altTokPut.message, token, persistKey)}")
+            }
+        }
+
+        CodespaceSecretsSyncResult(
+            persistKeySynced = persistKeySynced,
+            tokenSynced = tokenSynced,
+            notes = notes
+        )
+    }
+
+    private fun fetchPublicKeyForSecrets(token: String, scopePrefix: String): ApiResult<Pair<String, String>> {
+        return when (val res = request("GET", "$scopePrefix/public-key", token)) {
+            is ApiResult.Error -> res
+            is ApiResult.Success -> {
+                val obj = runCatching { JSONObject(res.data) }.getOrNull()
+                    ?: return ApiResult.Error("Malformed Codespaces public key JSON")
+                val keyId = obj.optString("key_id", "").trim()
+                val key = obj.optString("key", "").trim()
+                if (keyId.isBlank() || key.isBlank()) {
+                    ApiResult.Error("GitHub returned empty Codespaces public key")
+                } else {
+                    ApiResult.Success(keyId to key)
+                }
+            }
+        }
+    }
+
+    private fun upsertEncryptedSecret(
+        token: String,
+        scopePrefix: String,
+        secretName: String,
+        secretPlaintext: String,
+        keyId: String,
+        publicKeyB64: String,
+        selectedRepoId: Long?
+    ): ApiResult<Unit> {
+        val sealedB64 = runCatching { sealSecretForGitHub(publicKeyB64, secretPlaintext) }
+            .getOrElse { return ApiResult.Error("Secret encryption error: ${it.message}") }
+        val payloadObj = JSONObject()
+            .put("encrypted_value", sealedB64)
+            .put("key_id", keyId)
+        if (scopePrefix.startsWith("/user/") && selectedRepoId != null) {
+            payloadObj.put("selected_repository_ids", JSONArray().put(selectedRepoId))
+        }
+        return when (val res = request("PUT", "$scopePrefix/$secretName", token, payloadObj.toString())) {
+            is ApiResult.Success -> ApiResult.Success(Unit)
+            is ApiResult.Error -> {
+                if (res.code == 422 && scopePrefix.startsWith("/user/") && selectedRepoId != null) {
+                    val fallbackObj = JSONObject()
+                        .put("encrypted_value", sealedB64)
+                        .put("key_id", keyId)
+                    when (val retry = request("PUT", "$scopePrefix/$secretName", token, fallbackObj.toString())) {
+                        is ApiResult.Success -> ApiResult.Success(Unit)
+                        is ApiResult.Error -> retry
+                    }
+                } else {
+                    res
+                }
+            }
+        }
+    }
+
+    suspend fun verifyPersistSnapshotOnRemote(
+        token: String,
+        repoFullName: String,
+        branch: String = "main"
+    ): ApiResult<PersistRemoteVerification> = withContext(Dispatchers.IO) {
+        val parts = repoFullName.trim().split("/")
+        if (parts.size != 2 || parts[0].isBlank() || parts[1].isBlank()) {
+            return@withContext ApiResult.Error("Repository must be owner/repo")
+        }
+        val cleanBranch = branch.trim().ifBlank { "main" }
+        val encodedBranch = encode(cleanBranch)
+        val owner = encode(parts[0].trim())
+        val repo = encode(parts[1].trim())
+
+        var syncSha: String? = null
+        var syncMsg: String? = null
+        val commitsRes = request("GET", "/repos/$owner/$repo/commits?sha=$encodedBranch&per_page=8", token)
+        if (commitsRes is ApiResult.Success) {
+            val arr = runCatching { JSONArray(commitsRes.data) }.getOrNull() ?: JSONArray()
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val msg = item.optJSONObject("commit")?.optString("message", "")?.trim().orEmpty()
+                if (msg.contains("chore(persist): sync snapshot", ignoreCase = true)) {
+                    syncSha = item.optString("sha", "").ifBlank { null }
+                    syncMsg = msg
+                    break
+                }
+            }
+        } else if (commitsRes is ApiResult.Error && commitsRes.code == 401) {
+            return@withContext commitsRes
+        }
+
+        val manifestRes = getRepoFileContentAndSha(
+            token = token,
+            repoFullName = "${parts[0].trim()}/${parts[1].trim()}",
+            branch = cleanBranch,
+            filePath = ".persist/manifest.json"
+        )
+        if (manifestRes is ApiResult.Error) {
+            return@withContext ApiResult.Error(redactSensitive(manifestRes.message, token), manifestRes.code)
+        }
+        val manifestText = (manifestRes as ApiResult.Success).data.first
+        val manifestJson = manifestText?.let { runCatching { JSONObject(it) }.getOrNull() }
+        val manifestFound = manifestJson != null
+        val secretsEncrypted = manifestJson?.optBoolean("secretsEncrypted", false) ?: false
+        val homeSha256 = manifestJson?.optString("homeSha256", "")?.takeIf { it.isNotBlank() }
+        val updatedAt = manifestJson?.optString("updatedAt", "")?.takeIf { it.isNotBlank() }
+
+        ApiResult.Success(
+            PersistRemoteVerification(
+                commitSha = syncSha,
+                commitMessage = syncMsg,
+                hasSyncCommit = !syncSha.isNullOrBlank(),
+                manifestFound = manifestFound,
+                secretsEncrypted = secretsEncrypted,
+                homeSha256 = homeSha256,
+                updatedAt = updatedAt
+            )
+        )
+    }
+
+    internal fun sealSecretForGitHub(publicKeyBase64: String, plaintext: String): String {
+        val recipientPk = Base64.getDecoder().decode(publicKeyBase64.trim())
+        require(recipientPk.size == 32) { "Expected 32-byte X25519 public key, got ${recipientPk.size}" }
+        val sealed = sealBoxBytes(recipientPk, plaintext.toByteArray(Charsets.UTF_8))
+        return Base64.getEncoder().encodeToString(sealed)
+    }
+
+    internal fun sealBoxBytes(
+        recipientPublicKey: ByteArray,
+        plaintext: ByteArray,
+        ephemeralPrivateKeyOverride: ByteArray? = null
+    ): ByteArray {
+        require(recipientPublicKey.size == 32) { "Recipient key must be 32 bytes" }
+        val esk = if (ephemeralPrivateKeyOverride != null) {
+            require(ephemeralPrivateKeyOverride.size == 32) { "Ephemeral private key must be 32 bytes" }
+            ephemeralPrivateKeyOverride.copyOf()
+        } else {
+            ByteArray(32).also { X25519.generatePrivateKey(SecureRandom(), it) }
+        }
+        val epk = ByteArray(32)
+        X25519.generatePublicKey(esk, 0, epk, 0)
+
+        val sharedDh = ByteArray(32)
+        X25519.calculateAgreement(esk, 0, recipientPublicKey, 0, sharedDh, 0)
+        require(!sharedDh.all { it == 0.toByte() }) { "Invalid X25519 key agreement" }
+
+        val kBox = hsalsa20(sharedDh, ByteArray(16))
+
+        val blake = Blake2bDigest(192)
+        blake.update(epk, 0, epk.size)
+        blake.update(recipientPublicKey, 0, recipientPublicKey.size)
+        val nonce = ByteArray(24)
+        blake.doFinal(nonce, 0)
+
+        val boxed = xsalsa20Poly1305Encrypt(plaintext, nonce, kBox)
+        return epk + boxed
+    }
+
+    internal fun unsealBoxBytes(
+        recipientPrivateKey: ByteArray,
+        recipientPublicKey: ByteArray,
+        sealedBox: ByteArray
+    ): ByteArray {
+        require(recipientPrivateKey.size == 32 && recipientPublicKey.size == 32)
+        require(sealedBox.size >= 48) { "Sealed box too short (${sealedBox.size} bytes)" }
+        val epk = sealedBox.copyOfRange(0, 32)
+        val mac = sealedBox.copyOfRange(32, 48)
+        val ciphertext = sealedBox.copyOfRange(48, sealedBox.size)
+
+        val sharedDh = ByteArray(32)
+        X25519.calculateAgreement(recipientPrivateKey, 0, epk, 0, sharedDh, 0)
+        val kBox = hsalsa20(sharedDh, ByteArray(16))
+
+        val blake = Blake2bDigest(192)
+        blake.update(epk, 0, epk.size)
+        blake.update(recipientPublicKey, 0, recipientPublicKey.size)
+        val nonce = ByteArray(24)
+        blake.doFinal(nonce, 0)
+
+        val input = ByteArray(32 + ciphertext.size)
+        ciphertext.copyInto(input, destinationOffset = 32)
+        val output = ByteArray(input.size)
+        val engine = XSalsa20Engine()
+        engine.init(true, ParametersWithIV(KeyParameter(kBox), nonce))
+        engine.processBytes(input, 0, input.size, output, 0)
+
+        val polyKey = output.copyOfRange(0, 32)
+        val plaintext = output.copyOfRange(32, output.size)
+
+        val computedMac = ByteArray(16)
+        val poly = Poly1305()
+        poly.init(KeyParameter(polyKey))
+        poly.update(ciphertext, 0, ciphertext.size)
+        poly.doFinal(computedMac, 0)
+
+        require(MessageDigest.isEqual(mac, computedMac)) { "Poly1305 tag verification failed" }
+        return plaintext
+    }
+
+    private fun xsalsa20Poly1305Encrypt(plaintext: ByteArray, nonce24: ByteArray, key32: ByteArray): ByteArray {
+        val input = ByteArray(32 + plaintext.size)
+        plaintext.copyInto(input, destinationOffset = 32)
+        val output = ByteArray(input.size)
+        val engine = XSalsa20Engine()
+        engine.init(true, ParametersWithIV(KeyParameter(key32), nonce24))
+        engine.processBytes(input, 0, input.size, output, 0)
+
+        val polyKey = output.copyOfRange(0, 32)
+        val ciphertext = output.copyOfRange(32, output.size)
+
+        val mac = ByteArray(16)
+        val poly = Poly1305()
+        poly.init(KeyParameter(polyKey))
+        poly.update(ciphertext, 0, ciphertext.size)
+        poly.doFinal(mac, 0)
+
+        return mac + ciphertext
+    }
+
+    private fun hsalsa20(key32: ByteArray, in16: ByteArray): ByteArray {
+        val x = IntArray(16)
+        x[0] = 0x61707865
+        x[5] = 0x3320646e
+        x[10] = 0x79622d32
+        x[15] = 0x6b206574
+        x[1] = le32(key32, 0)
+        x[2] = le32(key32, 4)
+        x[3] = le32(key32, 8)
+        x[4] = le32(key32, 12)
+        x[11] = le32(key32, 16)
+        x[12] = le32(key32, 20)
+        x[13] = le32(key32, 24)
+        x[14] = le32(key32, 28)
+        x[6] = le32(in16, 0)
+        x[7] = le32(in16, 4)
+        x[8] = le32(in16, 8)
+        x[9] = le32(in16, 12)
+
+        repeat(10) {
+            // Column rounds
+            x[4] = x[4] xor Integer.rotateLeft(x[0] + x[12], 7)
+            x[8] = x[8] xor Integer.rotateLeft(x[4] + x[0], 9)
+            x[12] = x[12] xor Integer.rotateLeft(x[8] + x[4], 13)
+            x[0] = x[0] xor Integer.rotateLeft(x[12] + x[8], 18)
+
+            x[9] = x[9] xor Integer.rotateLeft(x[5] + x[1], 7)
+            x[13] = x[13] xor Integer.rotateLeft(x[9] + x[5], 9)
+            x[1] = x[1] xor Integer.rotateLeft(x[13] + x[9], 13)
+            x[5] = x[5] xor Integer.rotateLeft(x[1] + x[13], 18)
+
+            x[14] = x[14] xor Integer.rotateLeft(x[10] + x[6], 7)
+            x[2] = x[2] xor Integer.rotateLeft(x[14] + x[10], 9)
+            x[6] = x[6] xor Integer.rotateLeft(x[2] + x[14], 13)
+            x[10] = x[10] xor Integer.rotateLeft(x[6] + x[2], 18)
+
+            x[3] = x[3] xor Integer.rotateLeft(x[15] + x[11], 7)
+            x[7] = x[7] xor Integer.rotateLeft(x[3] + x[15], 9)
+            x[11] = x[11] xor Integer.rotateLeft(x[7] + x[3], 13)
+            x[15] = x[15] xor Integer.rotateLeft(x[11] + x[7], 18)
+
+            // Row rounds
+            x[1] = x[1] xor Integer.rotateLeft(x[0] + x[3], 7)
+            x[2] = x[2] xor Integer.rotateLeft(x[1] + x[0], 9)
+            x[3] = x[3] xor Integer.rotateLeft(x[2] + x[1], 13)
+            x[0] = x[0] xor Integer.rotateLeft(x[3] + x[2], 18)
+
+            x[6] = x[6] xor Integer.rotateLeft(x[5] + x[4], 7)
+            x[7] = x[7] xor Integer.rotateLeft(x[6] + x[5], 9)
+            x[4] = x[4] xor Integer.rotateLeft(x[7] + x[6], 13)
+            x[5] = x[5] xor Integer.rotateLeft(x[4] + x[7], 18)
+
+            x[11] = x[11] xor Integer.rotateLeft(x[10] + x[9], 7)
+            x[8] = x[8] xor Integer.rotateLeft(x[11] + x[10], 9)
+            x[9] = x[9] xor Integer.rotateLeft(x[8] + x[11], 13)
+            x[10] = x[10] xor Integer.rotateLeft(x[9] + x[8], 18)
+
+            x[12] = x[12] xor Integer.rotateLeft(x[15] + x[14], 7)
+            x[13] = x[13] xor Integer.rotateLeft(x[12] + x[15], 9)
+            x[14] = x[14] xor Integer.rotateLeft(x[13] + x[12], 13)
+            x[15] = x[15] xor Integer.rotateLeft(x[14] + x[13], 18)
+        }
+
+        val out = ByteArray(32)
+        writeLe32(x[0], out, 0)
+        writeLe32(x[5], out, 4)
+        writeLe32(x[10], out, 8)
+        writeLe32(x[15], out, 12)
+        writeLe32(x[6], out, 16)
+        writeLe32(x[7], out, 20)
+        writeLe32(x[8], out, 24)
+        writeLe32(x[9], out, 28)
+        return out
+    }
+
+    private fun le32(src: ByteArray, off: Int): Int {
+        return (src[off].toInt() and 0xff) or
+            ((src[off + 1].toInt() and 0xff) shl 8) or
+            ((src[off + 2].toInt() and 0xff) shl 16) or
+            ((src[off + 3].toInt() and 0xff) shl 24)
+    }
+
+    private fun writeLe32(value: Int, dst: ByteArray, off: Int) {
+        dst[off] = (value and 0xff).toByte()
+        dst[off + 1] = ((value ushr 8) and 0xff).toByte()
+        dst[off + 2] = ((value ushr 16) and 0xff).toByte()
+        dst[off + 3] = ((value ushr 24) and 0xff).toByte()
+    }
+
+    fun redactSensitive(text: String, vararg secrets: String): String {
+        if (text.isEmpty()) return text
+        var clean = text
+        for (secret in secrets) {
+            val trimmed = secret.trim()
+            if (trimmed.length >= 4) {
+                clean = clean.replace(trimmed, "***")
+            }
+        }
+        clean = clean
+            .replace(Regex("""github_pat_[A-Za-z0-9_]{8,}"""), "github_pat_***")
+            .replace(Regex("""\bgh[pouasr]_[A-Za-z0-9_]{8,}\b"""), "gh***")
+            .replace(Regex("""x-access-token:[^@\s"']+"""), "x-access-token:***")
+            .replace(Regex("""(?i)(Authorization:\s*Bearer\s+)[^\s"']+"""), "$1***")
+            .replace(Regex("""(?i)\b(CODESPACE_PERSIST_KEY|GITHUB_TOKEN|CODESPACE_GIT_TOKEN|PERSIST_PASSKEY)\s*=\s*[^\s"']+"""), "$1=***")
+        return clean
+    }
+
     private fun request(
         method: String,
         path: String,
@@ -957,10 +1404,10 @@ object GitHubCodespacesClient {
                     .getOrNull()
                     ?.takeIf { it.isNotBlank() }
                     ?: "GitHub API HTTP $code"
-                ApiResult.Error(msg, code)
+                ApiResult.Error(redactSensitive(msg, token), code)
             }
         } catch (e: Exception) {
-            ApiResult.Error(e.message ?: "Network request failed")
+            ApiResult.Error(redactSensitive(e.message ?: "Network request failed", token))
         } finally {
             conn?.disconnect()
         }

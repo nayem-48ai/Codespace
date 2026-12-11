@@ -15,11 +15,27 @@ data class RepoTemplateFile(
 
 object CodespacePersistenceTemplates {
 
-    const val MARKER_VERSION = "6"
+    const val MARKER_VERSION = "7"
     private val prettyJson = Json { prettyPrint = true }
 
     internal const val FAST_PREBUILT_IMAGE = "mcr.microsoft.com/devcontainers/base:ubuntu-24.04"
     internal const val SSHD_FEATURE_ID = "ghcr.io/devcontainers/features/sshd:1"
+    internal const val GH_CLI_FEATURE_ID = "ghcr.io/devcontainers/features/github-cli:1"
+    internal const val NODE_FEATURE_ID = "ghcr.io/devcontainers/features/node:1"
+
+    internal const val DOCKERFILE = """FROM mcr.microsoft.com/devcontainers/base:ubuntu-24.04
+
+USER root
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      python3 \
+      sqlite3 \
+      openssh-server \
+      ca-certificates \
+      curl && \
+    rm -rf /var/lib/apt/lists/*
+USER vscode
+"""
 
     internal const val LEGACY_V4_DOCKERFILE = """FROM mcr.microsoft.com/devcontainers/universal:2
 
@@ -39,6 +55,10 @@ USER codespace
         isPrivateRepo: Boolean
     ): List<RepoTemplateFile> {
         val files = listOf(
+            RepoTemplateFile(
+                path = ".devcontainer/Dockerfile",
+                content = DOCKERFILE
+            ),
             RepoTemplateFile(
                 path = ".devcontainer/devcontainer.json",
                 content = mergeDevcontainerJson(existingDevcontainerJson)
@@ -82,7 +102,7 @@ USER codespace
         return files
     }
 
-    private fun isGeneratedLegacyBuildObj(buildObj: JsonObject?): Boolean {
+    private fun isGeneratedBuildObj(buildObj: JsonObject?): Boolean {
         if (buildObj == null) return false
         val dockerfile = (buildObj["dockerfile"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
         val context = (buildObj["context"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
@@ -94,8 +114,12 @@ USER codespace
 
     internal fun mergeDevcontainerJson(existingJson: String?): String {
         val hookCmd = "bash .devcontainer/boot.sh"
-        val defaultSshdFeature = buildJsonObject {
+        val defaultLatestFeature = buildJsonObject {
             put("version", "latest")
+        }
+        val defaultBuildObj = buildJsonObject {
+            put("dockerfile", "Dockerfile")
+            put("context", ".")
         }
         if (!existingJson.isNullOrBlank()) {
             val stripped = stripJsonLineComments(existingJson)
@@ -105,40 +129,53 @@ USER codespace
                 val existingName = (mutable["name"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
                 val existingImage = (mutable["image"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
                 val existingBuild = runCatching { mutable["build"]?.jsonObject }.getOrNull()
+                val existingRemoteUser = (mutable["remoteUser"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
                 val rawStart = (mutable["postStartCommand"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
                 val rawCreate = (mutable["postCreateCommand"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
 
                 val hadAppGeneratedLegacy = existingName == "Codespace Persist" ||
+                    existingName == "Codespace" ||
                     rawStart.contains(".devcontainer/post-start.sh") ||
                     rawStart.contains(".devcontainer/setup-ssh.sh") ||
                     rawStart.contains(".persist/sync.sh") ||
+                    rawStart.contains(".devcontainer/boot.sh") ||
                     rawCreate.contains(".devcontainer/post-start.sh") ||
                     rawCreate.contains(".devcontainer/setup-ssh.sh") ||
                     rawCreate.contains("openssh-server")
 
-                if (existingName == "Codespace Persist" && isGeneratedLegacyBuildObj(existingBuild)) {
-                    mutable.remove("build")
-                    mutable["name"] = JsonPrimitive("Codespace")
-                    mutable["image"] = JsonPrimitive(FAST_PREBUILT_IMAGE)
-                } else if (existingImage == "mcr.microsoft.com/devcontainers/universal:2" && hadAppGeneratedLegacy) {
-                    if (existingName == "Codespace Persist") {
+                val shouldUseStandardDockerfile = when {
+                    existingName == "Codespace Persist" && isGeneratedBuildObj(existingBuild) -> true
+                    existingImage == FAST_PREBUILT_IMAGE && !mutable.containsKey("build") && !mutable.containsKey("dockerFile") -> true
+                    existingImage == "mcr.microsoft.com/devcontainers/universal:2" && hadAppGeneratedLegacy -> true
+                    !mutable.containsKey("image") && !mutable.containsKey("build") && !mutable.containsKey("dockerFile") -> true
+                    else -> false
+                }
+
+                if (shouldUseStandardDockerfile) {
+                    if (existingName == "Codespace Persist" || existingName.isEmpty()) {
                         mutable["name"] = JsonPrimitive("Codespace")
                     }
-                    mutable["image"] = JsonPrimitive(FAST_PREBUILT_IMAGE)
-                } else if (!mutable.containsKey("image") &&
-                    !mutable.containsKey("build") &&
-                    !mutable.containsKey("dockerFile")
-                ) {
-                    mutable["image"] = JsonPrimitive(FAST_PREBUILT_IMAGE)
+                    mutable.remove("image")
+                    mutable["build"] = defaultBuildObj
                 }
 
                 val existingFeatures = runCatching { mutable["features"]?.jsonObject }.getOrNull()
                 val mergedFeatures = (existingFeatures?.toMutableMap() ?: mutableMapOf()).apply {
                     if (!containsKey(SSHD_FEATURE_ID)) {
-                        put(SSHD_FEATURE_ID, defaultSshdFeature)
+                        put(SSHD_FEATURE_ID, defaultLatestFeature)
+                    }
+                    if (!containsKey(GH_CLI_FEATURE_ID)) {
+                        put(GH_CLI_FEATURE_ID, defaultLatestFeature)
+                    }
+                    if (!containsKey(NODE_FEATURE_ID)) {
+                        put(NODE_FEATURE_ID, defaultLatestFeature)
                     }
                 }
                 mutable["features"] = JsonObject(mergedFeatures)
+
+                if (existingRemoteUser.isEmpty() || existingRemoteUser == "codespace" || shouldUseStandardDockerfile) {
+                    mutable["remoteUser"] = JsonPrimitive("vscode")
+                }
 
                 val existingStart = cleanLegacyHookChain(rawStart)
                 mutable["postStartCommand"] = JsonPrimitive(
@@ -163,13 +200,16 @@ USER codespace
 
         val fresh = buildJsonObject {
             put("name", "Codespace")
-            put("image", FAST_PREBUILT_IMAGE)
+            put("build", defaultBuildObj)
             put(
                 "features",
                 buildJsonObject {
-                    put(SSHD_FEATURE_ID, defaultSshdFeature)
+                    put(SSHD_FEATURE_ID, defaultLatestFeature)
+                    put(GH_CLI_FEATURE_ID, defaultLatestFeature)
+                    put(NODE_FEATURE_ID, defaultLatestFeature)
                 }
             )
+            put("remoteUser", "vscode")
             put("postStartCommand", hookCmd)
         }
         return prettyJson.encodeToString(JsonObject.serializer(), fresh) + "\n"
@@ -210,11 +250,11 @@ USER codespace
         appendLine("# Codespace Persistent State (`.persist/`)")
         appendLine()
         appendLine("- **Repository Visibility:** ${if (isPrivateRepo) "Private" else "Public (AES-256 secret protection enforced)"}")
-        appendLine("- **DevContainer + SSH:** `.devcontainer/devcontainer.json` uses `mcr.microsoft.com/devcontainers/base:ubuntu-24.04` with the official `ghcr.io/devcontainers/features/sshd:1` feature and non-blocking `postStartCommand: \"bash .devcontainer/boot.sh\"`.")
+        appendLine("- **DevContainer + Tools:** `.devcontainer/Dockerfile` (`ubuntu-24.04` with `python3`, `sqlite3`, `openssh-server`, `ca-certificates`, `curl`) + features `sshd:1`, `github-cli:1`, `node:1`, `" + "\"remoteUser\": \"vscode\"" + "`, and non-blocking `postStartCommand: \"bash .devcontainer/boot.sh\"`.")
         appendLine("- **Unified Persistence System:** Powered by `.devcontainer/boot.sh`, `restore.sh`, `backup.sh`, `shell-hook.sh`, and `auto-backup-loop.sh` (sync interval: 300s + detached boot, shell-exit, and manual sync).")
         appendLine("- **`.persist/home.tar.gz` & `root.tar.gz`:** Full verified archives of `\$HOME` (including `~/.local/bin`, `~/.opencode`, `~/.npm-global` + global npm `node_modules`, `~/.nvm`, `~/.cargo/bin`, `~/.bun`, OpenCode `opencode.db` via atomic `sqlite3 .backup`) and `/root`, excluding only caches, Trash, temp files, and sockets.")
         appendLine("- **`secrets.enc`:** AES-256-PBKDF2 encrypted auth tokens and private SSH keys (`CODESPACE_PERSIST_KEY`).")
-        appendLine("- **Isolated Worktree Push:** `backup.sh` commits and pushes `.persist/` via a temporary git worktree + `GIT_INDEX_FILE` so dirty workspaces and user staged changes never block syncs.")
+        appendLine("- **Isolated Worktree Push:** `backup.sh` commits and pushes `.persist/` via a temporary git worktree + `GIT_INDEX_FILE` to both target branch and `refs/persist/latest` so dirty workspaces never block syncs.")
     }
 
     private const val PERSIST_GITIGNORE = """# Never commit staging, locks, or unencrypted secret temp files
@@ -234,6 +274,39 @@ REPO_ROOT="$(cd "${'$'}SCRIPT_DIR/.." && pwd)"
 
 chmod +x "${'$'}SCRIPT_DIR"/*.sh 2>/dev/null || true
 
+resolve_active_home() {
+  local _uid _uname _p_home
+  _uid="${'$'}(id -u)"
+  _uname="${'$'}(id -un 2>/dev/null || true)"
+  if [ -n "${'$'}{HOME:-}" ] && [ "${'$'}HOME" != "/" ] && [ -d "${'$'}HOME" ]; then
+    if [ "${'$'}_uid" -ne 0 ] || [ "${'$'}HOME" != "/root" ]; then
+      printf '%s\n' "${'$'}HOME"
+      return 0
+    fi
+  fi
+  _p_home="${'$'}(getent passwd "${'$'}_uid" 2>/dev/null | cut -d: -f6 || true)"
+  if [ -n "${'$'}_p_home" ] && [ -d "${'$'}_p_home" ] && { [ "${'$'}_uid" -ne 0 ] || [ "${'$'}_p_home" != "/root" ]; }; then
+    printf '%s\n' "${'$'}_p_home"
+    return 0
+  fi
+  for _u in "${'$'}{SUDO_USER:-}" "${'$'}{REMOTE_USER:-}" "${'$'}{GITHUB_USER:-}" "${'$'}_uname" vscode codespace node; do
+    if [ -n "${'$'}_u" ] && [ "${'$'}_u" != "root" ] && [ -d "/home/${'$'}_u" ]; then
+      printf '/home/%s\n' "${'$'}_u"
+      return 0
+    fi
+  done
+  for _hd in /home/*; do
+    if [ -d "${'$'}_hd" ] && [ "${'$'}(basename "${'$'}_hd")" != "lost+found" ]; then
+      printf '%s\n' "${'$'}_hd"
+      return 0
+    fi
+  done
+  printf '%s\n' "${'$'}{HOME:-/home/vscode}"
+}
+
+HOME="${'$'}(resolve_active_home)"
+export HOME
+
 # Retire legacy conflicting scripts/processes without touching system sshd
 if command -v pkill >/dev/null 2>&1; then
   pkill -f "\.persist/(auto-backup|sync)\.sh" 2>/dev/null || true
@@ -245,10 +318,49 @@ rm -f \
   "${'$'}SCRIPT_DIR/setup-ssh.sh" \
   "${'$'}SCRIPT_DIR/post-start.sh" 2>/dev/null || true
 
-# Non-interactive git auth when GITHUB_TOKEN is available
+# Persist token env vars securely into user config when supplied by Codespaces secrets (never echoed)
+PERSIST_CFG_DIR="${'$'}HOME/.config/codespace-persist"
+umask 077
+mkdir -p "${'$'}PERSIST_CFG_DIR" 2>/dev/null || true
+if [ -n "${'$'}{CODESPACE_PERSIST_KEY:-}" ] && [ ! -s "${'$'}PERSIST_CFG_DIR/key" ]; then
+  printf '%s' "${'$'}CODESPACE_PERSIST_KEY" > "${'$'}PERSIST_CFG_DIR/key" 2>/dev/null || true
+  chmod 600 "${'$'}PERSIST_CFG_DIR/key" 2>/dev/null || true
+fi
+_ENV_GIT_TOKEN="${'$'}{CODESPACE_GIT_TOKEN:-${'$'}{GITHUB_TOKEN:-}}"
+if [ -n "${'$'}_ENV_GIT_TOKEN" ] && [ ! -s "${'$'}PERSIST_CFG_DIR/git-token" ]; then
+  printf '%s' "${'$'}_ENV_GIT_TOKEN" > "${'$'}PERSIST_CFG_DIR/git-token" 2>/dev/null || true
+  chmod 600 "${'$'}PERSIST_CFG_DIR/git-token" 2>/dev/null || true
+fi
+
+# Configure non-interactive git credential helper via x-access-token (never logs raw tokens)
+CRED_HELPER="${'$'}PERSIST_CFG_DIR/git-cred-helper.sh"
+cat > "${'$'}CRED_HELPER" <<'CREDEOF' 2>/dev/null || true
+#!/usr/bin/env bash
+_tok="${'$'}{GITHUB_TOKEN:-${'$'}{CODESPACE_GIT_TOKEN:-}}"
+if [ -z "${'$'}{_tok}" ] && [ -r "${'$'}{HOME}/.config/codespace-persist/git-token" ]; then
+  _tok="$(tr -d '\r\n' < "${'$'}{HOME}/.config/codespace-persist/git-token" 2>/dev/null || true)"
+fi
+if [ -z "${'$'}{_tok}" ]; then
+  for _tf in /home/*/.config/codespace-persist/git-token /root/.config/codespace-persist/git-token; do
+    if [ -r "${'$'}{_tf}" ]; then
+      _tok="$(tr -d '\r\n' < "${'$'}{_tf}" 2>/dev/null || true)"
+      [ -n "${'$'}{_tok}" ] && break
+    fi
+  done
+fi
+if [ -n "${'$'}{_tok}" ]; then
+  printf 'username=x-access-token\npassword=%s\n' "${'$'}{_tok}"
+fi
+CREDEOF
+chmod 700 "${'$'}CRED_HELPER" 2>/dev/null || true
+
 export GIT_TERMINAL_PROMPT=0
 if command -v git >/dev/null 2>&1; then
-  git config --global credential.helper '!f() { [ -n "${'$'}{GITHUB_TOKEN:-}" ] && { echo "username=x-access-token"; echo "password=${'$'}{GITHUB_TOKEN}"; }; }; f' 2>/dev/null || true
+  if [ -x "${'$'}CRED_HELPER" ]; then
+    git config --global credential.helper "${'$'}CRED_HELPER" 2>/dev/null || true
+  else
+    git config --global credential.helper '!f() { _t="${'$'}{GITHUB_TOKEN:-${'$'}{CODESPACE_GIT_TOKEN:-}}"; [ -n "${'$'}_t" ] && { echo "username=x-access-token"; echo "password=${'$'}_t"; }; }; f' 2>/dev/null || true
+  fi
 fi
 
 # Idempotently wire shell-hook.sh into .bashrc, .profile, and .zshrc
@@ -452,12 +564,12 @@ mkdir -p "${'$'}PERSIST_DIR/.tmp"
 
 # Resolve active Codespace user's real HOME dynamically (never hardcode usernames)
 if [ -z "${'$'}{HOME:-}" ] || [ "${'$'}HOME" = "/" ]; then
-  HOME="$(getent passwd "${'$'}(id -un 2>/dev/null || echo codespace)" 2>/dev/null | cut -d: -f6 || echo /home/codespace)"
+  HOME="$(getent passwd "${'$'}(id -u 2>/dev/null || echo 1000)" 2>/dev/null | cut -d: -f6 || echo /home/vscode)"
   export HOME
 fi
 if [ "${'$'}(id -u)" -eq 0 ]; then
   _FOUND_HOME=""
-  for _u in "${'$'}{SUDO_USER:-}" "${'$'}{GITHUB_USER:-}" codespace vscode node; do
+  for _u in "${'$'}{SUDO_USER:-}" "${'$'}{REMOTE_USER:-}" "${'$'}{GITHUB_USER:-}" vscode codespace node; do
     if [ -n "${'$'}_u" ] && [ "${'$'}_u" != "root" ] && [ -d "/home/${'$'}_u" ]; then
       _FOUND_HOME="/home/${'$'}_u"
       break
@@ -820,7 +932,18 @@ cd "${'$'}REPO_ROOT"
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   export GIT_TERMINAL_PROMPT=0
   export GCM_INTERACTIVE=never
-  GIT_AUTH_TOKEN="${'$'}{GITHUB_TOKEN:-}"
+  GIT_AUTH_TOKEN="${'$'}{CODESPACE_GIT_TOKEN:-${'$'}{GITHUB_TOKEN:-}}"
+  if [ -z "${'$'}GIT_AUTH_TOKEN" ] && [ -r "${'$'}HOME/.config/codespace-persist/git-token" ]; then
+    GIT_AUTH_TOKEN="$(tr -d '\r\n' < "${'$'}HOME/.config/codespace-persist/git-token" 2>/dev/null || true)"
+  fi
+  if [ -z "${'$'}GIT_AUTH_TOKEN" ]; then
+    for _tf in /home/*/.config/codespace-persist/git-token /root/.config/codespace-persist/git-token; do
+      if [ -r "${'$'}_tf" ]; then
+        GIT_AUTH_TOKEN="$(tr -d '\r\n' < "${'$'}_tf" 2>/dev/null || true)"
+        [ -n "${'$'}GIT_AUTH_TOKEN" ] && break
+      fi
+    done
+  fi
   if [ -z "${'$'}GIT_AUTH_TOKEN" ] && command -v gh >/dev/null 2>&1; then
     GIT_AUTH_TOKEN="$(gh auth token 2>/dev/null || true)"
   fi
@@ -829,7 +952,7 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     local _cred_args=()
     if [ -n "${'$'}GIT_AUTH_TOKEN" ]; then
       export _PERSIST_GIT_TOKEN="${'$'}GIT_AUTH_TOKEN"
-      _cred_args=(-c credential.helper='!f() { echo "username=x-access-token"; echo "password=${'$'}_PERSIST_GIT_TOKEN"; }; f')
+      _cred_args=(-c credential.helper= -c credential.helper='!f() { echo "username=x-access-token"; echo "password=${'$'}_PERSIST_GIT_TOKEN"; }; f')
     fi
     if command -v timeout >/dev/null 2>&1; then
       GIT_TERMINAL_PROMPT=0 timeout 25 git "${'$'}{_cred_args[@]}" "${'$'}@" </dev/null >/dev/null 2>&1
@@ -933,6 +1056,7 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
       if [ "${'$'}HAS_ORIGIN" -eq 1 ]; then
         if run_git_net push origin "${'$'}COMMIT_SHA:refs/heads/${'$'}TARGET_BRANCH"; then
           git -C "${'$'}REPO_ROOT" update-ref "refs/remotes/origin/${'$'}TARGET_BRANCH" "${'$'}COMMIT_SHA" 2>/dev/null || true
+          run_git_net push -f origin "${'$'}COMMIT_SHA:refs/persist/latest" || true
           PUSHED=1
         else
           # Remote moved concurrently; fetch latest origin target and replay cleanly in isolated worktree
@@ -943,6 +1067,7 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
             git -C "${'$'}REPO_ROOT" update-ref refs/persist/latest "${'$'}RETRY_COMMIT" 2>/dev/null || true
             if run_git_net push origin "${'$'}RETRY_COMMIT:refs/heads/${'$'}TARGET_BRANCH"; then
               git -C "${'$'}REPO_ROOT" update-ref "refs/remotes/origin/${'$'}TARGET_BRANCH" "${'$'}RETRY_COMMIT" 2>/dev/null || true
+              run_git_net push -f origin "${'$'}RETRY_COMMIT:refs/persist/latest" || true
               PUSHED=1
             fi
           fi
@@ -964,13 +1089,14 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
       if [ -n "${'$'}REPLAY_COMMIT" ] && run_git_net push origin "${'$'}REPLAY_COMMIT:refs/heads/${'$'}TARGET_BRANCH"; then
         git -C "${'$'}REPO_ROOT" update-ref refs/persist/latest "${'$'}REPLAY_COMMIT" 2>/dev/null || true
         git -C "${'$'}REPO_ROOT" update-ref "refs/remotes/origin/${'$'}TARGET_BRANCH" "${'$'}REPLAY_COMMIT" 2>/dev/null || true
+        run_git_net push -f origin "${'$'}REPLAY_COMMIT:refs/persist/latest" || true
         PUSHED=1
       fi
     fi
   fi
 fi
 
-log "Backup complete (reason=${'$'}REASON, updated=${'$'}NEEDS_SNAPSHOT, secrets=${'$'}SECRETS_INCLUDED, root=${'$'}ROOT_CAPTURED)"
+log "Backup complete (reason=${'$'}REASON, updated=${'$'}NEEDS_SNAPSHOT, secrets=${'$'}SECRETS_INCLUDED, root=${'$'}ROOT_CAPTURED, pushed=${'$'}{PUSHED:-0})"
 """
 
     private const val RESTORE_SH = """#!/usr/bin/env bash
@@ -997,7 +1123,7 @@ OPENCODE_BACKUP_DIR="${'$'}REPO_ROOT/opencode-backup"
 
 # Resolve active Codespace user HOME dynamically
 if [ -z "${'$'}{HOME:-}" ] || [ "${'$'}HOME" = "/" ]; then
-  HOME="$(getent passwd "${'$'}(id -un 2>/dev/null || echo codespace)" 2>/dev/null | cut -d: -f6 || echo /home/codespace)"
+  HOME="$(getent passwd "${'$'}(id -u 2>/dev/null || echo 1000)" 2>/dev/null | cut -d: -f6 || echo /home/vscode)"
   export HOME
 fi
 

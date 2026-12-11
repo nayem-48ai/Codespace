@@ -1589,6 +1589,54 @@ class SshBridgeManager {
         }
     }
 
+    suspend fun executeCommandWithStdin(
+        command: String,
+        stdinBytes: ByteArray,
+        onLine: (text: String, isError: Boolean) -> Unit
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            val activeSession = requireSession()
+            val exec = activeSession.openChannel("exec") as ChannelExec
+            exec.setCommand(command)
+            exec.inputStream = ByteArrayInputStream(stdinBytes)
+            val stdout = exec.inputStream
+            val stderr = exec.errStream
+            try {
+                exec.connect(10_000)
+                val outReader = BufferedReader(InputStreamReader(stdout, Charsets.UTF_8))
+                val errReader = BufferedReader(InputStreamReader(stderr, Charsets.UTF_8))
+
+                while (true) {
+                    while (outReader.ready()) {
+                        val line = outReader.readLine() ?: break
+                        onLine(line, false)
+                    }
+                    while (errReader.ready()) {
+                        val line = errReader.readLine() ?: break
+                        onLine(line, true)
+                    }
+                    if (exec.isClosed) {
+                        var line = outReader.readLine()
+                        while (line != null) {
+                            onLine(line, false)
+                            line = outReader.readLine()
+                        }
+                        var errLine = errReader.readLine()
+                        while (errLine != null) {
+                            onLine(errLine, true)
+                            errLine = errReader.readLine()
+                        }
+                        break
+                    }
+                    Thread.sleep(50)
+                }
+                exec.exitStatus
+            } finally {
+                exec.disconnect()
+            }
+        }
+    }
+
     suspend fun authorizeLocalPublicKeysOnRemote(publicKeys: List<String>): Result<Int> {
         val cleanKeys = publicKeys.map { it.trim() }.filter { it.isNotBlank() }.distinct()
         if (cleanKeys.isEmpty()) return Result.success(0)
@@ -1597,7 +1645,7 @@ class SshBridgeManager {
             "(grep -Fqx $q \"\$AUTH\" 2>/dev/null || printf '%s\\n' $q >> \"\$AUTH\")"
         }
         val cmd = """
-            for h in "${'$'}HOME" /home/codespace /home/vscode /home/node /root; do
+            for h in "${'$'}HOME" /home/vscode /home/codespace /home/node /root; do
               [ -d "${'$'}h" ] && [ -w "${'$'}h" ] || continue
               chmod go-w "${'$'}h" 2>/dev/null || true
               mkdir -p "${'$'}h/.ssh" 2>/dev/null || continue

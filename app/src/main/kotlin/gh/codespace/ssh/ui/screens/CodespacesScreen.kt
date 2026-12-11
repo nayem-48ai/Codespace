@@ -950,7 +950,7 @@ private fun CreateCodespaceDialog(
     var branchText by remember { mutableStateOf("") }
     var newRepoName by remember { mutableStateOf("") }
     var newRepoPrivate by remember { mutableStateOf(true) }
-    var autoInjectPersist by remember { mutableStateOf(false) }
+    var autoInjectPersist by remember { mutableStateOf(true) }
     var selectedMachineName by remember { mutableStateOf<String?>(null) }
     var selectedDevcontainerPath by remember { mutableStateOf<String?>(null) }
     var selectedLocation by remember { mutableStateOf<String?>(null) }
@@ -1256,7 +1256,7 @@ private fun CreateCodespaceDialog(
                                 style = MaterialTheme.typography.labelLarge
                             )
                             Text(
-                                text = "Optional: sync .persist/ snapshots on shell exit & every 15 min without touching workspace files.",
+                                text = "Auto-sync .persist/ snapshots on boot, exit & every 5 min with encrypted secrets and Dockerfile tools.",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
