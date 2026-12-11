@@ -100,7 +100,7 @@ fun LoginScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(168.dp),
+                        .height(160.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Image(
@@ -115,8 +115,8 @@ fun LoginScreen(
                             .background(
                                 Brush.verticalGradient(
                                     colors = listOf(
-                                        MaterialTheme.colorScheme.background.copy(alpha = 0.45f),
-                                        MaterialTheme.colorScheme.surface.copy(alpha = 0.90f)
+                                        MaterialTheme.colorScheme.background.copy(alpha = 0.50f),
+                                        MaterialTheme.colorScheme.surface.copy(alpha = 0.88f)
                                     )
                                 )
                             )
@@ -124,25 +124,10 @@ fun LoginScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 20.dp, vertical = 16.dp),
+                            .padding(horizontal = 24.dp, vertical = 20.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically)
                     ) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.78f),
-                            shape = RoundedCornerShape(999.dp),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
-                        ) {
-                            Text(
-                                text = "AUTO-TUNNELED CLOUD SHELL",
-                                fontFamily = MonoFontFamily,
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                letterSpacing = 1.sp,
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
-                            )
-                        }
                         Text(
                             text = "Codespace",
                             style = MaterialTheme.typography.headlineMedium,
@@ -152,8 +137,8 @@ fun LoginScreen(
                         )
                         Text(
                             text = "Cloud Terminal & SFTP Workspace",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.primary,
                             textAlign = TextAlign.Center
                         )
                     }
