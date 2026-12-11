@@ -398,7 +398,7 @@ object GitHubCodespacesClient {
         machine: String? = null,
         devcontainerPath: String? = null,
         location: String? = null,
-        idleTimeoutMinutes: Int? = null
+        idleTimeoutMinutes: Int? = 240
     ): ApiResult<CodespaceInfo> = withContext(Dispatchers.IO) {
         val parts = repoFullName.trim().split("/")
         if (parts.size != 2 || parts[0].isBlank() || parts[1].isBlank()) {

@@ -15,10 +15,11 @@ data class RepoTemplateFile(
 
 object CodespacePersistenceTemplates {
 
-    const val MARKER_VERSION = "5"
+    const val MARKER_VERSION = "6"
     private val prettyJson = Json { prettyPrint = true }
 
     internal const val FAST_PREBUILT_IMAGE = "mcr.microsoft.com/devcontainers/base:ubuntu-24.04"
+    internal const val SSHD_FEATURE_ID = "ghcr.io/devcontainers/features/sshd:1"
 
     internal const val LEGACY_V4_DOCKERFILE = """FROM mcr.microsoft.com/devcontainers/universal:2
 
@@ -93,6 +94,9 @@ USER codespace
 
     internal fun mergeDevcontainerJson(existingJson: String?): String {
         val hookCmd = "bash .devcontainer/boot.sh"
+        val defaultSshdFeature = buildJsonObject {
+            put("version", "latest")
+        }
         if (!existingJson.isNullOrBlank()) {
             val stripped = stripJsonLineComments(existingJson)
             val parsed = runCatching { Json.parseToJsonElement(stripped).jsonObject }.getOrNull()
@@ -128,6 +132,14 @@ USER codespace
                     mutable["image"] = JsonPrimitive(FAST_PREBUILT_IMAGE)
                 }
 
+                val existingFeatures = runCatching { mutable["features"]?.jsonObject }.getOrNull()
+                val mergedFeatures = (existingFeatures?.toMutableMap() ?: mutableMapOf()).apply {
+                    if (!containsKey(SSHD_FEATURE_ID)) {
+                        put(SSHD_FEATURE_ID, defaultSshdFeature)
+                    }
+                }
+                mutable["features"] = JsonObject(mergedFeatures)
+
                 val existingStart = cleanLegacyHookChain(rawStart)
                 mutable["postStartCommand"] = JsonPrimitive(
                     when {
@@ -152,6 +164,12 @@ USER codespace
         val fresh = buildJsonObject {
             put("name", "Codespace")
             put("image", FAST_PREBUILT_IMAGE)
+            put(
+                "features",
+                buildJsonObject {
+                    put(SSHD_FEATURE_ID, defaultSshdFeature)
+                }
+            )
             put("postStartCommand", hookCmd)
         }
         return prettyJson.encodeToString(JsonObject.serializer(), fresh) + "\n"
@@ -192,17 +210,16 @@ USER codespace
         appendLine("# Codespace Persistent State (`.persist/`)")
         appendLine()
         appendLine("- **Repository Visibility:** ${if (isPrivateRepo) "Private" else "Public (AES-256 secret protection enforced)"}")
-        appendLine("- **Non-Blocking Boot:** `.devcontainer/devcontainer.json` uses `mcr.microsoft.com/devcontainers/base:ubuntu-24.04` and `postStartCommand: \"bash .devcontainer/boot.sh\"` (<150ms, never modifies `/etc/ssh/sshd_config` or starts a conflicting `sshd`).")
+        appendLine("- **DevContainer + SSH:** `.devcontainer/devcontainer.json` uses `mcr.microsoft.com/devcontainers/base:ubuntu-24.04` with the official `ghcr.io/devcontainers/features/sshd:1` feature and non-blocking `postStartCommand: \"bash .devcontainer/boot.sh\"`.")
         appendLine("- **Unified Persistence System:** Powered by `.devcontainer/boot.sh`, `restore.sh`, `backup.sh`, `shell-hook.sh`, and `auto-backup-loop.sh` (sync interval: 300s + detached boot, shell-exit, and manual sync).")
-        appendLine("- **`.persist/home.tar.gz`:** Full verified archive of `\$HOME` (all user files, CLI binaries & runtimes in `~/.local/bin`, `~/.opencode`, `~/.npm-global`, `~/.nvm`, `~/.cargo/bin`, `~/.bun`, plus OpenCode `opencode.db` via atomic `sqlite3 .backup`, Codex, Gemini, Claude, and `gh` configs), excluding caches, `node_modules`, temp files, and sockets.")
+        appendLine("- **`.persist/home.tar.gz` & `root.tar.gz`:** Full verified archives of `\$HOME` (including `~/.local/bin`, `~/.opencode`, `~/.npm-global` + global npm `node_modules`, `~/.nvm`, `~/.cargo/bin`, `~/.bun`, OpenCode `opencode.db` via atomic `sqlite3 .backup`) and `/root`, excluding only caches, Trash, temp files, and sockets.")
         appendLine("- **`secrets.enc`:** AES-256-PBKDF2 encrypted auth tokens and private SSH keys (`CODESPACE_PERSIST_KEY`).")
-        appendLine("- **Clean Git Index:** `backup.sh` commits only `.persist/` via a temporary `GIT_INDEX_FILE` so your workspace git index is never polluted.")
+        appendLine("- **Isolated Worktree Push:** `backup.sh` commits and pushes `.persist/` via a temporary git worktree + `GIT_INDEX_FILE` so dirty workspaces and user staged changes never block syncs.")
     }
 
     private const val PERSIST_GITIGNORE = """# Never commit staging, locks, or unencrypted secret temp files
 .tmp/
 .lock
-.last-tree-digest
 *.tmp
 *.part
 raw-secrets/
@@ -273,8 +290,15 @@ if [ "${'$'}(id -u)" -eq 0 ]; then
   done
 fi
 
-# Detach startup restore + initial post-start snapshot so boot.sh returns in <150ms
+# Detach sqlite3 setup, startup restore, and initial post-start snapshot so boot.sh returns in <150ms
 nohup bash -c '
+  if ! command -v sqlite3 >/dev/null 2>&1; then
+    if [ "$(id -u)" -eq 0 ]; then
+      apt-get update -qq >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sqlite3 >/dev/null 2>&1 || true
+    elif command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+      sudo -n apt-get update -qq >/dev/null 2>&1 && sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sqlite3 >/dev/null 2>&1 || true
+    fi
+  fi
   bash "${'$'}1/restore.sh" --startup
   bash "${'$'}1/backup.sh" --quiet --reason=post-start
 ' _ "${'$'}SCRIPT_DIR" </dev/null >>/tmp/codespace-persist.log 2>&1 &
@@ -314,11 +338,24 @@ if [ -z "${'$'}{CODESPACE_PERSIST_KEY:-}" ] && [ -r "${'$'}KEY_FILE" ]; then
   export CODESPACE_PERSIST_KEY="${'$'}(tr -d '\r\n' < "${'$'}KEY_FILE")"
 fi
 
-# Auto-trigger idempotent startup restore if this container boot has not yet restored for this user
+_codespace_boot_marker_path() {
+  local uid
+  uid="$(id -u)"
+  if [ -w /run ]; then
+    printf '/run/codespace-persist.booted.%s\n' "${'$'}uid"
+  elif [ -d /run/codespace-persist ] && [ -w /run/codespace-persist ]; then
+    printf '/run/codespace-persist/booted.%s\n' "${'$'}uid"
+  elif [ -d /run/lock ] && [ -w /run/lock ]; then
+    printf '/run/lock/codespace-persist.booted.%s\n' "${'$'}uid"
+  else
+    printf '/tmp/codespace-persist.booted.%s\n' "${'$'}uid"
+  fi
+}
+
+# Auto-trigger idempotent startup restore if tmpfs /run boot marker is absent for this container start
 if [ -n "${'$'}{CODESPACE_PERSIST_REPO_ROOT:-}" ] && [ -f "${'$'}CODESPACE_PERSIST_REPO_ROOT/.devcontainer/restore.sh" ]; then
-  _CS_BOOT_SIG="$(hostname 2>/dev/null || echo 'cs'):$(stat -c '%Y' /proc/1 2>/dev/null || echo '0')"
-  _CS_STAMP="/tmp/codespace-persist-restored.${'$'}(id -u)"
-  if [ ! -f "${'$'}_CS_STAMP" ] || [ "$(cat "${'$'}_CS_STAMP" 2>/dev/null || true)" != "${'$'}_CS_BOOT_SIG" ]; then
+  _CS_STAMP="$(_codespace_boot_marker_path)"
+  if [ ! -f "${'$'}_CS_STAMP" ] && [ ! -f "/run/codespace-persist.booted.${'$'}(id -u)" ] && [ ! -f "/run/codespace-persist.booted" ]; then
     nohup bash "${'$'}CODESPACE_PERSIST_REPO_ROOT/.devcontainer/restore.sh" --startup </dev/null >>/tmp/codespace-persist.log 2>&1 &
   fi
 fi
@@ -341,9 +378,14 @@ persist-status() {
       _daemon="running (pid=${'$'}_pid)"
     fi
   fi
-  local _stamp="/tmp/codespace-persist-restored.${'$'}(id -u)"
+  local _stamp
+  _stamp="$(_codespace_boot_marker_path)"
   local _restored="no"
-  [ -f "${'$'}_stamp" ] && _restored="yes ($(cat "${'$'}_stamp" 2>/dev/null || true))"
+  if [ -f "${'$'}_stamp" ]; then
+    _restored="yes (${'$'}(cat "${'$'}_stamp" 2>/dev/null || true))"
+  elif [ -f "/run/codespace-persist.booted" ]; then
+    _restored="yes (${'$'}(cat /run/codespace-persist.booted 2>/dev/null || true))"
+  fi
   printf 'daemon: %s\n' "${'$'}_daemon"
   printf 'restored: %s\n' "${'$'}_restored"
   if [ -n "${'$'}{CODESPACE_PERSIST_REPO_ROOT:-}" ] && [ -f "${'$'}CODESPACE_PERSIST_REPO_ROOT/.persist/manifest.json" ]; then
@@ -469,7 +511,12 @@ if ! flock -n 9; then
 fi
 
 STAGE="$(mktemp -d "${'$'}PERSIST_DIR/.tmp/stage.XXXXXX")"
+TMP_WT="${'$'}STAGE/wt"
 cleanup() {
+  if [ -d "${'$'}TMP_WT" ] && git -C "${'$'}REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    git -C "${'$'}REPO_ROOT" worktree remove --force "${'$'}TMP_WT" >/dev/null 2>&1 || true
+    git -C "${'$'}REPO_ROOT" worktree prune >/dev/null 2>&1 || true
+  fi
   rm -rf "${'$'}STAGE" "${'$'}PERSIST_DIR"/*.tmp 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
@@ -484,8 +531,9 @@ done
 find /tmp -maxdepth 1 -type f -name '*.out' -mtime +1 -delete 2>/dev/null || true
 
 STAGE_HOME="${'$'}STAGE/home"
+STAGE_ROOT="${'$'}STAGE/root"
 SECRET_HOME="${'$'}STAGE/secrets/home"
-mkdir -p "${'$'}STAGE_HOME" "${'$'}SECRET_HOME"
+mkdir -p "${'$'}STAGE_HOME" "${'$'}STAGE_ROOT" "${'$'}SECRET_HOME"
 
 copy_nonempty_file() {
   local rel="${'$'}1"
@@ -496,15 +544,14 @@ copy_nonempty_file() {
   cp -a "${'$'}src" "${'$'}dst_base/${'$'}rel" 2>/dev/null || true
 }
 
-# Build dynamic exclusion list for transient caches, node_modules, sockets, temp files, & secrets
+# Build dynamic exclusion list ONLY for caches, Trash, sockets, temp files, .persist, raw WAL, and sensitive auth/SSH secrets
+# IMPORTANT: Never exclude node_modules globally inside HOME so ~/.npm-global/lib/node_modules CLIs (codex, claude, gemini) survive!
 EXCLUDES_FILE="${'$'}STAGE/home.excludes"
 cat > "${'$'}EXCLUDES_FILE" <<'EXEOF'
 .cache
 .cache/*
 .npm/_cacache
 .npm/_logs
-node_modules
-*/node_modules
 .local/share/Trash
 .local/share/opencode/log
 .cache/opencode/log
@@ -547,12 +594,43 @@ if [ -d "${'$'}HOME" ]; then
   )
 fi
 
-# 1. Stage ${'$'}HOME (preserves ~/.local/bin, ~/.opencode, ~/.npm-global, ~/.nvm, ~/.cargo/bin, ~/.bun, user files, AI configs/sessions)
+# 1. Stage ${'$'}HOME (preserves ~/.local/bin, ~/.opencode, ~/.npm-global + node_modules, ~/.nvm, ~/.cargo/bin, ~/.bun, user files, AI configs/sessions)
 if [ -d "${'$'}HOME" ]; then
   if command -v rsync >/dev/null 2>&1; then
     rsync -a --delete --max-size=95m --exclude-from="${'$'}EXCLUDES_FILE" "${'$'}HOME/" "${'$'}STAGE_HOME/" 2>/dev/null || true
   else
     tar --exclude-from="${'$'}EXCLUDES_FILE" -cf - -C "${'$'}HOME" . 2>/dev/null | tar -xf - -C "${'$'}STAGE_HOME" 2>/dev/null || true
+  fi
+fi
+
+# 1b. Stage /root if readable (directly or via sudo -n) so root tools, configs, and scripts also persist
+ROOT_CAPTURED="false"
+if [ "${'$'}HOME" != "/root" ] && [ -d /root ]; then
+  ROOT_EXCLUDES="${'$'}STAGE/root.excludes"
+  cat > "${'$'}ROOT_EXCLUDES" <<'REXEOF'
+.cache
+.cache/*
+.npm/_cacache
+.npm/_logs
+.local/share/Trash
+*.sock
+*.lock
+*.tmp
+*.part
+.ssh/id_*
+.ssh/*_key
+REXEOF
+  if [ -r /root ]; then
+    if command -v rsync >/dev/null 2>&1; then
+      rsync -a --max-size=95m --exclude-from="${'$'}ROOT_EXCLUDES" /root/ "${'$'}STAGE_ROOT/" 2>/dev/null || true
+    else
+      tar --exclude-from="${'$'}ROOT_EXCLUDES" -cf - -C /root . 2>/dev/null | tar -xf - -C "${'$'}STAGE_ROOT" 2>/dev/null || true
+    fi
+    [ -n "${'$'}(ls -A "${'$'}STAGE_ROOT" 2>/dev/null)" ] && ROOT_CAPTURED="true"
+  elif command -v sudo >/dev/null 2>&1 && sudo -n test -r /root 2>/dev/null; then
+    if sudo -n tar --exclude-from="${'$'}ROOT_EXCLUDES" -cf - -C /root . 2>/dev/null | tar -xf - -C "${'$'}STAGE_ROOT" 2>/dev/null; then
+      [ -n "${'$'}(ls -A "${'$'}STAGE_ROOT" 2>/dev/null)" ] && ROOT_CAPTURED="true"
+    fi
   fi
 fi
 
@@ -600,26 +678,29 @@ for cli in opencode codex claude gemini; do
 done
 mv -f "${'$'}CLI_MANIFEST_TMP" "${'$'}PERSIST_DIR/cli-packages.txt"
 
-# 3b. Diff-aware tree digest so periodic ticks skip redundant commits when nothing changed
+# 3b. Diff-aware tree digest (tracked in .persist/.last-tree-digest across rebuilds)
 DIGEST_FILE="${'$'}PERSIST_DIR/.last-tree-digest"
 compute_stage_digest() {
   if command -v python3 >/dev/null 2>&1; then
-    python3 - "${'$'}STAGE_HOME" "${'$'}PERSIST_DIR/cli-packages.txt" "${'$'}{PASSKEY:+1}" <<'PYEOF'
+    python3 - "${'$'}STAGE_HOME" "${'$'}STAGE_ROOT" "${'$'}PERSIST_DIR/cli-packages.txt" "${'$'}{PASSKEY:+1}" <<'PYEOF'
 import hashlib, os, sys
-root, cli_path, has_key = sys.argv[1], sys.argv[2], sys.argv[3]
+home_root, sys_root, cli_path, has_key = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 h = hashlib.sha256()
-for dirpath, dirnames, filenames in os.walk(root):
-    dirnames.sort()
-    rel_dir = os.path.relpath(dirpath, root)
-    for name in sorted(filenames):
-        p = os.path.join(dirpath, name)
-        rel = name if rel_dir == '.' else os.path.join(rel_dir, name)
-        try:
-            st = os.lstat(p)
-            link = os.readlink(p) if os.path.islink(p) else ''
-            h.update(f'{rel}|{st.st_mode}|{st.st_size}|{st.st_mtime_ns}|{link}\n'.encode('utf-8', 'surrogateescape'))
-        except OSError:
-            pass
+for tag, root in (('home', home_root), ('root', sys_root)):
+    if not os.path.isdir(root):
+        continue
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        rel_dir = os.path.relpath(dirpath, root)
+        for name in sorted(filenames):
+            p = os.path.join(dirpath, name)
+            rel = name if rel_dir == '.' else os.path.join(rel_dir, name)
+            try:
+                st = os.lstat(p)
+                link = os.readlink(p) if os.path.islink(p) else ''
+                h.update(f'{tag}:{rel}|{st.st_mode}|{st.st_size}|{st.st_mtime_ns}|{link}\n'.encode('utf-8', 'surrogateescape'))
+            except OSError:
+                pass
 if os.path.isfile(cli_path):
     try:
         h.update(open(cli_path, 'rb').read())
@@ -631,6 +712,7 @@ PYEOF
   else
     {
       (cd "${'$'}STAGE_HOME" && find . -type f -o -type l 2>/dev/null | LC_ALL=C sort | xargs -r ls -ln 2>/dev/null) || true
+      (cd "${'$'}STAGE_ROOT" && find . -type f -o -type l 2>/dev/null | LC_ALL=C sort | xargs -r ls -ln 2>/dev/null) || true
       cat "${'$'}PERSIST_DIR/cli-packages.txt" 2>/dev/null || true
       printf 'sec=%s\n' "${'$'}{PASSKEY:+1}"
     } | sha256sum | awk '{print ${'$'}1}'
@@ -642,11 +724,13 @@ PREV_DIGEST="$(cat "${'$'}DIGEST_FILE" 2>/dev/null || echo '')"
 NEEDS_SNAPSHOT=1
 if [ "${'$'}REASON" != "manual" ] && [ -n "${'$'}CUR_DIGEST" ] && [ "${'$'}CUR_DIGEST" = "${'$'}PREV_DIGEST" ] && \
    [ -s "${'$'}PERSIST_DIR/home.tar.gz" ] && [ -s "${'$'}PERSIST_DIR/manifest.json" ] && \
+   { [ "${'$'}ROOT_CAPTURED" != "true" ] || [ -s "${'$'}PERSIST_DIR/root.tar.gz" ]; } && \
    { [ -z "${'$'}PASSKEY" ] || [ -s "${'$'}PERSIST_DIR/secrets.enc" ]; }; then
   NEEDS_SNAPSHOT=0
 fi
 
 SECRETS_INCLUDED="false"
+ROOT_SHA=""
 if [ "${'$'}NEEDS_SNAPSHOT" -eq 1 ]; then
   # 4. Package verified .persist/home.tar.gz atomically (deterministic gzip header)
   HOME_TAR_TMP="${'$'}PERSIST_DIR/home.tar.gz.tmp"
@@ -654,6 +738,15 @@ if [ "${'$'}NEEDS_SNAPSHOT" -eq 1 ]; then
   tar -tzf "${'$'}HOME_TAR_TMP" >/dev/null
   mv -f "${'$'}HOME_TAR_TMP" "${'$'}PERSIST_DIR/home.tar.gz"
   HOME_SHA="${'$'}(sha256sum "${'$'}PERSIST_DIR/home.tar.gz" | awk '{print ${'$'}1}')"
+
+  # 4b. Package verified .persist/root.tar.gz when /root was captured
+  if [ "${'$'}ROOT_CAPTURED" = "true" ]; then
+    ROOT_TAR_TMP="${'$'}PERSIST_DIR/root.tar.gz.tmp"
+    GZIP=-n tar -czf "${'$'}ROOT_TAR_TMP" -C "${'$'}STAGE" root
+    tar -tzf "${'$'}ROOT_TAR_TMP" >/dev/null
+    mv -f "${'$'}ROOT_TAR_TMP" "${'$'}PERSIST_DIR/root.tar.gz"
+    ROOT_SHA="${'$'}(sha256sum "${'$'}PERSIST_DIR/root.tar.gz" | awk '{print ${'$'}1}')"
+  fi
 
   # Clean up legacy uncompressed mirror / core.tar.gz once verified home.tar.gz is written
   rm -f "${'$'}PERSIST_DIR/core.tar.gz" 2>/dev/null || true
@@ -702,13 +795,15 @@ if [ "${'$'}NEEDS_SNAPSHOT" -eq 1 ]; then
   MANIFEST_TMP="${'$'}PERSIST_DIR/manifest.json.tmp"
   cat > "${'$'}MANIFEST_TMP" <<EOF
 {
-  "version": 5,
+  "version": 6,
   "updatedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "reason": "${'$'}REASON",
   "host": "$(hostname 2>/dev/null || echo codespace)",
   "user": "$(id -un 2>/dev/null || echo codespace)",
   "repoPrivate": ${'$'}REPO_PRIVATE,
   "homeSha256": "${'$'}HOME_SHA",
+  "rootIncluded": ${'$'}ROOT_CAPTURED,
+  "rootSha256": "${'$'}ROOT_SHA",
   "secretsEncrypted": ${'$'}SECRETS_INCLUDED,
   "secretsSha256": "${'$'}SECRETS_SHA"
 }
@@ -719,7 +814,8 @@ else
   [ -s "${'$'}PERSIST_DIR/secrets.enc" ] && SECRETS_INCLUDED="true"
 fi
 
-# 7. Commit ONLY .persist/ using a temporary GIT_INDEX_FILE so the user's git index & working tree are never polluted
+# 7. Commit and push ONLY .persist/ using an isolated temporary git worktree + GIT_INDEX_FILE
+# This NEVER mutates the user's real .git/index or fails when the workspace has uncommitted edits!
 cd "${'$'}REPO_ROOT"
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   export GIT_TERMINAL_PROMPT=0
@@ -729,99 +825,152 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     GIT_AUTH_TOKEN="$(gh auth token 2>/dev/null || true)"
   fi
 
-  DID_COMMIT=0
-  if [ "${'$'}NEEDS_SNAPSHOT" -eq 1 ]; then
-    TMP_INDEX="${'$'}STAGE/git.index"
-    if git rev-parse --verify HEAD >/dev/null 2>&1; then
-      GIT_INDEX_FILE="${'$'}TMP_INDEX" git read-tree HEAD 2>/dev/null || : > "${'$'}TMP_INDEX"
+  run_git_net() {
+    local _cred_args=()
+    if [ -n "${'$'}GIT_AUTH_TOKEN" ]; then
+      export _PERSIST_GIT_TOKEN="${'$'}GIT_AUTH_TOKEN"
+      _cred_args=(-c credential.helper='!f() { echo "username=x-access-token"; echo "password=${'$'}_PERSIST_GIT_TOKEN"; }; f')
+    fi
+    if command -v timeout >/dev/null 2>&1; then
+      GIT_TERMINAL_PROMPT=0 timeout 25 git "${'$'}{_cred_args[@]}" "${'$'}@" </dev/null >/dev/null 2>&1
     else
-      : > "${'$'}TMP_INDEX"
+      GIT_TERMINAL_PROMPT=0 git "${'$'}{_cred_args[@]}" "${'$'}@" </dev/null >/dev/null 2>&1
     fi
+  }
 
-    GIT_INDEX_FILE="${'$'}TMP_INDEX" git rm -f -r --cached --ignore-unmatch \
-      .persist/sync.sh .persist/auto-backup.sh .persist/sync.log .persist/core.tar.gz .persist/home >/dev/null 2>&1 || true
-
-    for persist_file in \
-      .persist/home.tar.gz \
-      .persist/manifest.json \
-      .persist/.gitignore \
-      .persist/README.md \
-      .persist/secrets.enc \
-      .persist/cli-packages.txt; do
-      [ -f "${'$'}persist_file" ] && GIT_INDEX_FILE="${'$'}TMP_INDEX" git add -f -- "${'$'}persist_file" >/dev/null 2>&1 || true
-    done
-
-    NEEDS_TREE_COMMIT=0
-    if ! git rev-parse --verify HEAD >/dev/null 2>&1; then
-      [ -s "${'$'}TMP_INDEX" ] && NEEDS_TREE_COMMIT=1
-    elif ! GIT_INDEX_FILE="${'$'}TMP_INDEX" git diff-index --cached --quiet HEAD -- .persist; then
-      NEEDS_TREE_COMMIT=1
-    fi
-
-    if [ "${'$'}NEEDS_TREE_COMMIT" -eq 1 ]; then
-      NEW_TREE="$(GIT_INDEX_FILE="${'$'}TMP_INDEX" git write-tree 2>/dev/null || true)"
-      if [ -n "${'$'}NEW_TREE" ]; then
-        COMMIT_ARGS=(-m "chore(persist): sync snapshot (${'$'}REASON)")
-        if git rev-parse --verify HEAD >/dev/null 2>&1; then
-          COMMIT_ARGS+=(-p HEAD)
-        fi
-        NEW_COMMIT="$(git -c user.name="Codespace Persist" -c user.email="persist@codespace.local" commit-tree "${'$'}NEW_TREE" "${'$'}{COMMIT_ARGS[@]}" 2>/dev/null || true)"
-        if [ -n "${'$'}NEW_COMMIT" ]; then
-          git update-ref HEAD "${'$'}NEW_COMMIT" 2>/dev/null || true
-          git reset -q HEAD -- .persist >/dev/null 2>&1 || true
-          DID_COMMIT=1
-        fi
-      fi
-    fi
+  CUR_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo HEAD)"
+  TARGET_BRANCH="${'$'}CUR_BRANCH"
+  if [ "${'$'}TARGET_BRANCH" = "HEAD" ] || [ -z "${'$'}TARGET_BRANCH" ]; then
+    TARGET_BRANCH="$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's@^origin/@@' || true)"
+    [ -n "${'$'}TARGET_BRANCH" ] || TARGET_BRANCH="main"
   fi
 
+  HAS_ORIGIN=0
   if git remote get-url origin >/dev/null 2>&1; then
-    run_git_net() {
-      local _cred_args=()
-      if [ -n "${'$'}GIT_AUTH_TOKEN" ]; then
-        export _PERSIST_GIT_TOKEN="${'$'}GIT_AUTH_TOKEN"
-        _cred_args=(-c credential.helper='!f() { echo "username=x-access-token"; echo "password=${'$'}_PERSIST_GIT_TOKEN"; }; f')
-      fi
-      if command -v timeout >/dev/null 2>&1; then
-        GIT_TERMINAL_PROMPT=0 timeout 25 git "${'$'}{_cred_args[@]}" "${'$'}@" </dev/null >/dev/null 2>&1
-      else
-        GIT_TERMINAL_PROMPT=0 git "${'$'}{_cred_args[@]}" "${'$'}@" </dev/null >/dev/null 2>&1
-      fi
-    }
-    CUR_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo HEAD)"
-    TARGET_BRANCH="${'$'}CUR_BRANCH"
-    if [ "${'$'}TARGET_BRANCH" = "HEAD" ] || [ -z "${'$'}TARGET_BRANCH" ]; then
-      TARGET_BRANCH="$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's@^origin/@@' || true)"
-      [ -n "${'$'}TARGET_BRANCH" ] || TARGET_BRANCH="main"
+    HAS_ORIGIN=1
+    run_git_net fetch origin "${'$'}TARGET_BRANCH" || true
+  fi
+
+  choose_base_ref() {
+    if [ "${'$'}HAS_ORIGIN" -eq 1 ] && git show-ref --verify --quiet "refs/remotes/origin/${'$'}TARGET_BRANCH"; then
+      echo "refs/remotes/origin/${'$'}TARGET_BRANCH"
+    elif git rev-parse --verify HEAD >/dev/null 2>&1; then
+      echo "HEAD"
+    elif git show-ref --verify --quiet refs/persist/latest; then
+      echo "refs/persist/latest"
+    else
+      echo ""
     fi
-    NEEDS_PUSH="${'$'}DID_COMMIT"
-    if [ "${'$'}NEEDS_PUSH" -eq 0 ] && git show-ref --verify --quiet "refs/remotes/origin/${'$'}TARGET_BRANCH"; then
-      AHEAD_COUNT="$(git rev-list --count "refs/remotes/origin/${'$'}TARGET_BRANCH..HEAD" 2>/dev/null || echo 0)"
-      [ "${'$'}{AHEAD_COUNT:-0}" -gt 0 ] && NEEDS_PUSH=1
+  }
+
+  build_persist_commit() {
+    local base_ref="${'$'}1"
+    local tmp_index="${'$'}STAGE/git.index"
+    rm -f "${'$'}tmp_index" 2>/dev/null || true
+
+    if [ -d "${'$'}TMP_WT" ]; then
+      git -C "${'$'}REPO_ROOT" worktree remove --force "${'$'}TMP_WT" >/dev/null 2>&1 || true
+      rm -rf "${'$'}TMP_WT" 2>/dev/null || true
     fi
-    if [ "${'$'}NEEDS_PUSH" -eq 1 ]; then
-      if [ "${'$'}CUR_BRANCH" = "HEAD" ] || [ -z "${'$'}CUR_BRANCH" ]; then
-        if ! run_git_net push origin "HEAD:${'$'}TARGET_BRANCH"; then
+
+    if [ -n "${'$'}base_ref" ]; then
+      git -C "${'$'}REPO_ROOT" worktree add --detach --no-checkout "${'$'}TMP_WT" "${'$'}base_ref" >/dev/null 2>&1 || return 1
+      GIT_INDEX_FILE="${'$'}tmp_index" git -C "${'$'}TMP_WT" read-tree "${'$'}base_ref" 2>/dev/null || return 1
+    else
+      mkdir -p "${'$'}TMP_WT"
+      GIT_INDEX_FILE="${'$'}tmp_index" : > "${'$'}tmp_index"
+    fi
+
+    mkdir -p "${'$'}TMP_WT/.persist"
+    for pf in \
+      home.tar.gz \
+      root.tar.gz \
+      manifest.json \
+      secrets.enc \
+      .last-tree-digest \
+      cli-packages.txt \
+      .gitignore \
+      README.md; do
+      if [ -f "${'$'}PERSIST_DIR/${'$'}pf" ]; then
+        cp -a "${'$'}PERSIST_DIR/${'$'}pf" "${'$'}TMP_WT/.persist/${'$'}pf"
+      fi
+    done
+
+    local git_dir="${'$'}TMP_WT"
+    if [ -n "${'$'}base_ref" ]; then
+      GIT_INDEX_FILE="${'$'}tmp_index" git -C "${'$'}git_dir" rm -f -r --cached --ignore-unmatch \
+        .persist/sync.sh .persist/auto-backup.sh .persist/sync.log .persist/core.tar.gz .persist/home >/dev/null 2>&1 || true
+      for pf in home.tar.gz root.tar.gz manifest.json secrets.enc .last-tree-digest cli-packages.txt .gitignore README.md; do
+        [ -f "${'$'}git_dir/.persist/${'$'}pf" ] && GIT_INDEX_FILE="${'$'}tmp_index" git -C "${'$'}git_dir" add -f -- ".persist/${'$'}pf" >/dev/null 2>&1 || true
+      done
+      if GIT_INDEX_FILE="${'$'}tmp_index" git -C "${'$'}git_dir" diff-index --cached --quiet "${'$'}base_ref" -- .persist; then
+        echo ""
+        return 0
+      fi
+      local new_tree
+      new_tree="$(GIT_INDEX_FILE="${'$'}tmp_index" git -C "${'$'}git_dir" write-tree 2>/dev/null || true)"
+      [ -n "${'$'}new_tree" ] || return 1
+      git -C "${'$'}REPO_ROOT" -c user.name="Codespace Persist" -c user.email="persist@codespace.local" \
+        commit-tree "${'$'}new_tree" -p "${'$'}base_ref" -m "chore(persist): sync snapshot (${'$'}REASON)" 2>/dev/null || return 1
+    else
+      for pf in home.tar.gz root.tar.gz manifest.json secrets.enc .last-tree-digest cli-packages.txt .gitignore README.md; do
+        [ -f "${'$'}PERSIST_DIR/${'$'}pf" ] && GIT_INDEX_FILE="${'$'}tmp_index" git -C "${'$'}REPO_ROOT" add -f -- ".persist/${'$'}pf" >/dev/null 2>&1 || true
+      done
+      local new_tree
+      new_tree="$(GIT_INDEX_FILE="${'$'}tmp_index" git -C "${'$'}REPO_ROOT" write-tree 2>/dev/null || true)"
+      [ -n "${'$'}new_tree" ] || return 1
+      git -C "${'$'}REPO_ROOT" -c user.name="Codespace Persist" -c user.email="persist@codespace.local" \
+        commit-tree "${'$'}new_tree" -m "chore(persist): sync snapshot (${'$'}REASON)" 2>/dev/null || return 1
+    fi
+  }
+
+  PUSHED=0
+  if [ "${'$'}NEEDS_SNAPSHOT" -eq 1 ]; then
+    BASE_REF="$(choose_base_ref)"
+    COMMIT_SHA="$(build_persist_commit "${'$'}BASE_REF" || true)"
+    if [ -n "${'$'}COMMIT_SHA" ]; then
+      git -C "${'$'}REPO_ROOT" update-ref refs/persist/latest "${'$'}COMMIT_SHA" 2>/dev/null || true
+      if [ "${'$'}HAS_ORIGIN" -eq 1 ]; then
+        if run_git_net push origin "${'$'}COMMIT_SHA:refs/heads/${'$'}TARGET_BRANCH"; then
+          git -C "${'$'}REPO_ROOT" update-ref "refs/remotes/origin/${'$'}TARGET_BRANCH" "${'$'}COMMIT_SHA" 2>/dev/null || true
+          PUSHED=1
+        else
+          # Remote moved concurrently; fetch latest origin target and replay cleanly in isolated worktree
           run_git_net fetch origin "${'$'}TARGET_BRANCH" || true
-          if [ -z "$(git status --porcelain --untracked-files=no 2>/dev/null || true)" ]; then
-            run_git_net pull --rebase -X theirs origin "${'$'}TARGET_BRANCH" || git rebase --abort 2>/dev/null || true
+          RETRY_BASE="$(choose_base_ref)"
+          RETRY_COMMIT="$(build_persist_commit "${'$'}RETRY_BASE" || true)"
+          if [ -n "${'$'}RETRY_COMMIT" ]; then
+            git -C "${'$'}REPO_ROOT" update-ref refs/persist/latest "${'$'}RETRY_COMMIT" 2>/dev/null || true
+            if run_git_net push origin "${'$'}RETRY_COMMIT:refs/heads/${'$'}TARGET_BRANCH"; then
+              git -C "${'$'}REPO_ROOT" update-ref "refs/remotes/origin/${'$'}TARGET_BRANCH" "${'$'}RETRY_COMMIT" 2>/dev/null || true
+              PUSHED=1
+            fi
           fi
-          run_git_net push origin "HEAD:${'$'}TARGET_BRANCH" || log "Offline or push deferred (detached HEAD); local .persist snapshot preserved."
-        fi
-      else
-        if ! run_git_net push origin "HEAD:${'$'}TARGET_BRANCH"; then
-          run_git_net fetch origin "${'$'}TARGET_BRANCH" || true
-          if [ -z "$(git status --porcelain --untracked-files=no 2>/dev/null || true)" ]; then
-            run_git_net pull --rebase -X theirs origin "${'$'}TARGET_BRANCH" || git rebase --abort 2>/dev/null || true
+          if [ "${'$'}PUSHED" -eq 0 ]; then
+            run_git_net push -f origin "${'$'}COMMIT_SHA:refs/persist/latest" || true
+            log "Offline or push deferred; snapshot saved in refs/persist/latest."
           fi
-          run_git_net push origin "HEAD:${'$'}TARGET_BRANCH" || log "Offline or push deferred; local .persist snapshot preserved."
         fi
+      fi
+    fi
+  elif [ "${'$'}HAS_ORIGIN" -eq 1 ] && git show-ref --verify --quiet refs/persist/latest && \
+       git show-ref --verify --quiet "refs/remotes/origin/${'$'}TARGET_BRANCH"; then
+    # Retry pushing a deferred offline snapshot if refs/persist/latest has newer content than origin
+    LOCAL_PERSIST="$(git rev-parse refs/persist/latest 2>/dev/null || true)"
+    REMOTE_HEAD="$(git rev-parse "refs/remotes/origin/${'$'}TARGET_BRANCH" 2>/dev/null || true)"
+    if [ -n "${'$'}LOCAL_PERSIST" ] && [ -n "${'$'}REMOTE_HEAD" ] && \
+       ! git merge-base --is-ancestor "${'$'}LOCAL_PERSIST" "${'$'}REMOTE_HEAD" 2>/dev/null; then
+      REPLAY_COMMIT="$(build_persist_commit "${'$'}REMOTE_HEAD" || true)"
+      if [ -n "${'$'}REPLAY_COMMIT" ] && run_git_net push origin "${'$'}REPLAY_COMMIT:refs/heads/${'$'}TARGET_BRANCH"; then
+        git -C "${'$'}REPO_ROOT" update-ref refs/persist/latest "${'$'}REPLAY_COMMIT" 2>/dev/null || true
+        git -C "${'$'}REPO_ROOT" update-ref "refs/remotes/origin/${'$'}TARGET_BRANCH" "${'$'}REPLAY_COMMIT" 2>/dev/null || true
+        PUSHED=1
       fi
     fi
   fi
 fi
 
-log "Backup complete (reason=${'$'}REASON, updated=${'$'}NEEDS_SNAPSHOT, secrets=${'$'}SECRETS_INCLUDED)"
+log "Backup complete (reason=${'$'}REASON, updated=${'$'}NEEDS_SNAPSHOT, secrets=${'$'}SECRETS_INCLUDED, root=${'$'}ROOT_CAPTURED)"
 """
 
     private const val RESTORE_SH = """#!/usr/bin/env bash
@@ -855,8 +1004,35 @@ fi
 # Retire any conflicting legacy .persist scripts
 rm -f "${'$'}PERSIST_DIR/sync.sh" "${'$'}PERSIST_DIR/auto-backup.sh" "${'$'}PERSIST_DIR/sync.log" 2>/dev/null || true
 
+# Container boot marker in ephemeral tmpfs /run (resets cleanly on every container start/recreate)
+resolve_boot_marker() {
+  local uid
+  uid="$(id -u)"
+  if [ -w /run ]; then
+    printf '/run/codespace-persist.booted.%s\n' "${'$'}uid"
+    return 0
+  fi
+  if command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+    sudo -n mkdir -p /run/codespace-persist >/dev/null 2>&1 || true
+    sudo -n chmod 1777 /run/codespace-persist >/dev/null 2>&1 || true
+    if [ -w /run/codespace-persist ]; then
+      printf '/run/codespace-persist/booted.%s\n' "${'$'}uid"
+      return 0
+    fi
+  fi
+  if [ -d /run/lock ] && [ -w /run/lock ]; then
+    printf '/run/lock/codespace-persist.booted.%s\n' "${'$'}uid"
+    return 0
+  fi
+  printf '/tmp/codespace-persist.booted.%s\n' "${'$'}uid"
+}
+
+STAMP_FILE="$(resolve_boot_marker)"
+BOOT_SIG="$(hostname 2>/dev/null || echo 'cs'):$(date -u +%Y%m%dT%H%M%SZ)"
+
 HAS_PERSIST=0
-if [ -f "${'$'}PERSIST_DIR/home.tar.gz" ] || [ -f "${'$'}PERSIST_DIR/core.tar.gz" ] || [ -d "${'$'}PERSIST_HOME" ] || \
+if [ -f "${'$'}PERSIST_DIR/home.tar.gz" ] || [ -f "${'$'}PERSIST_DIR/root.tar.gz" ] || \
+   [ -f "${'$'}PERSIST_DIR/core.tar.gz" ] || [ -d "${'$'}PERSIST_HOME" ] || \
    [ -f "${'$'}PERSIST_DIR/secrets.enc" ] || [ -d "${'$'}PERSIST_DIR/workspace" ] || \
    [ -d "${'$'}PERSIST_DIR/config/opencode" ] || [ -d "${'$'}PERSIST_DIR/opencode" ]; then
   HAS_PERSIST=1
@@ -865,9 +1041,6 @@ HAS_OPENCODE_BACKUP=0
 if [ -d "${'$'}OPENCODE_BACKUP_DIR" ]; then
   HAS_OPENCODE_BACKUP=1
 fi
-
-BOOT_SIG="$(hostname 2>/dev/null || echo 'cs'):$(stat -c '%Y' /proc/1 2>/dev/null || echo '0')"
-STAMP_FILE="/tmp/codespace-persist-restored.${'$'}(id -u)"
 
 if [ "${'$'}HAS_PERSIST" -eq 0 ] && [ "${'$'}HAS_OPENCODE_BACKUP" -eq 0 ]; then
   printf '%s' "${'$'}BOOT_SIG" > "${'$'}STAMP_FILE" 2>/dev/null || true
@@ -883,9 +1056,7 @@ if ! flock -w 8 9; then
 fi
 
 if [ "${'$'}STARTUP" -eq 1 ] && [ "${'$'}FORCE" -eq 0 ] && [ -f "${'$'}STAMP_FILE" ]; then
-  if [ "$(cat "${'$'}STAMP_FILE" 2>/dev/null || true)" = "${'$'}BOOT_SIG" ]; then
-    exit 0
-  fi
+  exit 0
 fi
 
 STAGE="$(mktemp -d /tmp/codespace-persist-restore.XXXXXX)"
@@ -905,6 +1076,7 @@ verify_tar_and_extract() {
   local tar_path="${'$'}1"
   local sha_key="${'$'}2"
   local extract_dir="${'$'}3"
+  local expected_sub="${'$'}4"
   [ -f "${'$'}tar_path" ] && [ -s "${'$'}tar_path" ] || return 1
   tar -tzf "${'$'}tar_path" >/dev/null 2>&1 || return 1
   if [ -n "${'$'}sha_key" ] && [ -f "${'$'}PERSIST_DIR/manifest.json" ] && command -v python3 >/dev/null 2>&1; then
@@ -918,17 +1090,22 @@ verify_tar_and_extract() {
   fi
   mkdir -p "${'$'}extract_dir"
   tar -xzf "${'$'}tar_path" -C "${'$'}extract_dir" 2>/dev/null || return 1
-  [ -d "${'$'}extract_dir/home" ]
+  [ -d "${'$'}extract_dir/${'$'}expected_sub" ]
 }
 
 SRC_HOME=""
 # Prioritize verified .persist/home.tar.gz, then legacy core.tar.gz, then uncompressed .persist/home
-if verify_tar_and_extract "${'$'}PERSIST_DIR/home.tar.gz" "homeSha256" "${'$'}STAGE/home_pkg"; then
+if verify_tar_and_extract "${'$'}PERSIST_DIR/home.tar.gz" "homeSha256" "${'$'}STAGE/home_pkg" "home"; then
   SRC_HOME="${'$'}STAGE/home_pkg/home"
-elif verify_tar_and_extract "${'$'}PERSIST_DIR/core.tar.gz" "coreSha256" "${'$'}STAGE/core_pkg"; then
+elif verify_tar_and_extract "${'$'}PERSIST_DIR/core.tar.gz" "coreSha256" "${'$'}STAGE/core_pkg" "home"; then
   SRC_HOME="${'$'}STAGE/core_pkg/home"
 elif [ -d "${'$'}PERSIST_HOME" ] && [ -n "${'$'}(ls -A "${'$'}PERSIST_HOME" 2>/dev/null)" ]; then
   SRC_HOME="${'$'}PERSIST_HOME"
+fi
+
+SRC_ROOT=""
+if verify_tar_and_extract "${'$'}PERSIST_DIR/root.tar.gz" "rootSha256" "${'$'}STAGE/root_pkg" "root"; then
+  SRC_ROOT="${'$'}STAGE/root_pkg/root"
 fi
 
 OVERWRITE_OLDER=0
@@ -1119,7 +1296,7 @@ for target_home in "${'$'}{TARGET_HOMES[@]}"; do
 
   restore_opencode_backup_to_home "${'$'}target_home"
 
-  # Ensure restored user CLI binaries are executable
+  # Ensure restored user CLI binaries & npm global bin symlinks are executable
   for bdir in "${'$'}target_home/.local/bin" "${'$'}target_home/.opencode/bin" "${'$'}target_home/.npm-global/bin" "${'$'}target_home/.cargo/bin" "${'$'}target_home/.bun/bin"; do
     if [ -d "${'$'}bdir" ]; then
       chmod +x "${'$'}bdir"/* 2>/dev/null || true
@@ -1174,6 +1351,19 @@ for target_home in "${'$'}{TARGET_HOMES[@]}"; do
   fi
 done
 
+# Restore /root archive when present (directly if root or via sudo -n)
+ROOT_RESTORED="false"
+if [ -n "${'$'}SRC_ROOT" ]; then
+  if [ "${'$'}(id -u)" -eq 0 ]; then
+    merge_tree "${'$'}SRC_ROOT" "/root" 1
+    ROOT_RESTORED="true"
+  elif command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+    if sudo -n mkdir -p /root 2>/dev/null && tar -cf - -C "${'$'}SRC_ROOT" . 2>/dev/null | sudo -n tar -xf - -C /root 2>/dev/null; then
+      ROOT_RESTORED="true"
+    fi
+  fi
+fi
+
 # Reinstall recorded CLI packages detached if missing after container rebuild
 if [ -f "${'$'}PERSIST_DIR/cli-packages.txt" ] && [ -s "${'$'}PERSIST_DIR/cli-packages.txt" ]; then
   export PATH="${'$'}HOME/.opencode/bin:${'$'}HOME/.local/bin:${'$'}HOME/.npm-global/bin:${'$'}HOME/node_modules/.bin:${'$'}HOME/.cargo/bin:${'$'}HOME/.bun/bin:${'$'}PATH:/usr/local/bin:/usr/bin:/bin"
@@ -1217,6 +1407,6 @@ if [ -f "${'$'}PERSIST_DIR/cli-packages.txt" ] && [ -s "${'$'}PERSIST_DIR/cli-pa
 fi
 
 printf '%s' "${'$'}BOOT_SIG" > "${'$'}STAMP_FILE" 2>/dev/null || true
-log "Restore complete (persist=${'$'}HAS_PERSIST, opencodeBackup=${'$'}HAS_OPENCODE_BACKUP, secrets=${'$'}SECRETS_RESTORED)"
+log "Restore complete (persist=${'$'}HAS_PERSIST, root=${'$'}ROOT_RESTORED, opencodeBackup=${'$'}HAS_OPENCODE_BACKUP, secrets=${'$'}SECRETS_RESTORED)"
 """
 }

@@ -1063,6 +1063,11 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                         )
                     }
                     refreshCodespaces()
+                    if (created.idleTimeoutMinutes < 240) {
+                        viewModelScope.launch {
+                            GitHubCodespacesClient.updateCodespaceIdleTimeout(token, created.name, 240)
+                        }
+                    }
                     if (autoConnect) {
                         connectToCodespace(created, forceReconnect = true)
                     }
@@ -1522,10 +1527,23 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 session.isConnected = true
                 session.lastError = null
                 store.saveLastActiveCodespace(current.name)
+                if (current.idleTimeoutMinutes < 240) {
+                    viewModelScope.launch {
+                        when (val patched = GitHubCodespacesClient.updateCodespaceIdleTimeout(token, current.name, 240)) {
+                            is ApiResult.Success -> {
+                                session.codespace = patched.data
+                                appendDiag("[${current.repoShortName}] Idle timeout extended to ${patched.data.idleTimeoutMinutes}m")
+                            }
+                            is ApiResult.Error -> {
+                                appendDiag("[${current.repoShortName}] Idle timeout 240m patch skipped: ${patched.message}")
+                            }
+                        }
+                    }
+                }
                 updateSessionStatus(session, "Syncing workspace hooks...")
 
                 // Sync local public keys into container authorized_keys, enable /root sudo/doas helper, & provision backup/restore
-                withTimeoutOrNull(10_000L) {
+                withTimeoutOrNull(12_000L) {
                     session.sshBridge.authorizeLocalPublicKeysOnRemote(bootstrapManager.readAllPublicKeys())
                     session.sshBridge.ensureRootAccessBestEffort()
                     provisionPersistKeyAndStartupSync(session)
@@ -1926,6 +1944,11 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                         it.copy(isCreatingCodespace = false, statusBanner = "Created fresh ${fresh.displayName}")
                     }
                     refreshCodespaces()
+                    if (fresh.idleTimeoutMinutes < 240) {
+                        viewModelScope.launch {
+                            GitHubCodespacesClient.updateCodespaceIdleTimeout(token, fresh.name, 240)
+                        }
+                    }
                     connectToCodespace(fresh, forceReconnect = true)
                 }
             }
@@ -1990,9 +2013,31 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
             append("chmod 600 ~/.config/codespace-persist/key && ")
             append("if [ -f $ws/.devcontainer/boot.sh ]; then bash $ws/.devcontainer/boot.sh >/tmp/codespace-boot.log 2>&1 || true; fi; ")
             append(fallbackRestore)
+            append("; _D=\"stopped\"; if [ -f /tmp/codespace-persist-daemon.pid ] && kill -0 \"\$(cat /tmp/codespace-persist-daemon.pid 2>/dev/null || true)\" 2>/dev/null; then _D=\"auto-300s\"; fi; ")
+            append("if [ -f $ws/.persist/manifest.json ]; then ")
+            append("_TS=\$(sed -n 's/.*\"updatedAt\":[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' $ws/.persist/manifest.json | head -n1); ")
+            append("printf 'PERSIST_STATUS:%s|%s\\n' \"\$_D\" \"\${_TS:-ready}\"; ")
+            append("else printf 'PERSIST_STATUS:%s|armed\\n' \"\$_D\"; fi")
         }
+        val statusOut = mutableListOf<String>()
         withTimeoutOrNull(14_000L) {
-            session.sshBridge.executeCommand(cmd) { _, _ -> }
+            session.sshBridge.executeCommand(cmd) { line, _ ->
+                if (line.startsWith("PERSIST_STATUS:")) {
+                    statusOut.add(line.removePrefix("PERSIST_STATUS:").trim())
+                }
+            }
+        }
+        val parsed = statusOut.lastOrNull()
+        if (!parsed.isNullOrBlank()) {
+            val parts = parsed.split("|", limit = 2)
+            val daemonLabel = parts.getOrNull(0).orEmpty()
+            val updatedAt = parts.getOrNull(1).orEmpty()
+            val summary = if (updatedAt.isNotBlank() && updatedAt != "ready" && updatedAt != "armed") {
+                "Persist $daemonLabel • Last snapshot $updatedAt"
+            } else {
+                "Persist $daemonLabel ($updatedAt)"
+            }
+            _uiState.update { it.copy(persistStatusMessage = summary) }
         }
     }
 
