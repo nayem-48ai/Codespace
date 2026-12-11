@@ -333,7 +333,11 @@ elif command -v doas >/dev/null 2>&1 && doas true >/dev/null 2>&1; then
 fi
 
 # 5. Start SSH daemon immediately (<50ms) before any network calls so port 22 is ready right away
+SSHD_CFG_CHANGED=0
 if [ -f /etc/ssh/sshd_config ]; then
+  if ! grep -q '^PubkeyAuthentication' /etc/ssh/sshd_config 2>/dev/null || ! grep -q '^AuthorizedKeysFile' /etc/ssh/sshd_config 2>/dev/null; then
+    SSHD_CFG_CHANGED=1
+  fi
   if [ -w /etc/ssh/sshd_config ]; then
     grep -q '^PubkeyAuthentication' /etc/ssh/sshd_config || echo 'PubkeyAuthentication yes' >> /etc/ssh/sshd_config
     grep -q '^AuthorizedKeysFile' /etc/ssh/sshd_config || echo 'AuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2' >> /etc/ssh/sshd_config
@@ -345,7 +349,10 @@ fi
 if command -v sshd >/dev/null 2>&1 || [ -x /usr/sbin/sshd ]; then
   if ! pgrep -x sshd >/dev/null 2>&1; then
     mkdir -p /var/run/sshd 2>/dev/null || sudo -n mkdir -p /var/run/sshd 2>/dev/null || true
+    ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1 || ssh-keygen -A 2>/dev/null || sudo -n ssh-keygen -A 2>/dev/null || true
     /usr/sbin/sshd 2>/dev/null || sudo -n /usr/sbin/sshd 2>/dev/null || service ssh start 2>/dev/null || sudo -n service ssh start 2>/dev/null || true
+  elif [ "${'$'}SSHD_CFG_CHANGED" -eq 1 ]; then
+    pkill -HUP sshd 2>/dev/null || sudo -n pkill -HUP sshd 2>/dev/null || true
   fi
 fi
 
@@ -581,10 +588,25 @@ if [ -z "${'$'}{HOME:-}" ] || [ "${'$'}HOME" = "/" ]; then
 fi
 # If invoked as root in devcontainer, target primary non-root devcontainer user home when present
 if [ "${'$'}(id -u)" -eq 0 ]; then
-  for _u in "${'$'}{SUDO_USER:-}" codespace vscode node; do
-    [ -n "${'$'}_u" ] && [ "${'$'}_u" != "root" ] && [ -d "/home/${'$'}_u" ] && { HOME="/home/${'$'}_u"; break; }
+  _FOUND_HOME=""
+  for _u in "${'$'}{SUDO_USER:-}" "${'$'}{GITHUB_USER:-}" codespace vscode node; do
+    if [ -n "${'$'}_u" ] && [ "${'$'}_u" != "root" ] && [ -d "/home/${'$'}_u" ]; then
+      _FOUND_HOME="/home/${'$'}_u"
+      break
+    fi
   done
-  export HOME
+  if [ -z "${'$'}_FOUND_HOME" ]; then
+    for _hd in /home/*; do
+      if [ -d "${'$'}_hd" ] && [ "${'$'}(basename "${'$'}_hd")" != "lost+found" ]; then
+        _FOUND_HOME="${'$'}_hd"
+        break
+      fi
+    done
+  fi
+  if [ -n "${'$'}_FOUND_HOME" ]; then
+    HOME="${'$'}_FOUND_HOME"
+    export HOME
+  fi
 fi
 
 # Retire any conflicting legacy .persist scripts
@@ -603,6 +625,14 @@ KEY_FILE="${'$'}HOME/.config/codespace-persist/key"
 PASSKEY="${'$'}{CODESPACE_PERSIST_KEY:-}"
 if [ -z "${'$'}PASSKEY" ] && [ -r "${'$'}KEY_FILE" ]; then
   PASSKEY="${'$'}(tr -d '\r\n' < "${'$'}KEY_FILE")"
+fi
+if [ -z "${'$'}PASSKEY" ]; then
+  for _kf in /home/*/.config/codespace-persist/key /root/.config/codespace-persist/key; do
+    if [ -r "${'$'}_kf" ]; then
+      PASSKEY="${'$'}(tr -d '\r\n' < "${'$'}_kf")"
+      break
+    fi
+  done
 fi
 
 LOCK_FILE="/tmp/persist-backup.lock"
@@ -865,13 +895,14 @@ else
   [ -s "${'$'}PERSIST_DIR/secrets.enc" ] && SECRETS_INCLUDED="true"
 fi
 
-# 8. Commit & push safely to remote (handles detached HEAD cleanly & retries unpushed commits without failing!)
+# 8. Commit & push safely to remote (pathspec-scoped to .persist/, handles detached HEAD & preserves existing credential helpers)
 cd "${'$'}REPO_ROOT"
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   export GIT_TERMINAL_PROMPT=0
   export GCM_INTERACTIVE=never
-  if [ -n "${'$'}{GITHUB_TOKEN:-}" ]; then
-    git config --global credential.helper '!f() { [ -n "${'$'}{GITHUB_TOKEN:-}" ] && { echo "username=x-access-token"; echo "password=${'$'}{GITHUB_TOKEN}"; }; }; f' 2>/dev/null || true
+  GIT_AUTH_TOKEN="${'$'}{GITHUB_TOKEN:-}"
+  if [ -z "${'$'}GIT_AUTH_TOKEN" ] && command -v gh >/dev/null 2>&1; then
+    GIT_AUTH_TOKEN="$(gh auth token 2>/dev/null || true)"
   fi
   DID_COMMIT=0
   if [ "${'$'}NEEDS_SNAPSHOT" -eq 1 ]; then
@@ -880,8 +911,8 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     for opt_persist in .persist/secrets.enc .persist/cli-packages.txt .persist/workspace; do
       [ -e "${'$'}opt_persist" ] && git add -f "${'$'}opt_persist" 2>/dev/null || true
     done
-    if ! git diff --cached --quiet; then
-      if git -c user.name="Codespace Persist" -c user.email="persist@codespace.local" commit -m "chore(persist): sync snapshot (${'$'}REASON)" --no-verify </dev/null >/dev/null 2>&1; then
+    if ! git diff --cached --quiet -- .persist; then
+      if git -c user.name="Codespace Persist" -c user.email="persist@codespace.local" commit -m "chore(persist): sync snapshot (${'$'}REASON)" --no-verify -- .persist </dev/null >/dev/null 2>&1; then
         DID_COMMIT=1
       fi
     fi
@@ -889,10 +920,15 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
 
   if git remote get-url origin >/dev/null 2>&1; then
     run_git_net() {
+      local _cred_args=()
+      if [ -n "${'$'}GIT_AUTH_TOKEN" ]; then
+        export _PERSIST_GIT_TOKEN="${'$'}GIT_AUTH_TOKEN"
+        _cred_args=(-c credential.helper='!f() { echo "username=x-access-token"; echo "password=${'$'}_PERSIST_GIT_TOKEN"; }; f')
+      fi
       if command -v timeout >/dev/null 2>&1; then
-        GIT_TERMINAL_PROMPT=0 timeout 25 git -c credential.helper='!f() { [ -n "${'$'}{GITHUB_TOKEN:-}" ] && { echo "username=x-access-token"; echo "password=${'$'}{GITHUB_TOKEN}"; }; }; f' "${'$'}@" </dev/null >/dev/null 2>&1
+        GIT_TERMINAL_PROMPT=0 timeout 25 git "${'$'}{_cred_args[@]}" "${'$'}@" </dev/null >/dev/null 2>&1
       else
-        GIT_TERMINAL_PROMPT=0 git -c credential.helper='!f() { [ -n "${'$'}{GITHUB_TOKEN:-}" ] && { echo "username=x-access-token"; echo "password=${'$'}{GITHUB_TOKEN}"; }; }; f' "${'$'}@" </dev/null >/dev/null 2>&1
+        GIT_TERMINAL_PROMPT=0 git "${'$'}{_cred_args[@]}" "${'$'}@" </dev/null >/dev/null 2>&1
       fi
     }
     CUR_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo HEAD)"
@@ -912,16 +948,16 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         run_git_net fetch origin "${'$'}TARGET_BRANCH" || true
         if git show-ref --verify --quiet "refs/remotes/origin/${'$'}TARGET_BRANCH"; then
           if ! git merge-base --is-ancestor "refs/remotes/origin/${'$'}TARGET_BRANCH" HEAD 2>/dev/null; then
-            run_git_net rebase "origin/${'$'}TARGET_BRANCH" || git rebase --abort 2>/dev/null || true
+            run_git_net rebase --autostash -X theirs "origin/${'$'}TARGET_BRANCH" || git rebase --abort 2>/dev/null || true
           fi
         fi
         if ! run_git_net push origin "HEAD:${'$'}TARGET_BRANCH"; then
-          run_git_net pull --rebase --autostash origin "${'$'}TARGET_BRANCH" || git rebase --abort 2>/dev/null || true
+          run_git_net pull --rebase --autostash -X theirs origin "${'$'}TARGET_BRANCH" || git rebase --abort 2>/dev/null || true
           run_git_net push origin "HEAD:${'$'}TARGET_BRANCH" || log "Offline or push deferred (detached HEAD); local .persist snapshot safely preserved."
         fi
       else
         if ! run_git_net push origin HEAD; then
-          run_git_net pull --rebase --autostash origin "${'$'}TARGET_BRANCH" || git rebase --abort 2>/dev/null || true
+          run_git_net pull --rebase --autostash -X theirs origin "${'$'}TARGET_BRANCH" || git rebase --abort 2>/dev/null || true
           run_git_net push origin HEAD || log "Offline or push deferred; local .persist snapshot safely preserved."
         fi
       fi
@@ -1134,6 +1170,14 @@ PASSKEY="${'$'}{CODESPACE_PERSIST_KEY:-}"
 if [ -z "${'$'}PASSKEY" ] && [ -r "${'$'}KEY_FILE" ]; then
   PASSKEY="${'$'}(tr -d '\r\n' < "${'$'}KEY_FILE")"
 fi
+if [ -z "${'$'}PASSKEY" ]; then
+  for _kf in /home/*/.config/codespace-persist/key /root/.config/codespace-persist/key; do
+    if [ -r "${'$'}_kf" ]; then
+      PASSKEY="${'$'}(tr -d '\r\n' < "${'$'}_kf")"
+      break
+    fi
+  done
+fi
 
 SECRETS_RESTORED="false"
 SECRET_STAGE_HOME=""
@@ -1298,6 +1342,11 @@ if [ -f "${'$'}PERSIST_DIR/cli-packages.txt" ] && [ -s "${'$'}PERSIST_DIR/cli-pa
   if [ -n "${'$'}MISSING_CLIS" ]; then
     nohup bash -c '
       export PATH="${'$'}HOME/.opencode/bin:${'$'}HOME/.local/bin:${'$'}HOME/.npm-global/bin:${'$'}HOME/.cargo/bin:${'$'}HOME/.bun/bin:${'$'}PATH:/usr/local/bin:/usr/bin:/bin"
+      if [ -d "${'$'}HOME/.nvm/versions/node" ]; then
+        for _d in "${'$'}HOME/.nvm/versions/node"/*/bin; do
+          [ -d "${'$'}_d" ] && export PATH="${'$'}_d:${'$'}PATH"
+        done
+      fi
       if command -v npm >/dev/null 2>&1; then
         _NP=$(npm config get prefix 2>/dev/null || echo /usr/local)
         if [ ! -w "${'$'}_NP" ]; then

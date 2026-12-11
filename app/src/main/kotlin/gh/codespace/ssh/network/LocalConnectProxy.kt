@@ -106,7 +106,7 @@ class LocalConnectProxy {
                     writeError(clientOut, "400 Bad Request")
                     return
                 }
-                val targetSocket = connectWithFailover(host, targetPort, timeoutMs = 15_000)
+                val targetSocket = connectWithFailover(host, targetPort, timeoutMs = 5_000)
                 upstream = targetSocket
 
                 client.soTimeout = 0
@@ -119,7 +119,7 @@ class LocalConnectProxy {
                 val uri = java.net.URI(target)
                 val host = uri.host ?: return writeError(clientOut, "400 Bad Request")
                 val targetPort = if (uri.port > 0) uri.port else 80
-                val targetSocket = connectWithFailover(host, targetPort, timeoutMs = 15_000)
+                val targetSocket = connectWithFailover(host, targetPort, timeoutMs = 5_000)
                 upstream = targetSocket
 
                 val path = buildString {
@@ -155,7 +155,7 @@ class LocalConnectProxy {
         }
     }
 
-    private fun connectWithFailover(host: String, port: Int, timeoutMs: Int = 10_000): Socket {
+    private fun connectWithFailover(host: String, port: Int, timeoutMs: Int = 5_000): Socket {
         val addresses = InetAddress.getAllByName(host)
             .sortedBy { if (it is java.net.Inet4Address) 0 else 1 }
         var lastEx: Exception? = null

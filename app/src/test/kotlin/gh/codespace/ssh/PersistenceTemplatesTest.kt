@@ -116,8 +116,8 @@ class PersistenceTemplatesTest {
         assertTrue("Expected diff-aware tree digest to avoid no-op commits",
             backupSh.contains(".last-tree-digest") && backupSh.contains("NEEDS_SNAPSHOT") && backupSh.contains("GZIP=-n"))
         assertTrue("Never run project-wide git add -A", !backupSh.contains("git add -A"))
-        assertTrue("Expected legacy .persist cleanup and detached HEAD git push support",
-            backupSh.contains(".persist/sync.sh") && backupSh.contains("HEAD:\$TARGET_BRANCH"))
+        assertTrue("Expected pathspec-scoped .persist commit and detached HEAD push",
+            backupSh.contains(".persist/sync.sh") && backupSh.contains("HEAD:\$TARGET_BRANCH") && backupSh.contains("commit -m") && backupSh.contains("-- .persist") && backupSh.contains("--autostash -X theirs"))
         assertTrue("Stage only .persist/ files", backupSh.contains("git add -f .persist/home .persist/core.tar.gz .persist/manifest.json .persist/.gitignore .persist/README.md"))
         assertTrue("Expected CLI package manifest tracking", backupSh.contains("cli-packages.txt"))
         assertTrue("Expected OpenCode DB inclusion", backupSh.contains("opencode.db"))
@@ -126,7 +126,7 @@ class PersistenceTemplatesTest {
 
         val setupSshSh = files.getValue(".devcontainer/setup-ssh.sh").content
         assertTrue("Never hardcode custom usernames", !setupSshSh.contains("Tnayem48"))
-        assertTrue("Expected ssh dir chmod and sshd start", setupSshSh.contains("authorized_keys") && setupSshSh.contains("sshd"))
+        assertTrue("Expected ssh dir chmod, hostkeys check, and sshd start", setupSshSh.contains("authorized_keys") && setupSshSh.contains("sshd") && setupSshSh.contains("ssh-keygen -A"))
         assertTrue("Expected sshd started before async github .keys fetch",
             setupSshSh.indexOf("/usr/sbin/sshd") < setupSshSh.indexOf(".keys"))
         assertTrue("Expected non-interactive sudo -n", !setupSshSh.contains("sudo ") || setupSshSh.contains("sudo -n"))
@@ -293,18 +293,17 @@ class PersistenceTemplatesTest {
     fun terminalCommandHelperCoversAgentsOsFallbackRootAndDiagnostics() {
         val ws = "/workspaces/my-repo"
         val openCodeCmd = TerminalCommandHelper.buildAgentLaunchCommand("opencode", ws)
-        assertTrue(openCodeCmd.contains("command -v opencode") && openCodeCmd.contains("opencode.ai/install"))
-        assertTrue(!openCodeCmd.contains("apk add --no-cache") && !openCodeCmd.contains("apt-get update") && !openCodeCmd.contains("restore.sh"))
+        assertEquals("[ -d \"\$HOME/.opencode/bin\" ] && PATH=\"\$HOME/.opencode/bin:\$PATH\"; opencode", openCodeCmd)
+        assertTrue(!openCodeCmd.contains("curl ") && !openCodeCmd.contains("apk add") && !openCodeCmd.contains("restore.sh"))
 
         val codexCmd = TerminalCommandHelper.buildAgentLaunchCommand("codex", ws)
-        assertTrue(codexCmd.contains("command -v codex") && codexCmd.contains("npm install -g @openai/codex && codex"))
-        assertTrue(!codexCmd.contains("restore.sh"))
+        assertEquals("[ -d \"\$HOME/.npm-global/bin\" ] && PATH=\"\$HOME/.npm-global/bin:\$PATH\"; codex", codexCmd)
 
         val claudeCmd = TerminalCommandHelper.buildAgentLaunchCommand("claude", ws)
-        assertTrue(claudeCmd.contains("command -v claude") && claudeCmd.contains("npm install -g @anthropic-ai/claude-code && claude"))
+        assertEquals("[ -d \"\$HOME/.npm-global/bin\" ] && PATH=\"\$HOME/.npm-global/bin:\$PATH\"; claude", claudeCmd)
 
         val geminiCmd = TerminalCommandHelper.buildAgentLaunchCommand("gemini", ws)
-        assertTrue(geminiCmd.contains("command -v gemini") && geminiCmd.contains("npm install -g @google/gemini-cli && gemini"))
+        assertEquals("[ -d \"\$HOME/.npm-global/bin\" ] && PATH=\"\$HOME/.npm-global/bin:\$PATH\"; gemini", geminiCmd)
 
         assertEquals(
             "curl -fsSL https://opencode.ai/install | bash",

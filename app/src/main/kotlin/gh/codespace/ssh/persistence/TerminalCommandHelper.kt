@@ -8,33 +8,6 @@ object TerminalCommandHelper {
         "export PATH=\"\$HOME/.opencode/bin:\$HOME/.local/bin:\$HOME/.npm-global/bin:\$HOME/node_modules/.bin:\$HOME/.cargo/bin:\$HOME/.bun/bin:\$PATH:/usr/local/bin:/usr/bin:/bin\"; " +
             "for _d in \"\$HOME/.nvm/versions/node\"/*/bin; do [ -d \"\$_d\" ] && PATH=\"\$_d:\$PATH\"; done; export PATH"
 
-    private val PRIVILEGED_PREFIX_SNIPPET: String =
-        "_SUDO=''; " +
-            "if [ \"\$(id -u 2>/dev/null || echo 1)\" -eq 0 ]; then _SUDO=''; " +
-            "elif sudo -n true 2>/dev/null; then _SUDO='sudo -n'; " +
-            "elif command -v doas >/dev/null 2>&1 && doas true 2>/dev/null; then _SUDO='doas'; fi"
-
-    private val ENSURE_NODE_AND_CURL_SNIPPET: String =
-        "$PRIVILEGED_PREFIX_SNIPPET; " +
-            "if ! command -v curl >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1 || ! command -v bash >/dev/null 2>&1; then " +
-            "echo '[setup] Checking system packages (nodejs, npm, curl, bash)...'; " +
-            "if command -v apk >/dev/null 2>&1; then \$_SUDO apk add --no-cache nodejs npm curl bash ca-certificates libstdc++ libgcc || true; " +
-            "elif command -v apt-get >/dev/null 2>&1; then (\$_SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -qq && \$_SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates bash nodejs npm) || true; " +
-            "elif command -v dnf >/dev/null 2>&1; then \$_SUDO dnf install -y -q curl nodejs npm bash || true; fi; " +
-            "fi; " +
-            "if ! command -v npm >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then " +
-            "echo '[setup] Installing user-space Node via nvm...'; " +
-            "curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash >/dev/null 2>&1 || true; " +
-            "[ -s \"\$HOME/.nvm/nvm.sh\" ] && . \"\$HOME/.nvm/nvm.sh\" && nvm install --lts >/dev/null 2>&1 || true; " +
-            "for _d in \"\$HOME/.nvm/versions/node\"/*/bin; do [ -d \"\$_d\" ] && export PATH=\"\$_d:\$PATH\"; done; " +
-            "fi; " +
-            "if command -v npm >/dev/null 2>&1; then " +
-            "_NP=\$(npm config get prefix 2>/dev/null || echo /usr/local); " +
-            "if [ ! -w \"\$_NP\" ] || { [ -d \"\$_NP/lib/node_modules\" ] && [ ! -w \"\$_NP/lib/node_modules\" ]; }; then " +
-            "mkdir -p \"\$HOME/.npm-global/bin\" && npm config set prefix \"\$HOME/.npm-global\" >/dev/null 2>&1 && export PATH=\"\$HOME/.npm-global/bin:\$PATH\"; " +
-            "fi; " +
-            "fi"
-
     fun buildFallbackBackupRestoreSnippet(workspacePath: String): String {
         val wsQ = shellQuote(workspacePath.trim().ifBlank { "/workspaces" })
         return buildString {
@@ -98,12 +71,10 @@ object TerminalCommandHelper {
 
     fun buildAgentLaunchCommand(agent: String, workspacePath: String = ""): String {
         return when (agent.lowercase()) {
-            "opencode" -> "if command -v opencode >/dev/null 2>&1; then opencode; " +
-                "elif [ -x \"\$HOME/.opencode/bin/opencode\" ]; then \"\$HOME/.opencode/bin/opencode\"; " +
-                "else curl -fsSL https://opencode.ai/install | bash && \"\$HOME/.opencode/bin/opencode\"; fi"
-            "codex" -> "if command -v codex >/dev/null 2>&1; then codex; else npm install -g @openai/codex && codex; fi"
-            "claude" -> "if command -v claude >/dev/null 2>&1; then claude; else npm install -g @anthropic-ai/claude-code && claude; fi"
-            "gemini" -> "if command -v gemini >/dev/null 2>&1; then gemini; else npm install -g @google/gemini-cli && gemini; fi"
+            "opencode" -> "[ -d \"\$HOME/.opencode/bin\" ] && PATH=\"\$HOME/.opencode/bin:\$PATH\"; opencode"
+            "codex" -> "[ -d \"\$HOME/.npm-global/bin\" ] && PATH=\"\$HOME/.npm-global/bin:\$PATH\"; codex"
+            "claude" -> "[ -d \"\$HOME/.npm-global/bin\" ] && PATH=\"\$HOME/.npm-global/bin:\$PATH\"; claude"
+            "gemini" -> "[ -d \"\$HOME/.npm-global/bin\" ] && PATH=\"\$HOME/.npm-global/bin:\$PATH\"; gemini"
             "install_all" -> buildAgentsInstallCommand(CLI_AGENTS.map { it.id })
             else -> agent
         }

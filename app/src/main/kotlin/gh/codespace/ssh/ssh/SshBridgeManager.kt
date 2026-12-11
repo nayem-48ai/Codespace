@@ -224,7 +224,7 @@ class SshBridgeManager {
         stdioProxy: GhStdioJschProxy,
         identities: List<SshIdentityMaterial> = emptyList(),
         passphrase: String = "",
-        timeoutMs: Long = 14_000L,
+        timeoutMs: Long = 10_000L,
         onStage: (String) -> Unit = {}
     ): Result<String> = withContext(Dispatchers.IO) {
         val parentJob = coroutineContext[Job]
@@ -327,9 +327,9 @@ class SshBridgeManager {
 
             val authStageHint = Thread {
                 val stages = listOf(
-                    1_200L to "SSH handshake ($resolvedUser)...",
-                    3_800L to "Probing SSH port 22 ($resolvedUser)...",
-                    4_500L to "Waiting for sshd readiness ($resolvedUser)..."
+                    900L to "SSH handshake ($resolvedUser)...",
+                    2_500L to "Probing SSH port 22 ($resolvedUser)...",
+                    3_000L to "Waiting for sshd readiness ($resolvedUser)..."
                 )
                 for ((sleepMs, label) in stages) {
                     try {

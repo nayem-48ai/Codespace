@@ -151,7 +151,7 @@ class InternalTunnelManager(
     suspend fun resolveSshConfig(
         codespaceName: String,
         token: String,
-        timeoutMs: Long = 15_000L
+        timeoutMs: Long = 6_000L
     ): SshConfigResolution = withContext(Dispatchers.IO) {
         val res = runGhCommand(
             args = listOf("codespace", "ssh", "-c", codespaceName, "--config"),
@@ -272,7 +272,7 @@ class InternalTunnelManager(
             val q = shellQuote(key)
             "(grep -Fqx $q \"\$AUTH\" 2>/dev/null || printf '%s\\n' $q >> \"\$AUTH\")"
         }
-        val remoteCmd = "for h in \"\$HOME\" /home/codespace /home/vscode /home/node /root; do [ -d \"\$h\" ] && [ -w \"\$h\" ] || continue; chmod go-w \"\$h\" 2>/dev/null || true; mkdir -p \"\$h/.ssh\" 2>/dev/null || continue; chmod 700 \"\$h/.ssh\" 2>/dev/null || true; AUTH=\"\$h/.ssh/authorized_keys\"; touch \"\$AUTH\" 2>/dev/null || continue; $appendStatements; chmod 600 \"\$AUTH\" 2>/dev/null || true; done; if ! pgrep -x sshd >/dev/null 2>&1; then (mkdir -p /var/run/sshd 2>/dev/null || sudo -n mkdir -p /var/run/sshd 2>/dev/null || true); (/usr/sbin/sshd 2>/dev/null || sudo -n /usr/sbin/sshd 2>/dev/null || service ssh start 2>/dev/null || sudo -n service ssh start 2>/dev/null || true); fi"
+        val remoteCmd = "for h in \"\$HOME\" /home/codespace /home/vscode /home/node /root; do [ -d \"\$h\" ] && [ -w \"\$h\" ] || continue; chmod go-w \"\$h\" 2>/dev/null || true; mkdir -p \"\$h/.ssh\" 2>/dev/null || continue; chmod 700 \"\$h/.ssh\" 2>/dev/null || true; AUTH=\"\$h/.ssh/authorized_keys\"; touch \"\$AUTH\" 2>/dev/null || continue; $appendStatements; chmod 600 \"\$AUTH\" 2>/dev/null || true; done; if ! pgrep -x sshd >/dev/null 2>&1; then (mkdir -p /var/run/sshd 2>/dev/null || sudo -n mkdir -p /var/run/sshd 2>/dev/null || true); (ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1 || ssh-keygen -A 2>/dev/null || sudo -n ssh-keygen -A 2>/dev/null || true); (/usr/sbin/sshd 2>/dev/null || sudo -n /usr/sbin/sshd 2>/dev/null || service ssh start 2>/dev/null || sudo -n service ssh start 2>/dev/null || true); fi"
         runGhCommand(
             args = listOf("codespace", "ssh", "-c", codespaceName, "--", remoteCmd),
             token = token,
