@@ -12,6 +12,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -63,6 +64,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import gh.codespace.ssh.ui.components.LaunchSplashOverlay
 import gh.codespace.ssh.ui.screens.BootstrapScreen
 import gh.codespace.ssh.ui.screens.CodespacesScreen
 import gh.codespace.ssh.ui.screens.FileBridgeScreen
@@ -88,6 +90,7 @@ class MainActivity : ComponentActivity() {
                 var currentTab by rememberSaveable { mutableIntStateOf(0) }
                 var showCreateDialog by rememberSaveable { mutableStateOf(false) }
                 var showAccountSheet by rememberSaveable { mutableStateOf(false) }
+                var showLaunchSplash by rememberSaveable { mutableStateOf(true) }
                 val snackbarHostState = remember { SnackbarHostState() }
                 val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -111,20 +114,21 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                when {
-                    !uiState.bootstrap.isComplete -> {
-                        Scaffold(
-                            contentWindowInsets = WindowInsets.safeDrawing,
-                            containerColor = MaterialTheme.colorScheme.background,
-                            snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
-                        ) { innerPadding ->
-                            BootstrapScreen(
-                                state = uiState.bootstrap,
-                                onRetry = { viewModel.runBootstrapAndRestore(forceReinstall = true) },
-                                modifier = Modifier.padding(innerPadding)
-                            )
+                Box(modifier = Modifier.fillMaxSize()) {
+                    when {
+                        !uiState.bootstrap.isComplete -> {
+                            Scaffold(
+                                contentWindowInsets = WindowInsets.safeDrawing,
+                                containerColor = MaterialTheme.colorScheme.background,
+                                snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
+                            ) { innerPadding ->
+                                BootstrapScreen(
+                                    state = uiState.bootstrap,
+                                    onRetry = { viewModel.runBootstrapAndRestore(forceReinstall = true) },
+                                    modifier = Modifier.padding(innerPadding)
+                                )
+                            }
                         }
-                    }
 
                     !uiState.auth.isSignedIn -> {
                         Scaffold(
@@ -320,6 +324,13 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         }
+                    }
+                    }
+
+                    if (showLaunchSplash) {
+                        LaunchSplashOverlay(
+                            onFinished = { showLaunchSplash = false }
+                        )
                     }
                 }
             }
