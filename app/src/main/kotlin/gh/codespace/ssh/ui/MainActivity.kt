@@ -338,7 +338,7 @@ class MainActivity : ComponentActivity() {
 
                     if (!uiState.hasCompletedLaunchSplash && currentTab == 0 && !showCreateDialog && !showAccountSheet) {
                         LaunchSplashOverlay(
-                            alignCenter = uiState.auth.isSignedIn || !uiState.bootstrap.isComplete,
+                            alignCenter = true,
                             onFinished = { viewModel.markLaunchSplashCompleted() }
                         )
                     }

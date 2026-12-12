@@ -31,6 +31,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathMeasure
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -51,10 +52,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Truly transparent launch overlay (Color.Transparent backdrop, zero shadow-layer artifacts)
- * showing a crisp rounded-square container whose logo parts assemble sequentially and fade out cleanly.
- * Centered when on main workspace screens to never clash with the TopAppBar, and placed in the
- * upper hero region on Login so it never overlaps the Sign in with GitHub heading.
+ * Transparent launch splash overlay (`Color.Transparent` full-screen backdrop, zero black
+ * background or opaque scrim) inspired by App Cloner's splash rebuild:
+ * renders a centered rounded-square box where the Codespace logo's geometric parts assemble
+ * step-by-step (outer cyan hexagon halves -> inner emerald hexagon stroke -> '>' chevron arms
+ * -> '_' cursor bar), holds briefly with a subtle glow settle, and fades smoothly into the app.
  */
 @Composable
 fun LaunchSplashOverlay(
@@ -64,69 +66,82 @@ fun LaunchSplashOverlay(
 ) {
     val density = LocalDensity.current
     val latestOnFinished by rememberUpdatedState(onFinished)
-    val boxScale = remember { Animatable(0.88f) }
+
+    val boxScale = remember { Animatable(0.82f) }
+    val borderAlpha = remember { Animatable(0f) }
     val outerHexProgress = remember { Animatable(0f) }
     val innerHexProgress = remember { Animatable(0f) }
     val chevronTopProgress = remember { Animatable(0f) }
     val chevronBottomProgress = remember { Animatable(0f) }
     val cursorProgress = remember { Animatable(0f) }
+    val glowPulse = remember { Animatable(0f) }
     val overlayAlpha = remember { Animatable(1f) }
 
-    // Pre-allocated Path objects to avoid per-frame allocations during animation
+    // Pre-allocated Path and PathMeasure objects for allocation-free per-frame drawing
     val leftOuterPath = remember { Path() }
     val rightOuterPath = remember { Path() }
-    val innerHexPath = remember { Path() }
-    val boxShape = remember { RoundedCornerShape(22.dp) }
+    val innerHexFullPath = remember { Path() }
+    val innerHexDrawPath = remember { Path() }
+    val innerHexMeasure = remember { PathMeasure() }
+    val boxShape = remember { RoundedCornerShape(24.dp) }
 
     var containerHeightPx by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(Unit) {
         try {
-            withTimeoutOrNull(900L) {
+            withTimeoutOrNull(1450L) {
                 coroutineScope {
+                    // Container pops cleanly into place
                     launch {
                         boxScale.animateTo(
                             targetValue = 1f,
                             animationSpec = spring(
                                 dampingRatio = Spring.DampingRatioMediumBouncy,
-                                stiffness = Spring.StiffnessMedium
+                                stiffness = Spring.StiffnessMediumLow
                             )
                         )
                     }
-                    // Part 1: Outer cyan hexagon halves assembling into alignment
                     launch {
-                        outerHexProgress.animateTo(
+                        borderAlpha.animateTo(
                             targetValue = 1f,
                             animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing)
                         )
                     }
-                    // Part 2: Inner emerald hexagon locking cleanly inside
+                    // Step 1: Outer cyan hexagon halves converge into alignment
                     launch {
-                        delay(100L)
-                        innerHexProgress.animateTo(
+                        delay(40L)
+                        outerHexProgress.animateTo(
                             targetValue = 1f,
-                            animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing)
+                            animationSpec = tween(durationMillis = 300, easing = FastOutSlowInEasing)
                         )
                     }
-                    // Part 3a: Top diagonal arm of '>' chevron
+                    // Step 2: Inner emerald hexagon traces progressively around all 6 sides
                     launch {
                         delay(200L)
+                        innerHexProgress.animateTo(
+                            targetValue = 1f,
+                            animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing)
+                        )
+                    }
+                    // Step 3a: Top diagonal arm of '>' chevron draws in
+                    launch {
+                        delay(380L)
                         chevronTopProgress.animateTo(
                             targetValue = 1f,
-                            animationSpec = tween(durationMillis = 140, easing = FastOutSlowInEasing)
+                            animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing)
                         )
                     }
-                    // Part 3b: Bottom diagonal arm of '>' chevron
+                    // Step 3b: Bottom diagonal arm of '>' chevron completes the glyph
                     launch {
-                        delay(260L)
+                        delay(480L)
                         chevronBottomProgress.animateTo(
                             targetValue = 1f,
-                            animationSpec = tween(durationMillis = 140, easing = FastOutSlowInEasing)
+                            animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing)
                         )
                     }
-                    // Part 4: Terminal '_' cursor bar snapping into place
+                    // Step 4: Underscore '_' cursor snaps into place
                     launch {
-                        delay(330L)
+                        delay(600L)
                         cursorProgress.animateTo(
                             targetValue = 1f,
                             animationSpec = spring(
@@ -135,19 +150,28 @@ fun LaunchSplashOverlay(
                             )
                         )
                     }
+                    // Step 5: Subtle neon completion pulse
+                    launch {
+                        delay(680L)
+                        glowPulse.animateTo(
+                            targetValue = 1f,
+                            animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing)
+                        )
+                    }
                 }
-                delay(110L)
+                // Brief settle so completed logo is clearly legible before fade-out
+                delay(160L)
                 coroutineScope {
                     launch {
                         boxScale.animateTo(
                             targetValue = 0.94f,
-                            animationSpec = tween(durationMillis = 170, easing = LinearOutSlowInEasing)
+                            animationSpec = tween(durationMillis = 220, easing = LinearOutSlowInEasing)
                         )
                     }
                     launch {
                         overlayAlpha.animateTo(
                             targetValue = 0f,
-                            animationSpec = tween(durationMillis = 170, easing = LinearOutSlowInEasing)
+                            animationSpec = tween(durationMillis = 220, easing = LinearOutSlowInEasing)
                         )
                     }
                 }
@@ -159,12 +183,7 @@ fun LaunchSplashOverlay(
 
     val containerHeightDp = with(density) { containerHeightPx.toDp() }
     val compactHeight = containerHeightPx > 0 && containerHeightDp < 640.dp
-    val boxSize = if (compactHeight) 80.dp else 92.dp
-    val loginTopPadding = if (containerHeightPx > 0) {
-        (containerHeightDp * 0.16f).coerceIn(72.dp, 148.dp)
-    } else {
-        96.dp
-    }
+    val boxSize = if (compactHeight) 86.dp else 98.dp
 
     Box(
         modifier = modifier
@@ -178,9 +197,6 @@ fun LaunchSplashOverlay(
     ) {
         Box(
             modifier = Modifier
-                .then(
-                    if (alignCenter) Modifier else Modifier.padding(top = loginTopPadding)
-                )
                 .size(boxSize)
                 .graphicsLayer {
                     val s = boxScale.value
@@ -188,31 +204,37 @@ fun LaunchSplashOverlay(
                     scaleY = s
                 }
                 .clip(boxShape)
-                .background(ObsidianSurface.copy(alpha = 0.74f), boxShape)
-                .border(1.2.dp, ElectricCyan.copy(alpha = 0.45f), boxShape)
+                .background(ObsidianSurface.copy(alpha = 0.88f), boxShape)
+                .border(
+                    width = 1.25.dp,
+                    color = ElectricCyan.copy(alpha = 0.50f * borderAlpha.value),
+                    shape = boxShape
+                )
                 .testTag("splash_square_box")
         ) {
             Canvas(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(14.dp)
+                    .padding(9.dp)
             ) {
                 val w = size.width
                 val h = size.height
                 val strokePx = w * 0.068f
+                val highlightCyan = Color(0xFF67E8F9)
 
-                // Subtle inner ambient glow matching the app icon palette
+                // Ambient neon core glow matching the app icon palette
+                val glowAlpha = 0.18f * outerHexProgress.value + 0.14f * glowPulse.value
                 drawCircle(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            ElectricCyan.copy(alpha = 0.22f * outerHexProgress.value),
-                            EmeraldMint.copy(alpha = 0.10f * innerHexProgress.value),
+                            ElectricCyan.copy(alpha = glowAlpha),
+                            EmeraldMint.copy(alpha = 0.12f * innerHexProgress.value),
                             Color.Transparent
                         ),
                         center = center,
-                        radius = w * 0.52f
+                        radius = w * 0.50f
                     ),
-                    radius = w * 0.52f,
+                    radius = w * 0.50f,
                     center = center
                 )
 
@@ -224,11 +246,11 @@ fun LaunchSplashOverlay(
                     )
                 }
 
-                // 1. Outer Cyan Hexagon rebuilt half-by-half
+                // 1. Outer Cyan Hexagon rebuilt half-by-half with subtle neon halo
                 val outerT = outerHexProgress.value
                 if (outerT > 0.01f) {
-                    val outerR = w * 0.44f
-                    val spread = (1f - outerT) * (w * 0.16f)
+                    val outerR = w * 0.42f
+                    val spread = (1f - outerT) * (w * 0.18f)
                     val p0 = hexPoint(outerR, 0)
                     val p1 = hexPoint(outerR, 1)
                     val p2 = hexPoint(outerR, 2)
@@ -237,17 +259,29 @@ fun LaunchSplashOverlay(
                     val p5 = hexPoint(outerR, 5)
 
                     leftOuterPath.reset()
-                    leftOuterPath.moveTo(p0.x - spread, p0.y - spread * 0.5f)
-                    leftOuterPath.lineTo(p5.x - spread, p5.y - spread * 0.5f)
-                    leftOuterPath.lineTo(p4.x - spread, p4.y - spread * 0.5f)
-                    leftOuterPath.lineTo(p3.x - spread, p3.y - spread * 0.5f)
+                    leftOuterPath.moveTo(p0.x - spread, p0.y - spread * 0.45f)
+                    leftOuterPath.lineTo(p5.x - spread, p5.y - spread * 0.45f)
+                    leftOuterPath.lineTo(p4.x - spread, p4.y - spread * 0.45f)
+                    leftOuterPath.lineTo(p3.x - spread, p3.y - spread * 0.45f)
 
                     rightOuterPath.reset()
-                    rightOuterPath.moveTo(p0.x + spread, p0.y + spread * 0.5f)
-                    rightOuterPath.lineTo(p1.x + spread, p1.y + spread * 0.5f)
-                    rightOuterPath.lineTo(p2.x + spread, p2.y + spread * 0.5f)
-                    rightOuterPath.lineTo(p3.x + spread, p3.y + spread * 0.5f)
+                    rightOuterPath.moveTo(p0.x + spread, p0.y + spread * 0.45f)
+                    rightOuterPath.lineTo(p1.x + spread, p1.y + spread * 0.45f)
+                    rightOuterPath.lineTo(p2.x + spread, p2.y + spread * 0.45f)
+                    rightOuterPath.lineTo(p3.x + spread, p3.y + spread * 0.45f)
 
+                    drawPath(
+                        path = leftOuterPath,
+                        color = ElectricCyan,
+                        alpha = 0.24f * outerT,
+                        style = Stroke(width = strokePx * 2.1f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    )
+                    drawPath(
+                        path = rightOuterPath,
+                        color = ElectricCyan,
+                        alpha = 0.24f * outerT,
+                        style = Stroke(width = strokePx * 2.1f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    )
                     drawPath(
                         path = leftOuterPath,
                         color = ElectricCyan,
@@ -262,74 +296,107 @@ fun LaunchSplashOverlay(
                     )
                 }
 
-                // 2. Inner Emerald Hexagon scaling cleanly into place
+                // 2. Inner Emerald Hexagon traced progressively along its perimeter
                 val innerT = innerHexProgress.value
                 if (innerT > 0.01f) {
-                    val innerR = w * 0.34f * (0.76f + 0.24f * innerT)
-                    innerHexPath.reset()
+                    val innerR = w * 0.325f * (0.88f + 0.12f * innerT)
+                    innerHexFullPath.reset()
                     val start = hexPoint(innerR, 0)
-                    innerHexPath.moveTo(start.x, start.y)
+                    innerHexFullPath.moveTo(start.x, start.y)
                     for (i in 1..5) {
                         val pt = hexPoint(innerR, i)
-                        innerHexPath.lineTo(pt.x, pt.y)
+                        innerHexFullPath.lineTo(pt.x, pt.y)
                     }
-                    innerHexPath.close()
+                    innerHexFullPath.close()
+
+                    innerHexMeasure.setPath(innerHexFullPath, false)
+                    innerHexDrawPath.reset()
+                    innerHexMeasure.getSegment(0f, innerHexMeasure.length * innerT, innerHexDrawPath, true)
 
                     drawPath(
-                        path = innerHexPath,
+                        path = innerHexDrawPath,
+                        color = EmeraldMint,
+                        alpha = 0.22f * innerT,
+                        style = Stroke(width = strokePx * 1.8f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    )
+                    drawPath(
+                        path = innerHexDrawPath,
                         color = EmeraldMint,
                         alpha = innerT,
-                        style = Stroke(width = strokePx * 0.85f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                        style = Stroke(width = strokePx * 0.84f, cap = StrokeCap.Round, join = StrokeJoin.Round)
                     )
                 }
 
-                // 3a. Top diagonal arm of '>' chevron
+                // 3a. Top diagonal arm of '>' chevron drawing inward to apex
                 val topArmT = chevronTopProgress.value
                 if (topArmT > 0.01f) {
-                    val shift = (1f - topArmT) * (-w * 0.14f)
-                    val start = Offset(w * 0.34f + shift, h * 0.38f + shift * 0.4f)
+                    val shift = (1f - topArmT) * (-w * 0.12f)
+                    val start = Offset(w * 0.34f + shift, h * 0.37f + shift * 0.35f)
                     val end = Offset(
-                        start.x + (w * 0.13f) * topArmT,
-                        start.y + (h * 0.12f) * topArmT
+                        start.x + (w * 0.135f) * topArmT,
+                        start.y + (h * 0.125f) * topArmT
                     )
                     drawLine(
-                        color = ElectricCyan.copy(alpha = topArmT),
+                        color = ElectricCyan.copy(alpha = 0.26f * topArmT),
                         start = start,
                         end = end,
-                        strokeWidth = strokePx * 1.05f,
+                        strokeWidth = strokePx * 2.0f,
+                        cap = StrokeCap.Round
+                    )
+                    drawLine(
+                        color = highlightCyan.copy(alpha = topArmT),
+                        start = start,
+                        end = end,
+                        strokeWidth = strokePx * 1.08f,
                         cap = StrokeCap.Round
                     )
                 }
 
-                // 3b. Bottom diagonal arm of '>' chevron
+                // 3b. Bottom diagonal arm of '>' chevron drawing outward from apex
                 val bottomArmT = chevronBottomProgress.value
                 if (bottomArmT > 0.01f) {
-                    val shift = (1f - bottomArmT) * (-w * 0.14f)
-                    val apex = Offset(w * 0.47f + shift, h * 0.50f)
+                    val shift = (1f - bottomArmT) * (-w * 0.10f)
+                    val apex = Offset(w * 0.475f + shift, h * 0.495f)
                     val end = Offset(
-                        apex.x - (w * 0.13f) * bottomArmT,
-                        apex.y + (h * 0.12f) * bottomArmT
+                        apex.x - (w * 0.135f) * bottomArmT,
+                        apex.y + (h * 0.125f) * bottomArmT
                     )
                     drawLine(
-                        color = ElectricCyan.copy(alpha = bottomArmT),
+                        color = ElectricCyan.copy(alpha = 0.26f * bottomArmT),
                         start = apex,
                         end = end,
-                        strokeWidth = strokePx * 1.05f,
+                        strokeWidth = strokePx * 2.0f,
+                        cap = StrokeCap.Round
+                    )
+                    drawLine(
+                        color = highlightCyan.copy(alpha = bottomArmT),
+                        start = apex,
+                        end = end,
+                        strokeWidth = strokePx * 1.08f,
                         cap = StrokeCap.Round
                     )
                 }
 
-                // 4. Terminal underscore '_' snapping into place
+                // 4. Terminal underscore '_' sliding & snapping cleanly into place
                 val cursorT = cursorProgress.value.coerceIn(0f, 1.15f)
                 if (cursorT > 0.01f) {
-                    val yDrop = (1f - cursorT.coerceAtMost(1f)) * (h * 0.12f)
-                    val startX = w * 0.51f
-                    val endX = startX + (w * 0.16f) * cursorT.coerceAtMost(1f)
+                    val clamped = cursorT.coerceAtMost(1f)
+                    val xSlide = (1f - clamped) * (w * 0.10f)
+                    val startX = w * 0.515f + xSlide
+                    val endX = startX + (w * 0.155f) * clamped
+                    val cursorY = h * 0.62f
                     drawLine(
-                        color = ElectricCyan.copy(alpha = cursorT.coerceIn(0f, 1f)),
-                        start = Offset(startX, h * 0.62f + yDrop),
-                        end = Offset(endX, h * 0.62f + yDrop),
-                        strokeWidth = strokePx * 1.05f,
+                        color = ElectricCyan.copy(alpha = 0.28f * clamped),
+                        start = Offset(startX, cursorY),
+                        end = Offset(endX, cursorY),
+                        strokeWidth = strokePx * 2.0f,
+                        cap = StrokeCap.Round
+                    )
+                    drawLine(
+                        color = highlightCyan.copy(alpha = clamped),
+                        start = Offset(startX, cursorY),
+                        end = Offset(endX, cursorY),
+                        strokeWidth = strokePx * 1.08f,
                         cap = StrokeCap.Round
                     )
                 }
