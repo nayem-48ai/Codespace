@@ -55,6 +55,7 @@ import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -273,6 +274,54 @@ fun CodespacesScreen(
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            if (!uiState.isOnline) {
+                item(key = "offline_banner") {
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f)
+                        ),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("codespaces_offline_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.WifiOff,
+                                contentDescription = "No internet connection",
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "No internet connection",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                                Text(
+                                    text = "Reconnect Wi-Fi or mobile data to refresh or connect.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.85f)
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = { viewModel.refreshCodespaces() },
+                                contentPadding = PaddingValues(horizontal = 12.dp),
+                                modifier = Modifier.minimumInteractiveComponentSize()
+                            ) {
+                                Text("Retry", maxLines = 1, softWrap = false)
+                            }
+                        }
+                    }
+                }
+            }
+
             if (uiState.sessionTabs.isNotEmpty()) {
                 item(key = "active_sessions_header") {
                     Text(
@@ -495,9 +544,11 @@ private fun CodespaceCard(
 ) {
     var showOverflowMenu by remember { mutableStateOf(false) }
 
-    val stateColor = when (cs.state) {
-        CodespaceState.AVAILABLE -> EmeraldMint
-        CodespaceState.STARTING, CodespaceState.REBUILDING, CodespaceState.STOPPING -> AmberGlow
+    val stateColor = when {
+        sessionTab?.isPtyRunning == true -> EmeraldMint
+        sessionTab?.isConnecting == true -> AmberGlow
+        cs.state == CodespaceState.AVAILABLE -> EmeraldMint
+        cs.state == CodespaceState.STARTING || cs.state == CodespaceState.REBUILDING || cs.state == CodespaceState.STOPPING -> AmberGlow
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 
@@ -512,9 +563,13 @@ private fun CodespaceCard(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.Top
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 10.dp)
+                ) {
                     Text(
                         text = cs.repoFullName.ifBlank { cs.displayName },
                         style = MaterialTheme.typography.titleMedium,
@@ -531,7 +586,7 @@ private fun CodespaceCard(
                     )
                 }
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
@@ -541,25 +596,38 @@ private fun CodespaceCard(
                         modifier = Modifier.size(15.dp)
                     )
                     Surface(
-                        color = stateColor.copy(alpha = 0.16f),
-                        shape = MaterialTheme.shapes.small
+                        color = stateColor.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, stateColor.copy(alpha = 0.35f)),
+                        shape = RoundedCornerShape(999.dp)
                     ) {
-                        Text(
-                            text = when {
-                                sessionTab?.isPtyRunning == true -> "Live"
-                                sessionTab?.isConnecting == true -> "Connecting"
-                                else -> cs.state.label
-                            },
-                            style = MaterialTheme.typography.labelMedium,
-                            color = stateColor,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .background(stateColor, CircleShape)
+                            )
+                            Text(
+                                text = when {
+                                    sessionTab?.isPtyRunning == true -> "Live"
+                                    sessionTab?.isConnecting == true -> "Connecting"
+                                    else -> cs.state.label
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = stateColor,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
                     }
                     Box {
                         IconButton(
                             onClick = { showOverflowMenu = true },
                             modifier = Modifier
-                                .size(36.dp)
+                                .size(40.dp)
                                 .testTag("codespace_menu_${cs.name}")
                         ) {
                             Icon(

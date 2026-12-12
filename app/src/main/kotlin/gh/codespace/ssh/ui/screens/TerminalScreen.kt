@@ -49,6 +49,7 @@ import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -71,9 +72,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -93,6 +97,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import gh.codespace.ssh.persistence.TerminalCommandHelper
 import gh.codespace.ssh.ssh.TerminalSnapshot
 import gh.codespace.ssh.ui.theme.AmberGlow
@@ -101,23 +106,26 @@ import gh.codespace.ssh.ui.theme.EmeraldMint
 import gh.codespace.ssh.ui.theme.MonoFontFamily
 import gh.codespace.ssh.viewmodel.CodespaceUiState
 import gh.codespace.ssh.viewmodel.CodespaceViewModel
+import gh.codespace.ssh.viewmodel.SessionTabSummary
+import kotlinx.coroutines.flow.StateFlow
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TerminalScreen(
     uiState: CodespaceUiState,
-    snapshot: TerminalSnapshot,
+    snapshotFlow: StateFlow<TerminalSnapshot>,
     viewModel: CodespaceViewModel,
     onBack: () -> Unit,
     onOpenCodespaces: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val snapshotState = snapshotFlow.collectAsStateWithLifecycle()
     val fontSizeSp = uiState.terminalFontSizeSp
     val userAdjustedFont = !uiState.terminalAutoFit
     val defaultFgColor = Color(uiState.terminalTextColorArgb)
-    var ctrlActive by remember { mutableStateOf(false) }
-    var altActive by remember { mutableStateOf(false) }
-    var shiftActive by remember { mutableStateOf(false) }
+    val ctrlState = remember { mutableStateOf(false) }
+    val altState = remember { mutableStateOf(false) }
+    val shiftState = remember { mutableStateOf(false) }
     var showDrawer by remember { mutableStateOf(false) }
     var showSessionMenu by remember { mutableStateOf(false) }
     var showRecreateConfirm by remember { mutableStateOf(false) }
@@ -126,11 +134,12 @@ fun TerminalScreen(
     val activeSession = uiState.activeSession
     val isPtyRunning = activeSession?.isPtyRunning == true
     val isConnecting = activeSession?.isConnecting == true
+    val latestIsPtyRunning by rememberUpdatedState(isPtyRunning)
 
     fun clearModifiers() {
-        ctrlActive = false
-        altActive = false
-        shiftActive = false
+        ctrlState.value = false
+        altState.value = false
+        shiftState.value = false
     }
 
     fun sendKey(bytes: ByteArray) {
@@ -140,13 +149,16 @@ fun TerminalScreen(
     fun sendPrintable(raw: String) {
         if (raw.isEmpty()) return
         val sb = mutableListOf<Byte>()
+        val isShift = shiftState.value
+        val isCtrl = ctrlState.value
+        val isAlt = altState.value
         for (ch in raw) {
             var c = ch
-            if (shiftActive && c in 'a'..'z') {
+            if (isShift && c in 'a'..'z') {
                 c = c.uppercaseChar()
             }
             when {
-                ctrlActive -> {
+                isCtrl -> {
                     val upper = c.uppercaseChar()
                     val code = if (upper in '@'..'_' || upper in 'A'..'Z') {
                         upper.code and 0x1F
@@ -155,7 +167,7 @@ fun TerminalScreen(
                     }
                     sb.add(code.toByte())
                 }
-                altActive -> {
+                isAlt -> {
                     sb.add(0x1B)
                     sb.addAll(c.toString().toByteArray(Charsets.UTF_8).toList())
                 }
@@ -170,9 +182,9 @@ fun TerminalScreen(
 
     fun modifierMask(extraShift: Boolean, extraAlt: Boolean, extraCtrl: Boolean): Int {
         var mask = 1
-        if (extraShift || shiftActive) mask += 1
-        if (extraAlt || altActive) mask += 2
-        if (extraCtrl || ctrlActive) mask += 4
+        if (extraShift || shiftState.value) mask += 1
+        if (extraAlt || altState.value) mask += 2
+        if (extraCtrl || ctrlState.value) mask += 4
         return mask
     }
 
@@ -186,7 +198,7 @@ fun TerminalScreen(
         clearModifiers()
         val seq = if (mod > 1) {
             "\u001b[1;$mod$letter"
-        } else if (snapshot.applicationCursorKeys) {
+        } else if (snapshotState.value.applicationCursorKeys) {
             "\u001bO$letter"
         } else {
             "\u001b[$letter"
@@ -212,7 +224,7 @@ fun TerminalScreen(
     }
 
     fun sendTab(extraShift: Boolean = false) {
-        val useShift = extraShift || shiftActive
+        val useShift = extraShift || shiftState.value
         clearModifiers()
         if (useShift) {
             sendKey("\u001b[Z".toByteArray(Charsets.US_ASCII))
@@ -222,9 +234,10 @@ fun TerminalScreen(
     }
 
     fun sendMouseEvent(buttonCode: Int, col1Based: Int, row1Based: Int, release: Boolean) {
-        if (!snapshot.mouseTrackingEnabled || !isPtyRunning) return
+        val snap = snapshotState.value
+        if (!snap.mouseTrackingEnabled || !latestIsPtyRunning) return
         val suffix = if (release) 'm' else 'M'
-        val seq = if (snapshot.mouseSgrMode) {
+        val seq = if (snap.mouseSgrMode) {
             "\u001b[<$buttonCode;$col1Based;$row1Based$suffix"
         } else {
             val code = if (release) 3 else buttonCode
@@ -246,7 +259,7 @@ fun TerminalScreen(
                 isPtyRunning = isPtyRunning,
                 isConnecting = isConnecting,
                 fontSizeSp = fontSizeSp,
-                cols = snapshot.cols,
+                cols = snapshotState.value.cols,
                 selectedColorArgb = uiState.terminalTextColorArgb,
                 onDecreaseFont = {
                     val next = (fontSizeSp - 0.5f).coerceAtLeast(6.5f)
@@ -388,19 +401,10 @@ fun TerminalScreen(
                                 )
                         )
                     }
-                    Text(
-                        text = when {
-                            activeSession != null && snapshot.windowTitle.isNotBlank() && isPtyRunning ->
-                                "${activeSession.repoShortName} • ${snapshot.windowTitle}"
-                            activeSession != null ->
-                                "${activeSession.remoteUsername}@${activeSession.repoShortName}"
-                            else -> "Select Codespace"
-                        },
-                        fontFamily = MonoFontFamily,
-                        fontSize = 11.5.sp,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    TerminalTopBarTitle(
+                        activeSession = activeSession,
+                        isPtyRunning = isPtyRunning,
+                        snapshotState = snapshotState,
                         modifier = Modifier.weight(1f, fill = false)
                     )
                     Icon(
@@ -485,13 +489,7 @@ fun TerminalScreen(
                 }
             }
 
-            Text(
-                text = "${snapshot.cols}x${snapshot.rows}",
-                fontFamily = MonoFontFamily,
-                fontSize = 10.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
-                modifier = Modifier.padding(horizontal = 4.dp)
-            )
+            TerminalGridDimensionsBadge(snapshotState = snapshotState)
 
             if (activeSession != null && !isPtyRunning && !isConnecting) {
                 Box(
@@ -536,21 +534,21 @@ fun TerminalScreen(
             factory = { ctx ->
                 TerminalInputView(ctx).also { view ->
                     terminalInputView = view
+                    view.onSendBytes = { sendKey(it) }
+                    view.onSendPrintable = { sendPrintable(it) }
+                    view.onPasteText = { viewModel.pasteToPty(it) }
+                    view.onClipboardPaste = { viewModel.pasteFromClipboard() }
+                    view.onSendTab = { sendTab(it) }
+                    view.onSendArrow = { letter, s, a, c -> sendArrow(letter, s, a, c) }
+                    view.onSendCursorOrTilde = { num, letter, s, a, c -> sendTildeOrCursorKey(num, letter, s, a, c) }
+                    view.hasActiveModifiers = { ctrlState.value || altState.value || shiftState.value }
+                    view.isCtrlActive = { ctrlState.value }
+                    view.isAltActive = { altState.value }
+                    view.onConsumeModifiers = { clearModifiers() }
                 }
             },
             update = { view ->
                 terminalInputView = view
-                view.onSendBytes = { sendKey(it) }
-                view.onSendPrintable = { sendPrintable(it) }
-                view.onPasteText = { viewModel.pasteToPty(it) }
-                view.onClipboardPaste = { viewModel.pasteFromClipboard() }
-                view.onSendTab = { sendTab(it) }
-                view.onSendArrow = { letter, s, a, c -> sendArrow(letter, s, a, c) }
-                view.onSendCursorOrTilde = { num, letter, s, a, c -> sendTildeOrCursorKey(num, letter, s, a, c) }
-                view.hasActiveModifiers = { ctrlActive || altActive || shiftActive }
-                view.isCtrlActive = { ctrlActive }
-                view.isAltActive = { altActive }
-                view.onConsumeModifiers = { clearModifiers() }
             },
             modifier = Modifier
                 .size(1.dp)
@@ -559,7 +557,10 @@ fun TerminalScreen(
 
         // Full-Bleed Terminal Canvas Viewport
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            val showEmptyOverlay = activeSession == null || (!isPtyRunning && !snapshot.hasNonBlankContent)
+            val hasNonBlankContent by remember(snapshotState) {
+                derivedStateOf { snapshotState.value.hasNonBlankContent }
+            }
+            val showEmptyOverlay = activeSession == null || (!isPtyRunning && !hasNonBlankContent)
 
             if (showEmptyOverlay) {
                 Box(
@@ -588,7 +589,24 @@ fun TerminalScreen(
                                     )
                                 }
                             } else {
-                                if (!uiState.errorBanner.isNullOrBlank()) {
+                                if (!uiState.isOnline) {
+                                    Icon(
+                                        imageVector = Icons.Filled.WifiOff,
+                                        contentDescription = "No internet connection",
+                                        tint = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.size(30.dp)
+                                    )
+                                    Text(
+                                        text = "No internet connection",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                    Text(
+                                        text = "Reconnect Wi-Fi or mobile data to connect to a Codespace.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                } else if (!uiState.errorBanner.isNullOrBlank()) {
                                     Icon(
                                         imageVector = Icons.Filled.Warning,
                                         contentDescription = null,
@@ -668,17 +686,18 @@ fun TerminalScreen(
                                 }
                             }
                         } else if (!activeSession.isConnected) {
+                            val isOfflineFailure = !uiState.isOnline || activeSession.lastError == "No internet connection"
                             Icon(
-                                imageVector = Icons.Filled.Warning,
+                                imageVector = if (isOfflineFailure) Icons.Filled.WifiOff else Icons.Filled.Warning,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.error,
                                 modifier = Modifier.size(32.dp)
                             )
                             Text(
-                                text = if (activeSession.lastError == "Connection cancelled") {
-                                    "Connection Cancelled"
-                                } else {
-                                    "Connection Failed"
+                                text = when {
+                                    isOfflineFailure -> "No internet connection"
+                                    activeSession.lastError == "Connection cancelled" -> "Connection Cancelled"
+                                    else -> "Connection Failed"
                                 },
                                 style = MaterialTheme.typography.titleMedium
                             )
@@ -688,7 +707,11 @@ fun TerminalScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             Text(
-                                text = activeSession.lastError ?: activeSession.statusDetail,
+                                text = if (isOfflineFailure) {
+                                    "Connect to Wi-Fi or mobile data, then tap Retry Connect."
+                                } else {
+                                    activeSession.lastError ?: activeSession.statusDetail
+                                },
                                 fontFamily = MonoFontFamily,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.error
@@ -707,23 +730,25 @@ fun TerminalScreen(
                                 ) {
                                     Text("Retry Connect", maxLines = 1)
                                 }
-                                FilledTonalButton(
-                                    onClick = { viewModel.forceProbeSshNow(activeSession.codespaceName) },
-                                    modifier = Modifier.minimumInteractiveComponentSize()
-                                ) {
-                                    Text("Probe SSH", maxLines = 1)
-                                }
-                                OutlinedButton(
-                                    onClick = { viewModel.restartCodespaceAndConnect(activeSession.codespaceName) },
-                                    modifier = Modifier.minimumInteractiveComponentSize()
-                                ) {
-                                    Text("Restart", maxLines = 1)
-                                }
-                                OutlinedButton(
-                                    onClick = { showRecreateConfirm = true },
-                                    modifier = Modifier.minimumInteractiveComponentSize()
-                                ) {
-                                    Text("Recreate", maxLines = 1)
+                                if (!isOfflineFailure) {
+                                    FilledTonalButton(
+                                        onClick = { viewModel.forceProbeSshNow(activeSession.codespaceName) },
+                                        modifier = Modifier.minimumInteractiveComponentSize()
+                                    ) {
+                                        Text("Probe SSH", maxLines = 1)
+                                    }
+                                    OutlinedButton(
+                                        onClick = { viewModel.restartCodespaceAndConnect(activeSession.codespaceName) },
+                                        modifier = Modifier.minimumInteractiveComponentSize()
+                                    ) {
+                                        Text("Restart", maxLines = 1)
+                                    }
+                                    OutlinedButton(
+                                        onClick = { showRecreateConfirm = true },
+                                        modifier = Modifier.minimumInteractiveComponentSize()
+                                    ) {
+                                        Text("Recreate", maxLines = 1)
+                                    }
                                 }
                                 TextButton(
                                     onClick = onOpenCodespaces,
@@ -758,7 +783,7 @@ fun TerminalScreen(
                 }
             } else {
                 TerminalViewport(
-                    snapshot = snapshot,
+                    snapshotState = snapshotState,
                     isPtyRunning = isPtyRunning,
                     fontSizeSp = fontSizeSp,
                     userAdjustedFont = userAdjustedFont,
@@ -769,13 +794,13 @@ fun TerminalScreen(
                             autoFit = if (fromUser) false else uiState.terminalAutoFit
                         )
                     },
-                    onGridSizeChanged = { cols, rows, wPx, hPx ->
+                    onGridSizeChanged = { cols, rows, wPx, hPx, forceSync ->
                         viewModel.resizePty(
                             cols = cols,
                             rows = rows,
                             widthPx = wPx,
                             heightPx = hPx,
-                            forceSync = isPtyRunning
+                            forceSync = forceSync
                         )
                     },
                     onTapShowKeyboard = {
@@ -796,6 +821,7 @@ fun TerminalScreen(
 
                 // Non-blocking status / reconnect banner when scrollback exists
                 if (activeSession != null && !isPtyRunning) {
+                    val isOfflineBanner = !uiState.isOnline || activeSession.lastError == "No internet connection"
                     Surface(
                         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
                         border = BorderStroke(
@@ -838,16 +864,16 @@ fun TerminalScreen(
                                 }
                             } else {
                                 Icon(
-                                    imageVector = Icons.Filled.Warning,
+                                    imageVector = if (isOfflineBanner) Icons.Filled.WifiOff else Icons.Filled.Warning,
                                     contentDescription = null,
-                                    tint = if (activeSession.isConnected) AmberGlow else MaterialTheme.colorScheme.error,
+                                    tint = if (activeSession.isConnected && !isOfflineBanner) AmberGlow else MaterialTheme.colorScheme.error,
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Text(
-                                    text = activeSession.lastError ?: activeSession.statusDetail,
+                                    text = if (isOfflineBanner) "No internet connection" else (activeSession.lastError ?: activeSession.statusDetail),
                                     fontFamily = MonoFontFamily,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (activeSession.isConnected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.error,
+                                    color = if (activeSession.isConnected && !isOfflineBanner) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.error,
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f)
@@ -890,9 +916,9 @@ fun TerminalScreen(
         // Row 1: ESC, DRW, TAB, HOME(⇱H), PGUP(Pg▲), KBD, UP(▲), CTRL d CTRL d(🗑), ALT ENTER(↵)
         // Row 2: CTRL, ALT, SHF, END(E⇲), PGDN(Pg▼), LEFT(◀), DOWN(▼), RIGHT(▶), /
         TermuxExtraKeysBar(
-            ctrlActive = ctrlActive,
-            altActive = altActive,
-            shiftActive = shiftActive,
+            ctrlActive = ctrlState.value,
+            altActive = altState.value,
+            shiftActive = shiftState.value,
             onEsc = {
                 clearModifiers()
                 sendKey(byteArrayOf(0x1B))
@@ -922,9 +948,9 @@ fun TerminalScreen(
                 clearModifiers()
                 sendKey(byteArrayOf(0x1B, 0x0D))
             },
-            onToggleCtrl = { ctrlActive = !ctrlActive },
-            onToggleAlt = { altActive = !altActive },
-            onToggleShift = { shiftActive = !shiftActive },
+            onToggleCtrl = { ctrlState.value = !ctrlState.value },
+            onToggleAlt = { altState.value = !altState.value },
+            onToggleShift = { shiftState.value = !shiftState.value },
             onEnd = { sendTildeOrCursorKey(null, 'F') },
             onPgDn = { sendTildeOrCursorKey(6, ' ') },
             onLeft = { sendArrow('D') },
@@ -933,6 +959,46 @@ fun TerminalScreen(
             onSlash = { sendPrintable("/") }
         )
     }
+}
+
+@Composable
+private fun TerminalTopBarTitle(
+    activeSession: SessionTabSummary?,
+    isPtyRunning: Boolean,
+    snapshotState: State<TerminalSnapshot>,
+    modifier: Modifier = Modifier
+) {
+    val windowTitle = snapshotState.value.windowTitle
+    Text(
+        text = when {
+            activeSession != null && windowTitle.isNotBlank() && isPtyRunning ->
+                "${activeSession.repoShortName} • $windowTitle"
+            activeSession != null ->
+                "${activeSession.remoteUsername}@${activeSession.repoShortName}"
+            else -> "Select Codespace"
+        },
+        fontFamily = MonoFontFamily,
+        fontSize = 11.5.sp,
+        color = MaterialTheme.colorScheme.onSurface,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = modifier
+    )
+}
+
+@Composable
+private fun TerminalGridDimensionsBadge(
+    snapshotState: State<TerminalSnapshot>,
+    modifier: Modifier = Modifier
+) {
+    val snap = snapshotState.value
+    Text(
+        text = "${snap.cols}x${snap.rows}",
+        fontFamily = MonoFontFamily,
+        fontSize = 10.sp,
+        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+        modifier = modifier.padding(horizontal = 4.dp)
+    )
 }
 
 @Composable

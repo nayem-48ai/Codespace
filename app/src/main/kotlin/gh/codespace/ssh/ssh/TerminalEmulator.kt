@@ -1,10 +1,12 @@
 package gh.codespace.ssh.ssh
 
+import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
 import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.CodingErrorAction
 
+@Immutable
 data class TermCell(
     val codePoint: Int = ' '.code,
     val fg: Int = DEFAULT_FG,
@@ -32,6 +34,7 @@ data class TermCell(
     }
 }
 
+@Immutable
 data class TerminalLineSnapshot(
     val cells: List<TermCell>
 ) {
@@ -42,6 +45,7 @@ data class TerminalLineSnapshot(
     }
 }
 
+@Immutable
 data class TerminalSnapshot(
     val cols: Int,
     val rows: Int,
@@ -57,7 +61,8 @@ data class TerminalSnapshot(
     val scrollback: List<TerminalLineSnapshot>,
     val screen: List<TerminalLineSnapshot>,
     val revision: Long,
-    val hasNonBlankContent: Boolean = false
+    val hasNonBlankContent: Boolean = false,
+    val lastActiveScreenRow: Int = cursorRow
 ) {
     val totalLineCount: Int
         get() = if (isAltScreen) screen.size else scrollback.size + screen.size
@@ -132,7 +137,10 @@ class TerminalEmulator(
     private var cursorVisible = true
     private var applicationCursorKeys = false
     private var isAltScreen = false
+    @Volatile
     private var bracketedPasteMode = false
+    val isBracketedPasteMode: Boolean
+        get() = bracketedPasteMode
     private var mouseTrackingMask = 0 // bit 0=1000, bit 1=1002, bit 2=1003, bit 3=9
     private var mouseSgrMode = false
     private var windowTitle = "codespace"
@@ -244,18 +252,18 @@ class TerminalEmulator(
     }
 
     fun snapshot(): TerminalSnapshot = synchronized(lock) {
-        var anyNonBlank = !isAltScreen && scrollback.isNotEmpty()
-        if (!anyNonBlank) {
-            outer@ for (r in 0 until rows) {
-                val row = grid[r]
-                for (c in 0 until row.size) {
-                    if (!row[c].isBlankSpace()) {
-                        anyNonBlank = true
-                        break@outer
-                    }
+        var lastNonBlankRow = -1
+        outer@ for (r in (rows - 1) downTo 0) {
+            val row = grid[r]
+            for (c in 0 until row.size) {
+                if (!row[c].isBlankSpace()) {
+                    lastNonBlankRow = r
+                    break@outer
                 }
             }
         }
+        val anyNonBlank = lastNonBlankRow >= 0 || (!isAltScreen && scrollback.isNotEmpty())
+        val activeLastRow = maxOf(lastNonBlankRow, cursorRow).coerceIn(0, (rows - 1).coerceAtLeast(0))
         TerminalSnapshot(
             cols = cols,
             rows = rows,
@@ -271,7 +279,8 @@ class TerminalEmulator(
             scrollback = scrollback.toList(),
             screen = List(rows) { r -> TerminalLineSnapshot(grid[r].toList()) },
             revision = revision,
-            hasNonBlankContent = anyNonBlank
+            hasNonBlankContent = anyNonBlank,
+            lastActiveScreenRow = activeLastRow
         )
     }
 

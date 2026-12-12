@@ -83,16 +83,24 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
+        if (savedInstanceState != null) {
+            viewModel.markLaunchSplashCompleted()
+        }
+
         setContent {
             CodespaceTheme {
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-                val termSnapshot by viewModel.terminalSnapshot.collectAsStateWithLifecycle()
                 var currentTab by rememberSaveable { mutableIntStateOf(0) }
                 var showCreateDialog by rememberSaveable { mutableStateOf(false) }
                 var showAccountSheet by rememberSaveable { mutableStateOf(false) }
-                var showLaunchSplash by rememberSaveable { mutableStateOf(true) }
                 val snackbarHostState = remember { SnackbarHostState() }
                 val lifecycleOwner = LocalLifecycleOwner.current
+
+                LaunchedEffect(currentTab, showCreateDialog, showAccountSheet) {
+                    if (currentTab != 0 || showCreateDialog || showAccountSheet) {
+                        viewModel.markLaunchSplashCompleted()
+                    }
+                }
 
                 DisposableEffect(lifecycleOwner) {
                     val observer = LifecycleEventObserver { _, event ->
@@ -138,6 +146,7 @@ class MainActivity : ComponentActivity() {
                         ) { innerPadding ->
                             LoginScreen(
                                 auth = uiState.auth,
+                                isOnline = uiState.isOnline,
                                 viewModel = viewModel,
                                 modifier = Modifier.padding(innerPadding)
                             )
@@ -309,7 +318,7 @@ class MainActivity : ComponentActivity() {
                                             )
                                             1 -> TerminalScreen(
                                                 uiState = uiState,
-                                                snapshot = termSnapshot,
+                                                snapshotFlow = viewModel.terminalSnapshot,
                                                 viewModel = viewModel,
                                                 onBack = { currentTab = 0 },
                                                 onOpenCodespaces = { currentTab = 0 }
@@ -327,10 +336,10 @@ class MainActivity : ComponentActivity() {
                     }
                     }
 
-                    if (showLaunchSplash) {
+                    if (!uiState.hasCompletedLaunchSplash && currentTab == 0 && !showCreateDialog && !showAccountSheet) {
                         LaunchSplashOverlay(
                             alignCenter = uiState.auth.isSignedIn || !uiState.bootstrap.isComplete,
-                            onFinished = { showLaunchSplash = false }
+                            onFinished = { viewModel.markLaunchSplashCompleted() }
                         )
                     }
                 }

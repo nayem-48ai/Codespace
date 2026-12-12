@@ -36,12 +36,14 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -68,6 +70,7 @@ import gh.codespace.ssh.ssh.TerminalSnapshot
 import gh.codespace.ssh.ui.theme.CodeSurface
 import gh.codespace.ssh.ui.theme.MonoFontFamily
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
@@ -88,13 +91,13 @@ private data class GridSelection(
 
 @Composable
 fun TerminalViewport(
-    snapshot: TerminalSnapshot,
+    snapshotState: State<TerminalSnapshot>,
     isPtyRunning: Boolean,
     fontSizeSp: Float,
     userAdjustedFont: Boolean,
     defaultFgColor: Color,
     onFontSizeChange: (newSize: Float, fromUser: Boolean) -> Unit,
-    onGridSizeChanged: (cols: Int, rows: Int, widthPx: Int, heightPx: Int) -> Unit,
+    onGridSizeChanged: (cols: Int, rows: Int, widthPx: Int, heightPx: Int, forceSync: Boolean) -> Unit,
     onTapShowKeyboard: () -> Unit,
     onMouseEvent: (buttonCode: Int, col1Based: Int, row1Based: Int, release: Boolean) -> Unit,
     onCopyText: (String) -> Unit,
@@ -121,7 +124,7 @@ fun TerminalViewport(
     val metricPaint = remember { Paint(Paint.ANTI_ALIAS_FLAG).apply { isSubpixelText = true } }
 
     // Pre-allocated scratch buffers so Canvas draws with zero per-frame allocations
-    val asciiBuf = remember { StringBuilder(260) }
+    val asciiCharBuf = remember { CharArray(260) }
     val glyphCharBuf = remember { CharArray(2) }
 
     val termBgColor = CodeSurface
@@ -143,10 +146,14 @@ fun TerminalViewport(
         selection = null
     }
 
-    LaunchedEffect(snapshot.isAltScreen) {
-        if (snapshot.isAltScreen) {
-            scrollFromBottomRows = 0f
-        }
+    LaunchedEffect(snapshotState) {
+        snapshotFlow { snapshotState.value.isAltScreen }
+            .distinctUntilChanged()
+            .collect { isAlt ->
+                if (isAlt) {
+                    scrollFromBottomRows = 0f
+                }
+            }
     }
 
     LaunchedEffect(showZoomPill, fontSizeSp) {
@@ -200,39 +207,23 @@ fun TerminalViewport(
         Triple(cw, rh, -fm.ascent)
     }
 
-    val targetCols = if (availWidthPx > 0f) (availWidthPx / charWidthPx).toInt().coerceIn(32, 240) else snapshot.cols
-    val targetRows = if (availHeightPx > 0f) (availHeightPx / rowHeightPx).toInt().coerceIn(10, 140) else snapshot.rows
+    val targetCols = if (availWidthPx > 0f) (availWidthPx / charWidthPx).toInt().coerceIn(32, 240) else 84
+    val targetRows = if (availHeightPx > 0f) (availHeightPx / rowHeightPx).toInt().coerceIn(10, 140) else 34
 
     // Debounce PTY window-change events during keyboard/IME slide animations so nano & TUIs
-    // don't receive 15 SIGWINCH storms per transition while still applying initial/PTY-start instantly.
-    LaunchedEffect(targetCols, targetRows, isPtyRunning, viewportSize) {
-        if (viewportSize.width <= 0 || viewportSize.height <= 0) return@LaunchedEffect
+    // don't receive SIGWINCH storms per transition while still applying initial/PTY-start instantly.
+    LaunchedEffect(targetCols, targetRows, isPtyRunning) {
+        if (availWidthPx <= 0f || availHeightPx <= 0f) return@LaunchedEffect
         val ptyJustStarted = isPtyRunning && !lastPtyRunningForGrid
         lastPtyRunningForGrid = isPtyRunning
         if (hasSyncedInitialGrid && !ptyJustStarted) {
-            delay(110L)
+            delay(160L)
         }
         hasSyncedInitialGrid = true
-        onGridSizeChanged(targetCols, targetRows, availWidthPx.toInt(), availHeightPx.toInt())
-    }
-
-    val totalLines = snapshot.totalLineCount
-    val screenStartIndex = if (snapshot.isAltScreen) 0 else snapshot.scrollback.size
-    val maxScrollRows = remember(totalLines, targetRows, snapshot.isAltScreen) {
-        if (snapshot.isAltScreen) 0f
-        else (totalLines - targetRows).coerceAtLeast(0).toFloat()
-    }
-    val clampedScrollFromBottom = scrollFromBottomRows.coerceIn(0f, maxScrollRows)
-    val topLineIndex = remember(totalLines, targetRows, clampedScrollFromBottom, snapshot.isAltScreen) {
-        if (snapshot.isAltScreen) 0
-        else (totalLines - targetRows - clampedScrollFromBottom.roundToInt()).coerceIn(
-            0,
-            (totalLines - 1).coerceAtLeast(0)
-        )
+        onGridSizeChanged(targetCols, targetRows, availWidthPx.toInt(), availHeightPx.toInt(), ptyJustStarted)
     }
 
     // Keep fresh state references for pointerInput(Unit) so gesture detectors NEVER tear down/restart on keyboard or output updates
-    val latestSnapshot by rememberUpdatedState(snapshot)
     val latestIsPtyRunning by rememberUpdatedState(isPtyRunning)
     val latestFontSizeSp by rememberUpdatedState(fontSizeSp)
     val latestOnFontSizeChange by rememberUpdatedState(onFontSizeChange)
@@ -241,16 +232,15 @@ fun TerminalViewport(
     val latestCharWidthPx by rememberUpdatedState(charWidthPx)
     val latestRowHeightPx by rememberUpdatedState(rowHeightPx)
     val latestTargetRows by rememberUpdatedState(targetRows)
-    val latestTopLineIndex by rememberUpdatedState(topLineIndex)
-    val latestMaxScrollRows by rememberUpdatedState(maxScrollRows)
     val latestSelection by rememberUpdatedState(selection)
 
     fun offsetToGrid(xPx: Float, yPx: Float): Pair<Int, Int> {
-        val snap = latestSnapshot
+        val snap = snapshotState.value
         val lineCount = snap.totalLineCount
+        val (topLine, _, _) = computeViewportWindow(snap, latestTargetRows, scrollFromBottomRows)
         val col = ((xPx - padLeftPx) / latestCharWidthPx).toInt().coerceIn(0, (snap.cols - 1).coerceAtLeast(0))
         val visRow = ((yPx - padTopPx) / latestRowHeightPx).toInt().coerceIn(0, (latestTargetRows - 1).coerceAtLeast(0))
-        val lineIdx = (latestTopLineIndex + visRow).coerceIn(0, (lineCount - 1).coerceAtLeast(0))
+        val lineIdx = (topLine + visRow).coerceIn(0, (lineCount - 1).coerceAtLeast(0))
         return lineIdx to col
     }
 
@@ -289,7 +279,7 @@ fun TerminalViewport(
                             selection = null
                             return@detectTapGestures
                         }
-                        val snap = latestSnapshot
+                        val snap = snapshotState.value
                         if (snap.mouseTrackingEnabled && latestIsPtyRunning) {
                             val col = ((offset.x - padLeftPx) / latestCharWidthPx).toInt()
                                 .coerceIn(0, snap.cols - 1) + 1
@@ -302,7 +292,7 @@ fun TerminalViewport(
                         }
                     },
                     onLongPress = { offset ->
-                        val snap = latestSnapshot
+                        val snap = snapshotState.value
                         if (snap.totalLineCount == 0) return@detectTapGestures
                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                         val (lineIdx, col) = offsetToGrid(offset.x, offset.y)
@@ -324,7 +314,7 @@ fun TerminalViewport(
                     onVerticalDrag = { change, dragAmount ->
                         if (latestSelection != null) return@detectVerticalDragGestures
                         change.consume()
-                        val snap = latestSnapshot
+                        val snap = snapshotState.value
                         val rh = latestRowHeightPx
                         val wheelStepPx = (rh * 1.4f).coerceAtLeast(10f)
                         if (snap.mouseTrackingEnabled && snap.isAltScreen && latestIsPtyRunning) {
@@ -342,8 +332,9 @@ fun TerminalViewport(
                                 dragAccumPx += wheelStepPx
                             }
                         } else if (!snap.isAltScreen) {
+                            val (_, maxScroll, _) = computeViewportWindow(snap, latestTargetRows, scrollFromBottomRows)
                             scrollFromBottomRows = (scrollFromBottomRows + (dragAmount / rh))
-                                .coerceIn(0f, latestMaxScrollRows)
+                                .coerceIn(0f, maxScroll)
                         }
                     }
                 )
@@ -356,18 +347,15 @@ fun TerminalViewport(
                 .fillMaxSize()
                 .testTag("pty_terminal_viewport")
         ) {
-            val drawSnap = latestSnapshot
+            val drawSnap = snapshotState.value
             val lineTotal = drawSnap.totalLineCount
             val drawHeightAvail = (size.height - padVertPx).coerceAtLeast(80f)
             val drawRows = (drawHeightAvail / rowHeightPx).toInt().coerceIn(10, 140)
-            val drawMaxScroll = if (drawSnap.isAltScreen) 0f else (lineTotal - drawRows).coerceAtLeast(0).toFloat()
-            val drawClampedScroll = scrollFromBottomRows.coerceIn(0f, drawMaxScroll)
-            val drawTopLine = if (drawSnap.isAltScreen) 0 else {
-                (lineTotal - drawRows - drawClampedScroll.roundToInt()).coerceIn(
-                    0,
-                    (lineTotal - 1).coerceAtLeast(0)
-                )
-            }
+            val (drawTopLine, drawMaxScroll, drawClampedScroll) = computeViewportWindow(
+                snap = drawSnap,
+                drawRows = drawRows,
+                scrollFromBottom = scrollFromBottomRows
+            )
             val drawScreenStart = if (drawSnap.isAltScreen) 0 else drawSnap.scrollback.size
 
             drawIntoCanvas { canvas ->
@@ -456,9 +444,9 @@ fun TerminalViewport(
                         textPaint.color = fgArgb
 
                         if (cp in 0x20..0x7E) {
-                            asciiBuf.setLength(0)
+                            var asciiLen = 0
                             val startCol = c
-                            while (c < colCount) {
+                            while (c < colCount && asciiLen < asciiCharBuf.size) {
                                 val next = cells[c]
                                 val nextCursor = isCursorRow && c == drawSnap.cursorCol
                                 if (next.codePoint !in 0x20..0x7E ||
@@ -468,13 +456,13 @@ fun TerminalViewport(
                                     next.italic != cell.italic || next.underline != cell.underline ||
                                     next.inverse != cell.inverse
                                 ) break
-                                asciiBuf.append(next.codePoint.toChar())
+                                asciiCharBuf[asciiLen++] = next.codePoint.toChar()
                                 c++
                             }
                             nativeCanvas.drawText(
-                                asciiBuf,
+                                asciiCharBuf,
                                 0,
-                                asciiBuf.length,
+                                asciiLen,
                                 padLeftPx + startCol * charWidthPx,
                                 baselineY,
                                 textPaint
@@ -525,10 +513,12 @@ fun TerminalViewport(
         // Draggable Termux-Style Selection Handles + Floating Copy / Paste / Select All Pill
         val rawSel = selection
         if (rawSel != null && normSel != null) {
-            val rawStartVisRow = rawSel.startRow - topLineIndex
-            val rawEndVisRow = rawSel.endRow - topLineIndex
-            val startVisRow = normSel.startRow - topLineIndex
-            val endVisRow = normSel.endRow - topLineIndex
+            val selSnap = snapshotState.value
+            val (selTopLineIndex, _, _) = computeViewportWindow(selSnap, targetRows, scrollFromBottomRows)
+            val rawStartVisRow = rawSel.startRow - selTopLineIndex
+            val rawEndVisRow = rawSel.endRow - selTopLineIndex
+            val startVisRow = normSel.startRow - selTopLineIndex
+            val endVisRow = normSel.endRow - selTopLineIndex
 
             val startHandleX = padLeftPx + rawSel.startCol * charWidthPx
             val startHandleY = padTopPx + (rawStartVisRow + 1) * rowHeightPx
@@ -549,8 +539,9 @@ fun TerminalViewport(
                             var dragY = 0f
                             detectDragGestures(
                                 onDragStart = {
+                                    val (dragTop, _, _) = computeViewportWindow(snapshotState.value, latestTargetRows, scrollFromBottomRows)
                                     dragX = padLeftPx + (latestSelection?.startCol ?: 0) * latestCharWidthPx + latestCharWidthPx * 0.5f
-                                    dragY = padTopPx + ((latestSelection?.startRow ?: 0) - latestTopLineIndex) * latestRowHeightPx + latestRowHeightPx * 0.5f
+                                    dragY = padTopPx + ((latestSelection?.startRow ?: 0) - dragTop) * latestRowHeightPx + latestRowHeightPx * 0.5f
                                 },
                                 onDrag = { change, dragAmount ->
                                     change.consume()
@@ -575,8 +566,9 @@ fun TerminalViewport(
                             var dragY = 0f
                             detectDragGestures(
                                 onDragStart = {
+                                    val (dragTop, _, _) = computeViewportWindow(snapshotState.value, latestTargetRows, scrollFromBottomRows)
                                     dragX = padLeftPx + (latestSelection?.endCol ?: 0) * latestCharWidthPx + latestCharWidthPx * 0.5f
-                                    dragY = padTopPx + ((latestSelection?.endRow ?: 0) - latestTopLineIndex) * latestRowHeightPx + latestRowHeightPx * 0.5f
+                                    dragY = padTopPx + ((latestSelection?.endRow ?: 0) - dragTop) * latestRowHeightPx + latestRowHeightPx * 0.5f
                                 },
                                 onDrag = { change, dragAmount ->
                                     change.consume()
@@ -619,7 +611,7 @@ fun TerminalViewport(
                 ) {
                     TextButton(
                         onClick = {
-                            val text = latestSnapshot.extractSelection(
+                            val text = snapshotState.value.extractSelection(
                                 normSel.startRow,
                                 normSel.startCol,
                                 normSel.endRow,
@@ -645,7 +637,7 @@ fun TerminalViewport(
                     VerticalDivider(modifier = Modifier.height(20.dp), color = MaterialTheme.colorScheme.outline)
                     TextButton(
                         onClick = {
-                            val snap = latestSnapshot
+                            val snap = snapshotState.value
                             val count = snap.totalLineCount
                             if (count > 0) {
                                 var lastNonEmptyRow = count - 1
@@ -698,7 +690,7 @@ fun TerminalViewport(
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
             ) {
                 Text(
-                    text = "${String.format("%.1f", fontSizeSp)}sp • ${snapshot.cols}x${snapshot.rows}",
+                    text = "${String.format("%.1f", fontSizeSp)}sp • ${targetCols}x${targetRows}",
                     fontFamily = MonoFontFamily,
                     fontSize = 11.sp,
                     color = MaterialTheme.colorScheme.primary,
@@ -707,6 +699,39 @@ fun TerminalViewport(
             }
         }
     }
+}
+
+private fun computeViewportWindow(
+    snap: TerminalSnapshot,
+    drawRows: Int,
+    scrollFromBottom: Float
+): Triple<Int, Float, Float> {
+    val lineTotal = snap.totalLineCount
+    if (snap.isAltScreen) {
+        val maxAltTop = (lineTotal - drawRows).coerceAtLeast(0)
+        val altTop = if (snap.cursorRow >= drawRows) {
+            (snap.cursorRow - drawRows + 1).coerceIn(0, maxAltTop)
+        } else {
+            0
+        }
+        return Triple(altTop, 0f, 0f)
+    }
+    val effectiveLineTotal = if (snap.rows > drawRows) {
+        val activeBottomScreenRow = maxOf(snap.lastActiveScreenRow, snap.cursorRow)
+            .coerceIn(0, (snap.rows - 1).coerceAtLeast(0))
+        val activeCount = (snap.scrollback.size + activeBottomScreenRow + 1)
+            .coerceAtMost(lineTotal)
+        activeCount.coerceAtLeast(drawRows.coerceAtMost(lineTotal))
+    } else {
+        lineTotal
+    }
+    val maxScroll = (effectiveLineTotal - drawRows).coerceAtLeast(0).toFloat()
+    val clampedScroll = scrollFromBottom.coerceIn(0f, maxScroll)
+    val topLine = (effectiveLineTotal - drawRows - clampedScroll.roundToInt()).coerceIn(
+        0,
+        (effectiveLineTotal - 1).coerceAtLeast(0)
+    )
+    return Triple(topLine, maxScroll, clampedScroll)
 }
 
 @Composable

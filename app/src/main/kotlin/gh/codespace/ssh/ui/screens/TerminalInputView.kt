@@ -37,15 +37,18 @@ class TerminalInputView(context: Context) : View(context) {
     }
 
     fun focusAndShowKeyboard() {
-        if (!hasFocus()) {
-            requestFocus()
+        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        if (hasFocus() && windowToken != null) {
+            imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+            return
         }
+        requestFocus()
         post {
             if (!hasFocus()) {
                 requestFocus()
             }
-            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-            imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+            val lateImm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            lateImm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
         }
     }
 
@@ -121,7 +124,8 @@ class TerminalInputView(context: Context) : View(context) {
     }
 
     private fun routeCommittedString(raw: String) {
-        if (raw.length > 1 && !hasActiveModifiers()) {
+        val isBulkOrMultilinePaste = raw.contains('\n') || raw.contains('\r') || raw.length > 32
+        if (isBulkOrMultilinePaste && !hasActiveModifiers()) {
             onPasteText(raw)
         } else {
             onSendPrintable(raw)

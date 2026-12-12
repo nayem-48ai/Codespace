@@ -26,17 +26,27 @@ import org.bouncycastle.crypto.params.ParametersWithIV
 import org.bouncycastle.math.ec.rfc7748.X25519
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.io.OutputStreamWriter
+import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.NoRouteToHostException
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
+import java.net.UnknownHostException
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
 
 sealed class ApiResult<out T> {
     data class Success<T>(val data: T) : ApiResult<T>()
-    data class Error(val message: String, val code: Int = -1) : ApiResult<Nothing>() {
+    data class Error(
+        val message: String,
+        val code: Int = -1,
+        val isNetworkError: Boolean = false
+    ) : ApiResult<Nothing>() {
         val isNotFound: Boolean get() = code == 404
     }
 }
@@ -122,7 +132,10 @@ object GitHubCodespacesClient {
                 )
             )
         } catch (e: Exception) {
-            ApiResult.Error(e.message ?: "Unable to start GitHub Device Flow")
+            ApiResult.Error(
+                message = formatNetworkError(e, fallback = "Unable to start GitHub Device Flow"),
+                isNetworkError = isConnectivityException(e)
+            )
         } finally {
             conn?.disconnect()
         }
@@ -220,7 +233,10 @@ object GitHubCodespacesClient {
                 ApiResult.Error(msg, code) to scopes
             }
         } catch (e: Exception) {
-            ApiResult.Error(e.message ?: "Network request failed") to ""
+            ApiResult.Error(
+                message = formatNetworkError(e, fallback = "Network request failed"),
+                isNetworkError = isConnectivityException(e)
+            ) to ""
         } finally {
             conn?.disconnect()
         }
@@ -1407,9 +1423,42 @@ object GitHubCodespacesClient {
                 ApiResult.Error(redactSensitive(msg, token), code)
             }
         } catch (e: Exception) {
-            ApiResult.Error(redactSensitive(e.message ?: "Network request failed", token))
+            val formatted = formatNetworkError(e, fallback = "Network request failed")
+            ApiResult.Error(
+                message = redactSensitive(formatted, token),
+                isNetworkError = isConnectivityException(e)
+            )
         } finally {
             conn?.disconnect()
+        }
+    }
+
+    private fun isConnectivityException(e: Throwable): Boolean {
+        return e is UnknownHostException ||
+            e is NoRouteToHostException ||
+            e is ConnectException ||
+            e is SocketTimeoutException ||
+            e is SocketException ||
+            e is IOException && (
+                e.message?.contains("Unable to resolve host", ignoreCase = true) == true ||
+                    e.message?.contains("Network is unreachable", ignoreCase = true) == true ||
+                    e.message?.contains("Software caused connection abort", ignoreCase = true) == true
+                )
+    }
+
+    private fun formatNetworkError(e: Throwable, fallback: String): String {
+        val msg = e.message.orEmpty()
+        return when {
+            e is UnknownHostException ||
+                e is NoRouteToHostException ||
+                msg.contains("Unable to resolve host", ignoreCase = true) ||
+                msg.contains("No address associated with hostname", ignoreCase = true) ||
+                msg.contains("Network is unreachable", ignoreCase = true) ->
+                "No internet connection"
+            e is SocketTimeoutException ->
+                "Connection timed out"
+            msg.isNotBlank() -> msg
+            else -> fallback
         }
     }
 

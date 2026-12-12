@@ -22,6 +22,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,6 +48,7 @@ import kotlin.math.sin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Truly transparent launch overlay (Color.Transparent backdrop, zero shadow-layer artifacts)
@@ -61,7 +63,8 @@ fun LaunchSplashOverlay(
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current
-    val boxScale = remember { Animatable(0.86f) }
+    val latestOnFinished by rememberUpdatedState(onFinished)
+    val boxScale = remember { Animatable(0.88f) }
     val outerHexProgress = remember { Animatable(0f) }
     val innerHexProgress = remember { Animatable(0f) }
     val chevronTopProgress = remember { Animatable(0f) }
@@ -79,76 +82,78 @@ fun LaunchSplashOverlay(
 
     LaunchedEffect(Unit) {
         try {
-            coroutineScope {
-                launch {
-                    boxScale.animateTo(
-                        targetValue = 1f,
-                        animationSpec = spring(
-                            dampingRatio = Spring.DampingRatioMediumBouncy,
-                            stiffness = Spring.StiffnessMediumLow
+            withTimeoutOrNull(900L) {
+                coroutineScope {
+                    launch {
+                        boxScale.animateTo(
+                            targetValue = 1f,
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioMediumBouncy,
+                                stiffness = Spring.StiffnessMedium
+                            )
                         )
-                    )
-                }
-                // Part 1: Outer cyan hexagon halves assembling into alignment
-                launch {
-                    outerHexProgress.animateTo(
-                        targetValue = 1f,
-                        animationSpec = tween(durationMillis = 300, easing = FastOutSlowInEasing)
-                    )
-                }
-                // Part 2: Inner emerald hexagon locking cleanly inside
-                launch {
-                    delay(140L)
-                    innerHexProgress.animateTo(
-                        targetValue = 1f,
-                        animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing)
-                    )
-                }
-                // Part 3a: Top diagonal arm of '>' chevron
-                launch {
-                    delay(280L)
-                    chevronTopProgress.animateTo(
-                        targetValue = 1f,
-                        animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing)
-                    )
-                }
-                // Part 3b: Bottom diagonal arm of '>' chevron
-                launch {
-                    delay(360L)
-                    chevronBottomProgress.animateTo(
-                        targetValue = 1f,
-                        animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing)
-                    )
-                }
-                // Part 4: Terminal '_' cursor bar snapping into place
-                launch {
-                    delay(460L)
-                    cursorProgress.animateTo(
-                        targetValue = 1f,
-                        animationSpec = spring(
-                            dampingRatio = Spring.DampingRatioMediumBouncy,
-                            stiffness = Spring.StiffnessMedium
+                    }
+                    // Part 1: Outer cyan hexagon halves assembling into alignment
+                    launch {
+                        outerHexProgress.animateTo(
+                            targetValue = 1f,
+                            animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing)
                         )
-                    )
+                    }
+                    // Part 2: Inner emerald hexagon locking cleanly inside
+                    launch {
+                        delay(100L)
+                        innerHexProgress.animateTo(
+                            targetValue = 1f,
+                            animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing)
+                        )
+                    }
+                    // Part 3a: Top diagonal arm of '>' chevron
+                    launch {
+                        delay(200L)
+                        chevronTopProgress.animateTo(
+                            targetValue = 1f,
+                            animationSpec = tween(durationMillis = 140, easing = FastOutSlowInEasing)
+                        )
+                    }
+                    // Part 3b: Bottom diagonal arm of '>' chevron
+                    launch {
+                        delay(260L)
+                        chevronBottomProgress.animateTo(
+                            targetValue = 1f,
+                            animationSpec = tween(durationMillis = 140, easing = FastOutSlowInEasing)
+                        )
+                    }
+                    // Part 4: Terminal '_' cursor bar snapping into place
+                    launch {
+                        delay(330L)
+                        cursorProgress.animateTo(
+                            targetValue = 1f,
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioMediumBouncy,
+                                stiffness = Spring.StiffnessMedium
+                            )
+                        )
+                    }
                 }
-            }
-            delay(160L)
-            coroutineScope {
-                launch {
-                    boxScale.animateTo(
-                        targetValue = 0.94f,
-                        animationSpec = tween(durationMillis = 220, easing = LinearOutSlowInEasing)
-                    )
-                }
-                launch {
-                    overlayAlpha.animateTo(
-                        targetValue = 0f,
-                        animationSpec = tween(durationMillis = 220, easing = LinearOutSlowInEasing)
-                    )
+                delay(110L)
+                coroutineScope {
+                    launch {
+                        boxScale.animateTo(
+                            targetValue = 0.94f,
+                            animationSpec = tween(durationMillis = 170, easing = LinearOutSlowInEasing)
+                        )
+                    }
+                    launch {
+                        overlayAlpha.animateTo(
+                            targetValue = 0f,
+                            animationSpec = tween(durationMillis = 170, easing = LinearOutSlowInEasing)
+                        )
+                    }
                 }
             }
         } finally {
-            onFinished()
+            latestOnFinished()
         }
     }
 

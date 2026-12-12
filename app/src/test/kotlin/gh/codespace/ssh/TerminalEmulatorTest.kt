@@ -107,4 +107,23 @@ class TerminalEmulatorTest {
         assertTrue(selected.startsWith("line1\nline2"))
         assertTrue(selected.endsWith("line10"))
     }
+
+    @Test
+    fun snapshotTracksLastActiveScreenRowAndLockFreeBracketedPaste() {
+        val emulator = TerminalEmulator(initialCols = 40, initialRows = 20)
+        assertFalse(emulator.isBracketedPasteMode)
+        assertEquals(0, emulator.snapshot().lastActiveScreenRow)
+
+        val payload = "\u001b[?2004hrow0\r\nrow1\r\nrow2$ ".toByteArray(Charsets.UTF_8)
+        emulator.feed(payload, payload.size)
+
+        assertTrue(emulator.isBracketedPasteMode)
+        val snap = emulator.snapshot()
+        assertEquals(2, snap.cursorRow)
+        assertEquals(2, snap.lastActiveScreenRow)
+
+        val disablePayload = "\u001b[?2004l".toByteArray(Charsets.UTF_8)
+        emulator.feed(disablePayload, disablePayload.size)
+        assertFalse(emulator.isBracketedPasteMode)
+    }
 }
