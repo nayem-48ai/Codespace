@@ -37,9 +37,13 @@ class TerminalInputView(context: Context) : View(context) {
     }
 
     fun focusAndShowKeyboard() {
-        requestFocus()
-        post {
+        if (!hasFocus()) {
             requestFocus()
+        }
+        post {
+            if (!hasFocus()) {
+                requestFocus()
+            }
             val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
             imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
         }

@@ -183,7 +183,13 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
     private val sessionOrder = mutableListOf<String>()
     private val pendingBootstrapVerifyRepos = ConcurrentHashMap.newKeySet<String>()
     private val verifiedSnapshotRepos = ConcurrentHashMap.newKeySet<String>()
+    private val statePollJobs = ConcurrentHashMap<String, Job>()
     private var devicePollJob: Job? = null
+    private var snapshotCoalesceJob: Job? = null
+    @Volatile
+    private var lastSnapshotEmitMs: Long = 0L
+    @Volatile
+    private var pendingSnapshotSessionName: String? = null
 
     private val emptySnapshot = TerminalEmulator(initialCols = 84, initialRows = 34).snapshot()
     private val _terminalSnapshot = MutableStateFlow(emptySnapshot)
@@ -227,6 +233,9 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     override fun onCleared() {
         devicePollJob?.cancel()
+        snapshotCoalesceJob?.cancel()
+        statePollJobs.values.forEach { it.cancel() }
+        statePollJobs.clear()
         val list = sessions.values.toList()
         sessions.clear()
         CodespaceKeepAliveService.sync(appContext, 0, "")
@@ -1155,8 +1164,17 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                     else _uiState.update { it.copy(errorBanner = res.message) }
                 }
                 is ApiResult.Success -> {
-                    _uiState.update { it.copy(statusBanner = "Starting ${res.data.displayName}...") }
-                    refreshCodespaces()
+                    _uiState.update { state ->
+                        state.copy(
+                            statusBanner = "Starting ${res.data.displayName}...",
+                            codespaces = state.codespaces.map { cs ->
+                                if (cs.name == codespaceName) res.data else cs
+                            }
+                        )
+                    }
+                    if (res.data.state != CodespaceState.AVAILABLE) {
+                        pollCodespaceStateUntilSettled(codespaceName, targetStop = false)
+                    }
                 }
             }
         }
@@ -1185,11 +1203,55 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                     else _uiState.update { it.copy(errorBanner = res.message) }
                 }
                 is ApiResult.Success -> {
-                    _uiState.update { it.copy(statusBanner = "Stopping ${res.data.displayName}...") }
-                    refreshCodespaces()
+                    _uiState.update { state ->
+                        state.copy(
+                            statusBanner = "Stopping ${res.data.displayName}...",
+                            codespaces = state.codespaces.map { cs ->
+                                if (cs.name == codespaceName) res.data else cs
+                            }
+                        )
+                    }
+                    if (res.data.state != CodespaceState.SHUTDOWN) {
+                        pollCodespaceStateUntilSettled(codespaceName, targetStop = true)
+                    }
                 }
             }
         }
+    }
+
+    private fun pollCodespaceStateUntilSettled(codespaceName: String, targetStop: Boolean) {
+        statePollJobs.remove(codespaceName)?.cancel()
+        val job = viewModelScope.launch {
+            val token = _uiState.value.auth.token
+            if (token.isBlank()) return@launch
+            repeat(45) {
+                delay(1_500L)
+                val poll = GitHubCodespacesClient.getCodespace(token, codespaceName)
+                if (poll is ApiResult.Error) {
+                    if (poll.isNotFound) {
+                        handleMissingCodespace(codespaceName)
+                    }
+                    return@launch
+                }
+                if (poll is ApiResult.Success) {
+                    val updated = poll.data
+                    _uiState.update { state ->
+                        state.copy(
+                            codespaces = state.codespaces.map { cs ->
+                                if (cs.name == codespaceName) updated else cs
+                            }
+                        )
+                    }
+                    val settled = if (targetStop) {
+                        updated.state == CodespaceState.SHUTDOWN
+                    } else {
+                        updated.state == CodespaceState.AVAILABLE || updated.state == CodespaceState.SHUTDOWN
+                    }
+                    if (settled) return@launch
+                }
+            }
+        }
+        statePollJobs[codespaceName] = job
     }
 
     fun deleteCodespace(codespaceName: String) {
@@ -1339,7 +1401,7 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                             val elapsedSec = ((System.currentTimeMillis() - stopWaitStartMs) / 1000L).toInt()
                             val stateLabel = current.rawState.ifBlank { "ShuttingDown" }
                             updateSessionStatus(session, "$reasonPrefix ($stateLabel)... (${formatElapsedLabel(elapsedSec)})")
-                            delay(3_000L)
+                            delay(1_500L)
                             val poll = GitHubCodespacesClient.getCodespace(token, codespace.name)
                             if (poll is ApiResult.Success) {
                                 val prev = current.state
@@ -1396,13 +1458,24 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                             val stateLabel = current.rawState.ifBlank { "ShuttingDown" }
                             updateSessionStatus(session, "Waiting for $stateLabel... (${formatElapsedLabel(elapsedSec)})")
                         } else if (current.state == CodespaceState.SHUTDOWN) {
-                            if (elapsedMs - lastStartTriggerMs > 12_000L) {
+                            if (elapsedMs - lastStartTriggerMs > 6_000L) {
                                 lastStartTriggerMs = elapsedMs
                                 updateSessionStatus(session, "Starting Codespace... (${formatElapsedLabel(elapsedSec)})")
-                                val startRes = GitHubCodespacesClient.startCodespace(token, codespace.name)
-                                if (startRes is ApiResult.Error && startRes.isNotFound) {
-                                    handleMissingCodespace(codespace.name)
-                                    return false
+                                when (val startRes = GitHubCodespacesClient.startCodespace(token, codespace.name)) {
+                                    is ApiResult.Success -> {
+                                        current = startRes.data
+                                        session.codespace = current
+                                        publishSessionTabs()
+                                        if (current.state == CodespaceState.AVAILABLE) {
+                                            return true
+                                        }
+                                    }
+                                    is ApiResult.Error -> {
+                                        if (startRes.isNotFound) {
+                                            handleMissingCodespace(codespace.name)
+                                            return false
+                                        }
+                                    }
                                 }
                             }
                         } else {
@@ -1422,10 +1495,10 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                         }
 
                         val waitInterval = when {
-                            elapsedMs < 30_000L -> 3_000L
-                            elapsedMs < 120_000L -> 5_000L
-                            elapsedMs < 300_000L -> 8_000L
-                            else -> 10_000L
+                            elapsedMs < 30_000L -> 1_500L
+                            elapsedMs < 90_000L -> 2_000L
+                            elapsedMs < 240_000L -> 4_000L
+                            else -> 6_000L
                         }
                         delay(waitInterval)
                         val poll = GitHubCodespacesClient.getCodespace(token, codespace.name)
@@ -1549,7 +1622,7 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                         }
 
                         if (attempt < maxTunnelAttempts && System.currentTimeMillis() < overallReadinessDeadlineMs) {
-                            val backoffMs = (attempt * 1_500L + 2_500L).coerceAtMost(10_000L)
+                            val backoffMs = (attempt * 1_000L + 1_000L).coerceAtMost(5_000L)
                             updateSessionStatus(
                                 session,
                                 if (isAuthErr) {
@@ -2556,9 +2629,7 @@ EOF
             onBytesReceived = { bytes, len ->
                 if (session.shellGeneration != generation) return@startPtyShell
                 session.emulator.feed(bytes, len)
-                if (_uiState.value.activeSessionName == session.codespace.name) {
-                    _terminalSnapshot.value = session.emulator.snapshot()
-                }
+                scheduleTerminalSnapshotEmit(session)
             },
             onClosed = { closeInfo ->
                 if (session.shellGeneration != generation) return@startPtyShell
@@ -2609,6 +2680,30 @@ EOF
             }
             publishSessionTabs()
             _uiState.update { it.copy(errorBanner = "Shell launch failed: $msg") }
+        }
+    }
+
+    private fun scheduleTerminalSnapshotEmit(session: ManagedSession) {
+        if (_uiState.value.activeSessionName != session.codespace.name) return
+        val nowMs = System.nanoTime() / 1_000_000L
+        if (nowMs - lastSnapshotEmitMs >= 14L) {
+            lastSnapshotEmitMs = nowMs
+            pendingSnapshotSessionName = null
+            _terminalSnapshot.value = session.emulator.snapshot()
+        } else {
+            pendingSnapshotSessionName = session.codespace.name
+            if (snapshotCoalesceJob?.isActive != true) {
+                snapshotCoalesceJob = viewModelScope.launch {
+                    delay(14L)
+                    val targetName = pendingSnapshotSessionName ?: return@launch
+                    pendingSnapshotSessionName = null
+                    val target = sessions[targetName] ?: return@launch
+                    if (_uiState.value.activeSessionName == targetName) {
+                        lastSnapshotEmitMs = System.nanoTime() / 1_000_000L
+                        _terminalSnapshot.value = target.emulator.snapshot()
+                    }
+                }
+            }
         }
     }
 

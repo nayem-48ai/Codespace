@@ -81,4 +81,30 @@ class TerminalEmulatorTest {
         val multi = TerminalEmulator.extractSelection(snap.screen, 0, ws, 1, 10)
         assertEquals("opencode\n/workspaces", multi)
     }
+
+    @Test
+    fun snapshotLineAccessAndSelectionAcrossScrollbackWorkCorrectly() {
+        val emulator = TerminalEmulator(initialCols = 20, initialRows = 8)
+        val blankSnap = emulator.snapshot()
+        assertFalse(blankSnap.hasNonBlankContent)
+
+        val payload = (1..10).joinToString("\r\n") { "line$it" }.toByteArray(Charsets.UTF_8)
+        emulator.feed(payload, payload.size)
+
+        val snap = emulator.snapshot()
+        assertTrue(snap.hasNonBlankContent)
+        assertTrue(snap.scrollback.isNotEmpty())
+        assertEquals(snap.scrollback.size + snap.screen.size, snap.totalLineCount)
+        assertEquals(snap.scrollback[0], snap.lineAt(0))
+        assertEquals(snap.screen.last(), snap.lineAt(snap.totalLineCount - 1))
+
+        val selected = snap.extractSelection(
+            startRow = 0,
+            startCol = 0,
+            endRow = snap.totalLineCount - 1,
+            endCol = 5
+        )
+        assertTrue(selected.startsWith("line1\nline2"))
+        assertTrue(selected.endsWith("line10"))
+    }
 }

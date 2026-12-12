@@ -329,6 +329,7 @@ class MainActivity : ComponentActivity() {
 
                     if (showLaunchSplash) {
                         LaunchSplashOverlay(
+                            alignCenter = uiState.auth.isSignedIn || !uiState.bootstrap.isComplete,
                             onFinished = { showLaunchSplash = false }
                         )
                     }

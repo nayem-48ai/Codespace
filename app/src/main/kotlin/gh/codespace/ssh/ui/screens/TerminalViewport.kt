@@ -16,9 +16,7 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -40,7 +38,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -53,19 +50,20 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.res.ResourcesCompat
 import gh.codespace.ssh.R
 import gh.codespace.ssh.ssh.TermCell
 import gh.codespace.ssh.ssh.TerminalEmulator
-import gh.codespace.ssh.ssh.TerminalLineSnapshot
 import gh.codespace.ssh.ssh.TerminalSnapshot
 import gh.codespace.ssh.ui.theme.CodeSurface
 import gh.codespace.ssh.ui.theme.MonoFontFamily
@@ -91,8 +89,6 @@ private data class GridSelection(
 @Composable
 fun TerminalViewport(
     snapshot: TerminalSnapshot,
-    allLines: List<TerminalLineSnapshot>,
-    screenStartIndex: Int,
     isPtyRunning: Boolean,
     fontSizeSp: Float,
     userAdjustedFont: Boolean,
@@ -124,18 +120,24 @@ fun TerminalViewport(
     val bgPaint = remember { Paint() }
     val metricPaint = remember { Paint(Paint.ANTI_ALIAS_FLAG).apply { isSubpixelText = true } }
 
+    // Pre-allocated scratch buffers so Canvas draws with zero per-frame allocations
+    val asciiBuf = remember { StringBuilder(260) }
+    val glyphCharBuf = remember { CharArray(2) }
+
     val termBgColor = CodeSurface
     val cursorColor = MaterialTheme.colorScheme.primary
-    val selectionFillColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.34f)
-    val selectionFillArgb = selectionFillColor.toArgb()
+    val selectionFillArgb = MaterialTheme.colorScheme.primary.copy(alpha = 0.34f).toArgb()
     val scrollbarArgb = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f).toArgb()
     val termBgArgb = termBgColor.toArgb()
     val defaultFgArgb = defaultFgColor.toArgb()
     val cursorBgArgb = cursorColor.toArgb()
 
+    var viewportSize by remember { mutableStateOf(IntSize.Zero) }
     var scrollFromBottomRows by remember { mutableFloatStateOf(0f) }
     var selection by remember { mutableStateOf<GridSelection?>(null) }
     var showZoomPill by remember { mutableStateOf(false) }
+    var hasSyncedInitialGrid by remember { mutableStateOf(false) }
+    var lastPtyRunningForGrid by remember { mutableStateOf(isPtyRunning) }
 
     BackHandler(enabled = selection != null) {
         selection = null
@@ -154,486 +156,554 @@ fun TerminalViewport(
         }
     }
 
-    BoxWithConstraints(
+    val padHorizPx = with(density) { 4.dp.toPx() }
+    val padVertPx = with(density) { 4.dp.toPx() }
+    val padLeftPx = padHorizPx * 0.5f
+    val padTopPx = padVertPx * 0.5f
+    val scrollbarThumbWidthPx = with(density) { 3.dp.toPx() }
+    val scrollbarRightInsetPx = with(density) { 2.dp.toPx() }
+    val scrollbarMinHeightPx = with(density) { 24.dp.toPx() }
+
+    val availWidthPx = if (viewportSize.width > 0) {
+        (viewportSize.width.toFloat() - padHorizPx).coerceAtLeast(120f)
+    } else {
+        0f
+    }
+    val availHeightPx = if (viewportSize.height > 0) {
+        (viewportSize.height.toFloat() - padVertPx).coerceAtLeast(80f)
+    } else {
+        0f
+    }
+
+    val unitWidthPx = remember(baseTypeface, density) {
+        metricPaint.typeface = baseTypeface
+        metricPaint.textSize = with(density) { 1.sp.toPx() }
+        (metricPaint.measureText("MMMMMMMMMM") / 10f).coerceAtLeast(0.5f)
+    }
+
+    LaunchedEffect(availWidthPx, userAdjustedFont) {
+        if (availWidthPx > 0f && !userAdjustedFont) {
+            val targetAutoSp = (availWidthPx / (82f * unitWidthPx)).coerceIn(7.0f, 10.5f)
+            if (kotlin.math.abs(targetAutoSp - fontSizeSp) > 0.15f) {
+                onFontSizeChange(targetAutoSp, false)
+            }
+        }
+    }
+
+    val textSizePx = with(density) { fontSizeSp.sp.toPx() }
+    val (charWidthPx, rowHeightPx, baselineOffsetPx) = remember(fontSizeSp, baseTypeface, density) {
+        metricPaint.typeface = baseTypeface
+        metricPaint.textSize = textSizePx
+        val cw = (metricPaint.measureText("MMMMMMMMMM") / 10f).coerceAtLeast(2f)
+        val fm = metricPaint.fontMetrics
+        val rh = ceil((fm.descent - fm.ascent).toDouble()).toFloat().coerceAtLeast(4f)
+        Triple(cw, rh, -fm.ascent)
+    }
+
+    val targetCols = if (availWidthPx > 0f) (availWidthPx / charWidthPx).toInt().coerceIn(32, 240) else snapshot.cols
+    val targetRows = if (availHeightPx > 0f) (availHeightPx / rowHeightPx).toInt().coerceIn(10, 140) else snapshot.rows
+
+    // Debounce PTY window-change events during keyboard/IME slide animations so nano & TUIs
+    // don't receive 15 SIGWINCH storms per transition while still applying initial/PTY-start instantly.
+    LaunchedEffect(targetCols, targetRows, isPtyRunning, viewportSize) {
+        if (viewportSize.width <= 0 || viewportSize.height <= 0) return@LaunchedEffect
+        val ptyJustStarted = isPtyRunning && !lastPtyRunningForGrid
+        lastPtyRunningForGrid = isPtyRunning
+        if (hasSyncedInitialGrid && !ptyJustStarted) {
+            delay(110L)
+        }
+        hasSyncedInitialGrid = true
+        onGridSizeChanged(targetCols, targetRows, availWidthPx.toInt(), availHeightPx.toInt())
+    }
+
+    val totalLines = snapshot.totalLineCount
+    val screenStartIndex = if (snapshot.isAltScreen) 0 else snapshot.scrollback.size
+    val maxScrollRows = remember(totalLines, targetRows, snapshot.isAltScreen) {
+        if (snapshot.isAltScreen) 0f
+        else (totalLines - targetRows).coerceAtLeast(0).toFloat()
+    }
+    val clampedScrollFromBottom = scrollFromBottomRows.coerceIn(0f, maxScrollRows)
+    val topLineIndex = remember(totalLines, targetRows, clampedScrollFromBottom, snapshot.isAltScreen) {
+        if (snapshot.isAltScreen) 0
+        else (totalLines - targetRows - clampedScrollFromBottom.roundToInt()).coerceIn(
+            0,
+            (totalLines - 1).coerceAtLeast(0)
+        )
+    }
+
+    // Keep fresh state references for pointerInput(Unit) so gesture detectors NEVER tear down/restart on keyboard or output updates
+    val latestSnapshot by rememberUpdatedState(snapshot)
+    val latestIsPtyRunning by rememberUpdatedState(isPtyRunning)
+    val latestFontSizeSp by rememberUpdatedState(fontSizeSp)
+    val latestOnFontSizeChange by rememberUpdatedState(onFontSizeChange)
+    val latestOnGridTapKeyboard by rememberUpdatedState(onTapShowKeyboard)
+    val latestOnMouseEvent by rememberUpdatedState(onMouseEvent)
+    val latestCharWidthPx by rememberUpdatedState(charWidthPx)
+    val latestRowHeightPx by rememberUpdatedState(rowHeightPx)
+    val latestTargetRows by rememberUpdatedState(targetRows)
+    val latestTopLineIndex by rememberUpdatedState(topLineIndex)
+    val latestMaxScrollRows by rememberUpdatedState(maxScrollRows)
+    val latestSelection by rememberUpdatedState(selection)
+
+    fun offsetToGrid(xPx: Float, yPx: Float): Pair<Int, Int> {
+        val snap = latestSnapshot
+        val lineCount = snap.totalLineCount
+        val col = ((xPx - padLeftPx) / latestCharWidthPx).toInt().coerceIn(0, (snap.cols - 1).coerceAtLeast(0))
+        val visRow = ((yPx - padTopPx) / latestRowHeightPx).toInt().coerceIn(0, (latestTargetRows - 1).coerceAtLeast(0))
+        val lineIdx = (latestTopLineIndex + visRow).coerceIn(0, (lineCount - 1).coerceAtLeast(0))
+        return lineIdx to col
+    }
+
+    Box(
         modifier = modifier
             .fillMaxSize()
             .background(termBgColor)
+            .onSizeChanged { newSize ->
+                if (newSize != viewportSize) {
+                    viewportSize = newSize
+                }
+            }
+            // Two-finger pinch-to-zoom
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    do {
+                        val event = awaitPointerEvent()
+                        if (event.changes.count { it.pressed } >= 2) {
+                            val zoom = event.calculateZoom()
+                            if (zoom != 1f) {
+                                val updated = (latestFontSizeSp * zoom).coerceIn(6.5f, 18.0f)
+                                latestOnFontSizeChange(updated, true)
+                                showZoomPill = true
+                                event.changes.forEach { it.consume() }
+                            }
+                        }
+                    } while (event.changes.any { it.pressed })
+                }
+            }
+            // Tap (SGR mouse click or keyboard toggle) + Direct Long-Press Selection
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onTap = { offset ->
+                        if (latestSelection != null) {
+                            selection = null
+                            return@detectTapGestures
+                        }
+                        val snap = latestSnapshot
+                        if (snap.mouseTrackingEnabled && latestIsPtyRunning) {
+                            val col = ((offset.x - padLeftPx) / latestCharWidthPx).toInt()
+                                .coerceIn(0, snap.cols - 1) + 1
+                            val row = ((offset.y - padTopPx) / latestRowHeightPx).toInt()
+                                .coerceIn(0, snap.rows - 1) + 1
+                            latestOnMouseEvent(0, col, row, false)
+                            latestOnMouseEvent(0, col, row, true)
+                        } else {
+                            latestOnGridTapKeyboard()
+                        }
+                    },
+                    onLongPress = { offset ->
+                        val snap = latestSnapshot
+                        if (snap.totalLineCount == 0) return@detectTapGestures
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        val (lineIdx, col) = offsetToGrid(offset.x, offset.y)
+                        val line = snap.lineAt(lineIdx)
+                        val (wStart, wEnd) = if (line != null) {
+                            TerminalEmulator.findWordBounds(line, col)
+                        } else {
+                            col to col
+                        }
+                        selection = GridSelection(lineIdx, wStart, lineIdx, wEnd)
+                    }
+                )
+            }
+            // Vertical drag: either scrollback swipe OR SGR mouse wheel in alt-screen TUIs
+            .pointerInput(Unit) {
+                var dragAccumPx = 0f
+                detectVerticalDragGestures(
+                    onDragStart = { dragAccumPx = 0f },
+                    onVerticalDrag = { change, dragAmount ->
+                        if (latestSelection != null) return@detectVerticalDragGestures
+                        change.consume()
+                        val snap = latestSnapshot
+                        val rh = latestRowHeightPx
+                        val wheelStepPx = (rh * 1.4f).coerceAtLeast(10f)
+                        if (snap.mouseTrackingEnabled && snap.isAltScreen && latestIsPtyRunning) {
+                            dragAccumPx += dragAmount
+                            val col = ((change.position.x - padLeftPx) / latestCharWidthPx).toInt()
+                                .coerceIn(0, snap.cols - 1) + 1
+                            val row = ((change.position.y - padTopPx) / rh).toInt()
+                                .coerceIn(0, snap.rows - 1) + 1
+                            while (dragAccumPx >= wheelStepPx) {
+                                latestOnMouseEvent(64, col, row, false)
+                                dragAccumPx -= wheelStepPx
+                            }
+                            while (dragAccumPx <= -wheelStepPx) {
+                                latestOnMouseEvent(65, col, row, false)
+                                dragAccumPx += wheelStepPx
+                            }
+                        } else if (!snap.isAltScreen) {
+                            scrollFromBottomRows = (scrollFromBottomRows + (dragAmount / rh))
+                                .coerceIn(0f, latestMaxScrollRows)
+                        }
+                    }
+                )
+            }
     ) {
-        val padHorizPx = with(density) { 4.dp.toPx() }
-        val padVertPx = with(density) { 4.dp.toPx() }
-        val availWidthPx = (with(density) { maxWidth.toPx() } - padHorizPx).coerceAtLeast(120f)
-        val availHeightPx = (with(density) { maxHeight.toPx() } - padVertPx).coerceAtLeast(80f)
+        val normSel = remember(selection) { selection?.normalized() }
 
-        // Compute unit advance at 1sp so first launch fits 80+ columns cleanly on portrait phones
-        val unitWidthPx = remember(baseTypeface, density) {
-            metricPaint.typeface = baseTypeface
-            metricPaint.textSize = with(density) { 1.sp.toPx() }
-            (metricPaint.measureText("MMMMMMMMMM") / 10f).coerceAtLeast(0.5f)
-        }
+        Canvas(
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("pty_terminal_viewport")
+        ) {
+            val drawSnap = latestSnapshot
+            val lineTotal = drawSnap.totalLineCount
+            val drawHeightAvail = (size.height - padVertPx).coerceAtLeast(80f)
+            val drawRows = (drawHeightAvail / rowHeightPx).toInt().coerceIn(10, 140)
+            val drawMaxScroll = if (drawSnap.isAltScreen) 0f else (lineTotal - drawRows).coerceAtLeast(0).toFloat()
+            val drawClampedScroll = scrollFromBottomRows.coerceIn(0f, drawMaxScroll)
+            val drawTopLine = if (drawSnap.isAltScreen) 0 else {
+                (lineTotal - drawRows - drawClampedScroll.roundToInt()).coerceIn(
+                    0,
+                    (lineTotal - 1).coerceAtLeast(0)
+                )
+            }
+            val drawScreenStart = if (drawSnap.isAltScreen) 0 else drawSnap.scrollback.size
 
-        LaunchedEffect(availWidthPx, userAdjustedFont) {
-            if (!userAdjustedFont) {
-                val targetAutoSp = (availWidthPx / (82f * unitWidthPx)).coerceIn(7.0f, 10.5f)
-                if (kotlin.math.abs(targetAutoSp - fontSizeSp) > 0.15f) {
-                    onFontSizeChange(targetAutoSp, false)
+            drawIntoCanvas { canvas ->
+                val nativeCanvas = canvas.nativeCanvas
+                textPaint.textSize = textSizePx
+                var currentTypefaceStyle = -1
+                var currentUnderline = false
+                textPaint.isUnderlineText = false
+
+                for (visRow in 0 until drawRows) {
+                    val lineIndex = drawTopLine + visRow
+                    val line = drawSnap.lineAt(lineIndex) ?: break
+                    val cells = line.cells
+                    val screenRow = lineIndex - drawScreenStart
+                    val isCursorRow = drawSnap.cursorVisible && screenRow == drawSnap.cursorRow
+                    val rowTopY = padTopPx + visRow * rowHeightPx
+                    val rowBottomY = rowTopY + rowHeightPx
+                    val baselineY = rowTopY + baselineOffsetPx
+
+                    // 1. Backgrounds, Selection, and Cursor
+                    val colCount = cells.size
+                    val rowHasSelection = normSel != null &&
+                        lineIndex >= normSel.startRow &&
+                        lineIndex <= normSel.endRow
+                    for (c in 0 until colCount) {
+                        val cell = cells[c]
+                        val isCursor = isCursorRow && c == drawSnap.cursorCol
+                        val isSelected = rowHasSelection && isCellSelected(lineIndex, c, normSel!!)
+
+                        val bgArgb = when {
+                            isSelected -> selectionFillArgb
+                            isCursor -> cursorBgArgb
+                            cell.inverse -> if (cell.fg == TermCell.DEFAULT_FG) defaultFgArgb else cell.fg
+                            cell.bg != TermCell.DEFAULT_BG -> cell.bg
+                            else -> 0
+                        }
+                        if (bgArgb != 0) {
+                            bgPaint.color = bgArgb
+                            val left = padLeftPx + c * charWidthPx
+                            nativeCanvas.drawRect(left, rowTopY, left + charWidthPx + 0.5f, rowBottomY + 0.5f, bgPaint)
+                        }
+                    }
+
+                    // 2. Glyphs & Pixel-Exact Geometric Block Elements (U+2580..U+259F)
+                    var c = 0
+                    while (c < colCount) {
+                        val cell = cells[c]
+                        val isCursor = isCursorRow && c == drawSnap.cursorCol
+                        val cp = cell.codePoint
+                        val fgArgb = resolveCellForeground(cell, isCursor, termBgArgb, defaultFgArgb)
+
+                        if (cp in 0x2580..0x259F) {
+                            bgPaint.color = fgArgb
+                            drawBlockElement(
+                                canvas = nativeCanvas,
+                                paint = bgPaint,
+                                cp = cp,
+                                left = padLeftPx + c * charWidthPx,
+                                top = rowTopY,
+                                width = charWidthPx,
+                                height = rowHeightPx
+                            )
+                            c++
+                            continue
+                        }
+
+                        if (cell.isBlankSpace() && !cell.underline) {
+                            c++
+                            continue
+                        }
+
+                        val desiredStyle = (if (cell.bold) 1 else 0) or (if (cell.italic) 2 else 0)
+                        if (desiredStyle != currentTypefaceStyle) {
+                            currentTypefaceStyle = desiredStyle
+                            textPaint.typeface = when (desiredStyle) {
+                                3 -> boldItalicTypeface
+                                1 -> boldTypeface
+                                2 -> italicTypeface
+                                else -> baseTypeface
+                            }
+                        }
+                        if (cell.underline != currentUnderline) {
+                            currentUnderline = cell.underline
+                            textPaint.isUnderlineText = currentUnderline
+                        }
+                        textPaint.color = fgArgb
+
+                        if (cp in 0x20..0x7E) {
+                            asciiBuf.setLength(0)
+                            val startCol = c
+                            while (c < colCount) {
+                                val next = cells[c]
+                                val nextCursor = isCursorRow && c == drawSnap.cursorCol
+                                if (next.codePoint !in 0x20..0x7E ||
+                                    nextCursor != isCursor ||
+                                    next.fg != cell.fg || next.bg != cell.bg ||
+                                    next.bold != cell.bold || next.dim != cell.dim ||
+                                    next.italic != cell.italic || next.underline != cell.underline ||
+                                    next.inverse != cell.inverse
+                                ) break
+                                asciiBuf.append(next.codePoint.toChar())
+                                c++
+                            }
+                            nativeCanvas.drawText(
+                                asciiBuf,
+                                0,
+                                asciiBuf.length,
+                                padLeftPx + startCol * charWidthPx,
+                                baselineY,
+                                textPaint
+                            )
+                        } else {
+                            val charCount = if (cp <= 0xFFFF) {
+                                glyphCharBuf[0] = cp.toChar()
+                                1
+                            } else {
+                                Character.toChars(cp, glyphCharBuf, 0)
+                            }
+                            nativeCanvas.drawText(
+                                glyphCharBuf,
+                                0,
+                                charCount,
+                                padLeftPx + c * charWidthPx,
+                                baselineY,
+                                textPaint
+                            )
+                            c++
+                        }
+                    }
+                }
+
+                // Subtle Termux-style scrollback thumb when scrolled above live bottom
+                if (!drawSnap.isAltScreen && drawMaxScroll > 0f && drawClampedScroll > 0.25f) {
+                    val total = lineTotal.coerceAtLeast(drawRows)
+                    val trackHeight = drawHeightAvail
+                    val thumbHeight = ((drawRows.toFloat() / total.toFloat()) * trackHeight)
+                        .coerceIn(scrollbarMinHeightPx, trackHeight * 0.7f)
+                    val scrollFrac = 1f - (drawClampedScroll / drawMaxScroll).coerceIn(0f, 1f)
+                    val thumbTop = padTopPx + scrollFrac * (trackHeight - thumbHeight)
+                    val thumbRight = size.width - scrollbarRightInsetPx
+                    bgPaint.color = scrollbarArgb
+                    nativeCanvas.drawRoundRect(
+                        thumbRight - scrollbarThumbWidthPx,
+                        thumbTop,
+                        thumbRight,
+                        thumbTop + thumbHeight,
+                        scrollbarThumbWidthPx * 0.5f,
+                        scrollbarThumbWidthPx * 0.5f,
+                        bgPaint
+                    )
                 }
             }
         }
 
-        val textSizePx = with(density) { fontSizeSp.sp.toPx() }
-        val (charWidthPx, rowHeightPx, baselineOffsetPx) = remember(fontSizeSp, baseTypeface, density) {
-            metricPaint.typeface = baseTypeface
-            metricPaint.textSize = textSizePx
-            val cw = (metricPaint.measureText("MMMMMMMMMM") / 10f).coerceAtLeast(2f)
-            val fm = metricPaint.fontMetrics
-            val rh = ceil((fm.descent - fm.ascent).toDouble()).toFloat().coerceAtLeast(4f)
-            Triple(cw, rh, -fm.ascent)
-        }
+        // Draggable Termux-Style Selection Handles + Floating Copy / Paste / Select All Pill
+        val rawSel = selection
+        if (rawSel != null && normSel != null) {
+            val rawStartVisRow = rawSel.startRow - topLineIndex
+            val rawEndVisRow = rawSel.endRow - topLineIndex
+            val startVisRow = normSel.startRow - topLineIndex
+            val endVisRow = normSel.endRow - topLineIndex
 
-        val targetCols = (availWidthPx / charWidthPx).toInt().coerceIn(32, 240)
-        val targetRows = (availHeightPx / rowHeightPx).toInt().coerceIn(10, 140)
+            val startHandleX = padLeftPx + rawSel.startCol * charWidthPx
+            val startHandleY = padTopPx + (rawStartVisRow + 1) * rowHeightPx
+            val endHandleX = padLeftPx + (rawSel.endCol + 1) * charWidthPx
+            val endHandleY = padTopPx + (rawEndVisRow + 1) * rowHeightPx
 
-        LaunchedEffect(targetCols, targetRows, availWidthPx, availHeightPx, isPtyRunning) {
-            onGridSizeChanged(targetCols, targetRows, availWidthPx.toInt(), availHeightPx.toInt())
-        }
+            val handleTouchPx = with(density) { 44.dp.roundToPx() }
+            val halfTouch = handleTouchPx / 2
 
-        val maxScrollRows = remember(allLines.size, targetRows, snapshot.isAltScreen) {
-            if (snapshot.isAltScreen) 0f
-            else (allLines.size - targetRows).coerceAtLeast(0).toFloat()
-        }
-        val clampedScrollFromBottom = scrollFromBottomRows.coerceIn(0f, maxScrollRows)
-        val topLineIndex = remember(allLines.size, targetRows, clampedScrollFromBottom, snapshot.isAltScreen) {
-            if (snapshot.isAltScreen) 0
-            else (allLines.size - targetRows - clampedScrollFromBottom.roundToInt()).coerceIn(
-                0,
-                (allLines.size - 1).coerceAtLeast(0)
-            )
-        }
-
-        val padLeftPx = padHorizPx / 2f
-        val padTopPx = padVertPx / 2f
-
-        fun offsetToGrid(xPx: Float, yPx: Float): Pair<Int, Int> {
-            val col = ((xPx - padLeftPx) / charWidthPx).toInt().coerceIn(0, (snapshot.cols - 1).coerceAtLeast(0))
-            val visRow = ((yPx - padTopPx) / rowHeightPx).toInt().coerceIn(0, (targetRows - 1).coerceAtLeast(0))
-            val lineIdx = (topLineIndex + visRow).coerceIn(0, (allLines.lastIndex).coerceAtLeast(0))
-            return lineIdx to col
-        }
-
-        val latestFontSizeSp by rememberUpdatedState(fontSizeSp)
-        val latestOnFontSizeChange by rememberUpdatedState(onFontSizeChange)
-
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                // Two-finger pinch-to-zoom
-                .pointerInput(Unit) {
-                    awaitEachGesture {
-                        awaitFirstDown(requireUnconsumed = false)
-                        do {
-                            val event = awaitPointerEvent()
-                            if (event.changes.count { it.pressed } >= 2) {
-                                val zoom = event.calculateZoom()
-                                if (zoom != 1f) {
-                                    val updated = (latestFontSizeSp * zoom).coerceIn(6.5f, 18.0f)
-                                    latestOnFontSizeChange(updated, true)
-                                    showZoomPill = true
-                                    event.changes.forEach { it.consume() }
+            if (rawStartVisRow in -1..targetRows) {
+                SelectionHandle(
+                    isStart = true,
+                    modifier = Modifier
+                        .offset { IntOffset((startHandleX - halfTouch).roundToInt(), (startHandleY - halfTouch / 2).roundToInt()) }
+                        .size(44.dp)
+                        .pointerInput(Unit) {
+                            var dragX = 0f
+                            var dragY = 0f
+                            detectDragGestures(
+                                onDragStart = {
+                                    dragX = padLeftPx + (latestSelection?.startCol ?: 0) * latestCharWidthPx + latestCharWidthPx * 0.5f
+                                    dragY = padTopPx + ((latestSelection?.startRow ?: 0) - latestTopLineIndex) * latestRowHeightPx + latestRowHeightPx * 0.5f
+                                },
+                                onDrag = { change, dragAmount ->
+                                    change.consume()
+                                    dragX += dragAmount.x
+                                    dragY += dragAmount.y
+                                    val (r, col) = offsetToGrid(dragX, dragY)
+                                    selection = selection?.copy(startRow = r, startCol = col)
                                 }
-                            }
-                        } while (event.changes.any { it.pressed })
-                    }
-                }
-                // Tap (SGR mouse click or keyboard toggle) + Direct Long-Press Selection
-                .pointerInput(
-                    snapshot.mouseTrackingEnabled,
-                    isPtyRunning,
-                    charWidthPx,
-                    rowHeightPx,
-                    topLineIndex,
-                    allLines.size,
-                    selection != null
+                            )
+                        }
+                )
+            }
+
+            if (rawEndVisRow in -1..targetRows) {
+                SelectionHandle(
+                    isStart = false,
+                    modifier = Modifier
+                        .offset { IntOffset((endHandleX - halfTouch).roundToInt(), (endHandleY - halfTouch / 2).roundToInt()) }
+                        .size(44.dp)
+                        .pointerInput(Unit) {
+                            var dragX = 0f
+                            var dragY = 0f
+                            detectDragGestures(
+                                onDragStart = {
+                                    dragX = padLeftPx + (latestSelection?.endCol ?: 0) * latestCharWidthPx + latestCharWidthPx * 0.5f
+                                    dragY = padTopPx + ((latestSelection?.endRow ?: 0) - latestTopLineIndex) * latestRowHeightPx + latestRowHeightPx * 0.5f
+                                },
+                                onDrag = { change, dragAmount ->
+                                    change.consume()
+                                    dragX += dragAmount.x
+                                    dragY += dragAmount.y
+                                    val (r, col) = offsetToGrid(dragX, dragY)
+                                    selection = selection?.copy(endRow = r, endCol = col)
+                                }
+                            )
+                        }
+                )
+            }
+
+            // Floating Termux Context Menu anchored right above (or below) selection
+            val selTopY = padTopPx + startVisRow.coerceAtLeast(0) * rowHeightPx
+            val selBottomY = padTopPx + (endVisRow.coerceIn(0, targetRows - 1) + 1) * rowHeightPx
+            val menuHeightPx = with(density) { 44.dp.toPx() }
+            val menuY = if (selTopY > menuHeightPx + 24f) {
+                (selTopY - menuHeightPx - 14f).roundToInt()
+            } else {
+                (selBottomY + with(density) { 28.dp.toPx() })
+                    .coerceAtMost((availHeightPx - menuHeightPx - 8f).coerceAtLeast(8f))
+                    .roundToInt()
+            }
+
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(10.dp),
+                shadowElevation = 6.dp,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .offset { IntOffset(0, menuY.coerceAtLeast(8)) }
+                    .height(40.dp)
+                    .testTag("terminal_selection_menu")
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 4.dp)
                 ) {
-                    detectTapGestures(
-                        onTap = { offset ->
-                            if (selection != null) {
-                                selection = null
-                                return@detectTapGestures
-                            }
-                            if (snapshot.mouseTrackingEnabled && isPtyRunning) {
-                                val col = ((offset.x - padLeftPx) / charWidthPx).toInt()
-                                    .coerceIn(0, snapshot.cols - 1) + 1
-                                val row = ((offset.y - padTopPx) / rowHeightPx).toInt()
-                                    .coerceIn(0, snapshot.rows - 1) + 1
-                                onMouseEvent(0, col, row, false)
-                                onMouseEvent(0, col, row, true)
-                            } else {
-                                onTapShowKeyboard()
+                    TextButton(
+                        onClick = {
+                            val text = latestSnapshot.extractSelection(
+                                normSel.startRow,
+                                normSel.startCol,
+                                normSel.endRow,
+                                normSel.endCol
+                            )
+                            onCopyText(text)
+                            selection = null
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp)
+                    ) {
+                        Text("Copy", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    VerticalDivider(modifier = Modifier.height(20.dp), color = MaterialTheme.colorScheme.outline)
+                    TextButton(
+                        onClick = {
+                            onPasteFromClipboard()
+                            selection = null
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp)
+                    ) {
+                        Text("Paste", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    VerticalDivider(modifier = Modifier.height(20.dp), color = MaterialTheme.colorScheme.outline)
+                    TextButton(
+                        onClick = {
+                            val snap = latestSnapshot
+                            val count = snap.totalLineCount
+                            if (count > 0) {
+                                var lastNonEmptyRow = count - 1
+                                for (r in count - 1 downTo 0) {
+                                    val line = snap.lineAt(r)
+                                    if (line != null && line.cells.any { !it.isBlankSpace() }) {
+                                        lastNonEmptyRow = r
+                                        break
+                                    }
+                                }
+                                val lastCol = snap.lineAt(lastNonEmptyRow)?.cells
+                                    ?.indexOfLast { !it.isBlankSpace() }
+                                    ?.let { if (it >= 0) it else 0 } ?: 0
+                                selection = GridSelection(0, 0, lastNonEmptyRow, lastCol)
                             }
                         },
-                        onLongPress = { offset ->
-                            if (allLines.isEmpty()) return@detectTapGestures
-                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            val (lineIdx, col) = offsetToGrid(offset.x, offset.y)
-                            val line = allLines.getOrNull(lineIdx)
-                            val (wStart, wEnd) = if (line != null) {
-                                TerminalEmulator.findWordBounds(line, col)
-                            } else {
-                                col to col
-                            }
-                            selection = GridSelection(lineIdx, wStart, lineIdx, wEnd)
-                        }
-                    )
-                }
-                // Vertical drag: either scrollback swipe OR SGR mouse wheel in alt-screen TUIs
-                .pointerInput(snapshot.mouseTrackingEnabled, snapshot.isAltScreen, isPtyRunning, rowHeightPx, maxScrollRows) {
-                    var dragAccumPx = 0f
-                    val wheelStepPx = (rowHeightPx * 1.4f).coerceAtLeast(10f)
-                    detectVerticalDragGestures(
-                        onDragStart = { dragAccumPx = 0f },
-                        onVerticalDrag = { change, dragAmount ->
-                            if (selection != null) return@detectVerticalDragGestures
-                            change.consume()
-                            if (snapshot.mouseTrackingEnabled && snapshot.isAltScreen && isPtyRunning) {
-                                dragAccumPx += dragAmount
-                                val col = ((change.position.x - padLeftPx) / charWidthPx).toInt()
-                                    .coerceIn(0, snapshot.cols - 1) + 1
-                                val row = ((change.position.y - padTopPx) / rowHeightPx).toInt()
-                                    .coerceIn(0, snapshot.rows - 1) + 1
-                                while (dragAccumPx >= wheelStepPx) {
-                                    onMouseEvent(64, col, row, false)
-                                    dragAccumPx -= wheelStepPx
-                                }
-                                while (dragAccumPx <= -wheelStepPx) {
-                                    onMouseEvent(65, col, row, false)
-                                    dragAccumPx += wheelStepPx
-                                }
-                            } else if (!snapshot.isAltScreen) {
-                                scrollFromBottomRows = (scrollFromBottomRows + (dragAmount / rowHeightPx))
-                                    .coerceIn(0f, maxScrollRows)
-                            }
-                        }
-                    )
-                }
-        ) {
-            val normSel = selection?.normalized()
-
-            Canvas(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .testTag("pty_terminal_viewport")
-            ) {
-                drawIntoCanvas { canvas ->
-                    val nativeCanvas = canvas.nativeCanvas
-                    val asciiBuf = StringBuilder(snapshot.cols)
-
-                    for (visRow in 0 until targetRows) {
-                        val lineIndex = topLineIndex + visRow
-                        if (lineIndex !in allLines.indices) break
-                        val cells = allLines[lineIndex].cells
-                        val screenRow = lineIndex - screenStartIndex
-                        val rowTopY = padTopPx + visRow * rowHeightPx
-                        val rowBottomY = rowTopY + rowHeightPx
-                        val baselineY = rowTopY + baselineOffsetPx
-
-                        // 1. Backgrounds, Selection, and Cursor
-                        val colCount = cells.size
-                        for (c in 0 until colCount) {
-                            val cell = cells[c]
-                            val isCursor = snapshot.cursorVisible && screenRow == snapshot.cursorRow && c == snapshot.cursorCol
-                            val isSelected = normSel != null && isCellSelected(lineIndex, c, normSel)
-
-                            val bgArgb = when {
-                                isSelected -> selectionFillArgb
-                                isCursor -> cursorBgArgb
-                                cell.inverse -> if (cell.fg == TermCell.DEFAULT_FG) defaultFgArgb else cell.fg
-                                cell.bg != TermCell.DEFAULT_BG -> cell.bg
-                                else -> 0
-                            }
-                            if (bgArgb != 0) {
-                                bgPaint.color = bgArgb
-                                val left = padLeftPx + c * charWidthPx
-                                nativeCanvas.drawRect(left, rowTopY, left + charWidthPx + 0.5f, rowBottomY + 0.5f, bgPaint)
-                            }
-                        }
-
-                        // 2. Glyphs & Pixel-Exact Geometric Block Elements (U+2580..U+259F)
-                        var c = 0
-                        while (c < colCount) {
-                            val cell = cells[c]
-                            val isCursor = snapshot.cursorVisible && screenRow == snapshot.cursorRow && c == snapshot.cursorCol
-                            val cp = cell.codePoint
-
-                            val fgArgb = resolveCellForeground(cell, isCursor, termBgArgb, defaultFgArgb)
-
-                            if (cp in 0x2580..0x259F) {
-                                bgPaint.color = fgArgb
-                                drawBlockElement(
-                                    canvas = nativeCanvas,
-                                    paint = bgPaint,
-                                    cp = cp,
-                                    left = padLeftPx + c * charWidthPx,
-                                    top = rowTopY,
-                                    width = charWidthPx,
-                                    height = rowHeightPx
-                                )
-                                c++
-                                continue
-                            }
-
-                            if (cell.isBlankSpace() && !cell.underline) {
-                                c++
-                                continue
-                            }
-
-                            textPaint.textSize = textSizePx
-                            textPaint.typeface = when {
-                                cell.bold && cell.italic -> boldItalicTypeface
-                                cell.bold -> boldTypeface
-                                cell.italic -> italicTypeface
-                                else -> baseTypeface
-                            }
-                            textPaint.isUnderlineText = cell.underline
-                            textPaint.color = fgArgb
-
-                            if (cp in 0x20..0x7E) {
-                                asciiBuf.setLength(0)
-                                val startCol = c
-                                while (c < colCount) {
-                                    val next = cells[c]
-                                    val nextCursor = snapshot.cursorVisible && screenRow == snapshot.cursorRow && c == snapshot.cursorCol
-                                    if (next.codePoint !in 0x20..0x7E ||
-                                        nextCursor != isCursor ||
-                                        next.fg != cell.fg || next.bg != cell.bg ||
-                                        next.bold != cell.bold || next.dim != cell.dim ||
-                                        next.italic != cell.italic || next.underline != cell.underline ||
-                                        next.inverse != cell.inverse
-                                    ) break
-                                    asciiBuf.append(next.codePoint.toChar())
-                                    c++
-                                }
-                                nativeCanvas.drawText(
-                                    asciiBuf,
-                                    0,
-                                    asciiBuf.length,
-                                    padLeftPx + startCol * charWidthPx,
-                                    baselineY,
-                                    textPaint
-                                )
-                            } else {
-                                val glyph = if (cp <= 0xFFFF) cp.toChar().toString() else String(Character.toChars(cp))
-                                nativeCanvas.drawText(
-                                    glyph,
-                                    padLeftPx + c * charWidthPx,
-                                    baselineY,
-                                    textPaint
-                                )
-                                c++
-                            }
-                        }
+                        contentPadding = PaddingValues(horizontal = 10.dp)
+                    ) {
+                        Text("Select All", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     }
-
-                    // Subtle Termux-style scrollback thumb when scrolled above live bottom
-                    if (!snapshot.isAltScreen && maxScrollRows > 0f && clampedScrollFromBottom > 0.25f) {
-                        val totalLines = allLines.size.coerceAtLeast(targetRows)
-                        val trackHeight = availHeightPx
-                        val thumbHeight = ((targetRows.toFloat() / totalLines.toFloat()) * trackHeight)
-                            .coerceIn(with(density) { 24.dp.toPx() }, trackHeight * 0.7f)
-                        val scrollFrac = 1f - (clampedScrollFromBottom / maxScrollRows).coerceIn(0f, 1f)
-                        val thumbTop = padTopPx + scrollFrac * (trackHeight - thumbHeight)
-                        val thumbWidth = with(density) { 3.dp.toPx() }
-                        val thumbRight = size.width - with(density) { 2.dp.toPx() }
-                        bgPaint.color = scrollbarArgb
-                        nativeCanvas.drawRoundRect(
-                            thumbRight - thumbWidth,
-                            thumbTop,
-                            thumbRight,
-                            thumbTop + thumbHeight,
-                            thumbWidth * 0.5f,
-                            thumbWidth * 0.5f,
-                            bgPaint
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clickable { selection = null }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = "Close selection",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp)
                         )
                     }
                 }
             }
+        }
 
-            // Draggable Termux-Style Selection Handles + Floating Copy / Paste / Select All Pill
-            val rawSel = selection
-            if (rawSel != null && normSel != null) {
-                val rawStartVisRow = rawSel.startRow - topLineIndex
-                val rawEndVisRow = rawSel.endRow - topLineIndex
-                val startVisRow = normSel.startRow - topLineIndex
-                val endVisRow = normSel.endRow - topLineIndex
-
-                val startHandleX = padLeftPx + rawSel.startCol * charWidthPx
-                val startHandleY = padTopPx + (rawStartVisRow + 1) * rowHeightPx
-                val endHandleX = padLeftPx + (rawSel.endCol + 1) * charWidthPx
-                val endHandleY = padTopPx + (rawEndVisRow + 1) * rowHeightPx
-
-                val handleTouchPx = with(density) { 44.dp.roundToPx() }
-                val halfTouch = handleTouchPx / 2
-
-                if (rawStartVisRow in -1..targetRows) {
-                    SelectionHandle(
-                        isStart = true,
-                        modifier = Modifier
-                            .offset { IntOffset((startHandleX - halfTouch).roundToInt(), (startHandleY - halfTouch / 2).roundToInt()) }
-                            .size(44.dp)
-                            .pointerInput(allLines.size, topLineIndex, charWidthPx, rowHeightPx) {
-                                var dragX = startHandleX
-                                var dragY = startHandleY - rowHeightPx * 0.5f
-                                detectDragGestures(
-                                    onDragStart = {
-                                        dragX = padLeftPx + (selection?.startCol ?: 0) * charWidthPx + charWidthPx * 0.5f
-                                        dragY = padTopPx + ((selection?.startRow ?: 0) - topLineIndex) * rowHeightPx + rowHeightPx * 0.5f
-                                    },
-                                    onDrag = { change, dragAmount ->
-                                        change.consume()
-                                        dragX += dragAmount.x
-                                        dragY += dragAmount.y
-                                        val (r, col) = offsetToGrid(dragX, dragY)
-                                        selection = selection?.copy(startRow = r, startCol = col)
-                                    }
-                                )
-                            }
-                    )
-                }
-
-                if (rawEndVisRow in -1..targetRows) {
-                    SelectionHandle(
-                        isStart = false,
-                        modifier = Modifier
-                            .offset { IntOffset((endHandleX - halfTouch).roundToInt(), (endHandleY - halfTouch / 2).roundToInt()) }
-                            .size(44.dp)
-                            .pointerInput(allLines.size, topLineIndex, charWidthPx, rowHeightPx) {
-                                var dragX = endHandleX
-                                var dragY = endHandleY - rowHeightPx * 0.5f
-                                detectDragGestures(
-                                    onDragStart = {
-                                        dragX = padLeftPx + (selection?.endCol ?: 0) * charWidthPx + charWidthPx * 0.5f
-                                        dragY = padTopPx + ((selection?.endRow ?: 0) - topLineIndex) * rowHeightPx + rowHeightPx * 0.5f
-                                    },
-                                    onDrag = { change, dragAmount ->
-                                        change.consume()
-                                        dragX += dragAmount.x
-                                        dragY += dragAmount.y
-                                        val (r, col) = offsetToGrid(dragX, dragY)
-                                        selection = selection?.copy(endRow = r, endCol = col)
-                                    }
-                                )
-                            }
-                    )
-                }
-
-                // Floating Termux Context Menu anchored right above (or below) selection
-                val selTopY = padTopPx + startVisRow.coerceAtLeast(0) * rowHeightPx
-                val selBottomY = padTopPx + (endVisRow.coerceIn(0, targetRows - 1) + 1) * rowHeightPx
-                val menuHeightPx = with(density) { 44.dp.toPx() }
-                val menuY = if (selTopY > menuHeightPx + 24f) {
-                    (selTopY - menuHeightPx - 14f).roundToInt()
-                } else {
-                    (selBottomY + with(density) { 28.dp.toPx() })
-                        .coerceAtMost(availHeightPx - menuHeightPx - 8f)
-                        .roundToInt()
-                }
-
-                Surface(
-                    color = MaterialTheme.colorScheme.surface,
-                    shape = RoundedCornerShape(10.dp),
-                    shadowElevation = 6.dp,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .offset { IntOffset(0, menuY.coerceAtLeast(8)) }
-                        .height(40.dp)
-                        .testTag("terminal_selection_menu")
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 4.dp)
-                    ) {
-                        TextButton(
-                            onClick = {
-                                val text = TerminalEmulator.extractSelection(
-                                    allLines,
-                                    normSel.startRow,
-                                    normSel.startCol,
-                                    normSel.endRow,
-                                    normSel.endCol
-                                )
-                                onCopyText(text)
-                                selection = null
-                            },
-                            contentPadding = PaddingValues(horizontal = 10.dp)
-                        ) {
-                            Text("Copy", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                        VerticalDivider(modifier = Modifier.height(20.dp), color = MaterialTheme.colorScheme.outline)
-                        TextButton(
-                            onClick = {
-                                onPasteFromClipboard()
-                                selection = null
-                            },
-                            contentPadding = PaddingValues(horizontal = 10.dp)
-                        ) {
-                            Text("Paste", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                        VerticalDivider(modifier = Modifier.height(20.dp), color = MaterialTheme.colorScheme.outline)
-                        TextButton(
-                            onClick = {
-                                if (allLines.isNotEmpty()) {
-                                    val lastNonEmptyRow = allLines.indexOfLast { line ->
-                                        line.cells.any { !it.isBlankSpace() }
-                                    }.let { if (it >= 0) it else allLines.lastIndex }
-                                    val lastCol = allLines[lastNonEmptyRow].cells
-                                        .indexOfLast { !it.isBlankSpace() }
-                                        .let { if (it >= 0) it else 0 }
-                                    selection = GridSelection(0, 0, lastNonEmptyRow, lastCol)
-                                }
-                            },
-                            contentPadding = PaddingValues(horizontal = 10.dp)
-                        ) {
-                            Text("Select All", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(32.dp)
-                                .clickable { selection = null }
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Close,
-                                contentDescription = "Close selection",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Pinch-to-Zoom transient indicator
-            AnimatedVisibility(
-                visible = showZoomPill,
-                enter = fadeIn(),
-                exit = fadeOut(),
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(8.dp)
+        // Pinch-to-Zoom transient indicator
+        AnimatedVisibility(
+            visible = showZoomPill,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(8.dp)
+        ) {
+            Surface(
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
             ) {
-                Surface(
-                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
-                ) {
-                    Text(
-                        text = "${String.format("%.1f", fontSizeSp)}sp • ${snapshot.cols}x${snapshot.rows}",
-                        fontFamily = MonoFontFamily,
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
-                }
+                Text(
+                    text = "${String.format("%.1f", fontSizeSp)}sp • ${snapshot.cols}x${snapshot.rows}",
+                    fontFamily = MonoFontFamily,
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                )
             }
         }
     }
@@ -656,7 +726,7 @@ private fun SelectionHandle(
                 modifier = Modifier
                     .padding(4.dp)
                     .background(
-                        color = if (isStart) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onPrimary,
+                        color = MaterialTheme.colorScheme.onPrimary,
                         shape = CircleShape
                     )
             )

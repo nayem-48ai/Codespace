@@ -91,6 +91,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import gh.codespace.ssh.persistence.TerminalCommandHelper
 import gh.codespace.ssh.ssh.TerminalSnapshot
 import gh.codespace.ssh.ui.theme.AmberGlow
@@ -110,7 +112,6 @@ fun TerminalScreen(
     onOpenCodespaces: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val density = LocalDensity.current
     val fontSizeSp = uiState.terminalFontSizeSp
     val userAdjustedFont = !uiState.terminalAutoFit
     val defaultFgColor = Color(uiState.terminalTextColorArgb)
@@ -122,20 +123,9 @@ fun TerminalScreen(
     var showRecreateConfirm by remember { mutableStateOf(false) }
     var terminalInputView by remember { mutableStateOf<TerminalInputView?>(null) }
 
-    val isImeVisible = WindowInsets.ime.getBottom(density) > 0
-
     val activeSession = uiState.activeSession
     val isPtyRunning = activeSession?.isPtyRunning == true
     val isConnecting = activeSession?.isConnecting == true
-
-    val allLines = remember(snapshot.revision, snapshot.isAltScreen) {
-        if (snapshot.isAltScreen) {
-            snapshot.screen
-        } else {
-            snapshot.scrollback + snapshot.screen
-        }
-    }
-    val screenStartIndex = if (snapshot.isAltScreen) 0 else snapshot.scrollback.size
 
     fun clearModifiers() {
         ctrlActive = false
@@ -569,8 +559,7 @@ fun TerminalScreen(
 
         // Full-Bleed Terminal Canvas Viewport
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            val hasTerminalContent = allLines.any { line -> line.cells.any { !it.isBlankSpace() } }
-            val showEmptyOverlay = activeSession == null || (!isPtyRunning && !hasTerminalContent)
+            val showEmptyOverlay = activeSession == null || (!isPtyRunning && !snapshot.hasNonBlankContent)
 
             if (showEmptyOverlay) {
                 Box(
@@ -770,8 +759,6 @@ fun TerminalScreen(
             } else {
                 TerminalViewport(
                     snapshot = snapshot,
-                    allLines = allLines,
-                    screenStartIndex = screenStartIndex,
                     isPtyRunning = isPtyRunning,
                     fontSizeSp = fontSizeSp,
                     userAdjustedFont = userAdjustedFont,
@@ -915,10 +902,15 @@ fun TerminalScreen(
             onHome = { sendTildeOrCursorKey(null, 'H') },
             onPgUp = { sendTildeOrCursorKey(5, ' ') },
             onKeyboard = {
-                if (isImeVisible) {
-                    terminalInputView?.hideSoftKeyboard()
-                } else {
-                    terminalInputView?.focusAndShowKeyboard()
+                val view = terminalInputView
+                if (view != null) {
+                    val imeVisible = ViewCompat.getRootWindowInsets(view)
+                        ?.isVisible(WindowInsetsCompat.Type.ime()) == true
+                    if (imeVisible) {
+                        view.hideSoftKeyboard()
+                    } else {
+                        view.focusAndShowKeyboard()
+                    }
                 }
             },
             onUp = { sendArrow('A') },

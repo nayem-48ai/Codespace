@@ -56,8 +56,57 @@ data class TerminalSnapshot(
     val windowTitle: String,
     val scrollback: List<TerminalLineSnapshot>,
     val screen: List<TerminalLineSnapshot>,
-    val revision: Long
-)
+    val revision: Long,
+    val hasNonBlankContent: Boolean = false
+) {
+    val totalLineCount: Int
+        get() = if (isAltScreen) screen.size else scrollback.size + screen.size
+
+    fun lineAt(index: Int): TerminalLineSnapshot? {
+        if (index < 0) return null
+        if (isAltScreen) return screen.getOrNull(index)
+        val sbSize = scrollback.size
+        return if (index < sbSize) scrollback[index] else screen.getOrNull(index - sbSize)
+    }
+
+    fun extractSelection(
+        startRow: Int,
+        startCol: Int,
+        endRow: Int,
+        endCol: Int
+    ): String {
+        val total = totalLineCount
+        if (total == 0) return ""
+        val sr: Int
+        val sc: Int
+        val er: Int
+        val ec: Int
+        if (startRow < endRow || (startRow == endRow && startCol <= endCol)) {
+            sr = startRow; sc = startCol; er = endRow; ec = endCol
+        } else {
+            sr = endRow; sc = endCol; er = startRow; ec = startCol
+        }
+        val clampedSr = sr.coerceIn(0, total - 1)
+        val clampedEr = er.coerceIn(clampedSr, total - 1)
+        val out = StringBuilder()
+        for (r in clampedSr..clampedEr) {
+            val cells = lineAt(r)?.cells.orEmpty()
+            if (cells.isEmpty()) {
+                if (r < clampedEr) out.append('\n')
+                continue
+            }
+            val from = if (r == clampedSr) sc.coerceIn(0, cells.lastIndex) else 0
+            val to = if (r == clampedEr) ec.coerceIn(from, cells.lastIndex) else cells.lastIndex
+            val rowSb = StringBuilder(to - from + 1)
+            for (c in from..to) {
+                cells[c].appendTo(rowSb)
+            }
+            out.append(rowSb.toString().trimEnd())
+            if (r < clampedEr) out.append('\n')
+        }
+        return out.toString()
+    }
+}
 
 class TerminalEmulator(
     initialCols: Int = 84,
@@ -195,6 +244,18 @@ class TerminalEmulator(
     }
 
     fun snapshot(): TerminalSnapshot = synchronized(lock) {
+        var anyNonBlank = !isAltScreen && scrollback.isNotEmpty()
+        if (!anyNonBlank) {
+            outer@ for (r in 0 until rows) {
+                val row = grid[r]
+                for (c in 0 until row.size) {
+                    if (!row[c].isBlankSpace()) {
+                        anyNonBlank = true
+                        break@outer
+                    }
+                }
+            }
+        }
         TerminalSnapshot(
             cols = cols,
             rows = rows,
@@ -208,8 +269,9 @@ class TerminalEmulator(
             mouseSgrMode = mouseSgrMode,
             windowTitle = windowTitle,
             scrollback = scrollback.toList(),
-            screen = grid.map { row -> TerminalLineSnapshot(row.toList()) },
-            revision = revision
+            screen = List(rows) { r -> TerminalLineSnapshot(grid[r].toList()) },
+            revision = revision,
+            hasNonBlankContent = anyNonBlank
         )
     }
 
