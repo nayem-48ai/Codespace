@@ -710,7 +710,7 @@ private fun CodespaceCard(
             }
 
             Text(
-                text = "${cs.cpus} vCPU • ${cs.memoryGb} GB RAM • ${cs.storageGb} GB disk • ${cs.machineName}",
+                text = "${cs.cpus} vCPU • ${cs.memoryGb} GB RAM • ${cs.storageGb} GB disk • ${cs.machineName} • ${cs.idleTimeoutMinutes}m idle",
                 fontFamily = MonoFontFamily,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1336,6 +1336,12 @@ private fun CreateCodespaceDialog(
                         )
                     }
                 }
+
+                Text(
+                    text = "Idle auto-stop preset: 15 min (protects monthly GitHub quota).",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
 
                 if (existingCodespace != null) {
                     Surface(

@@ -1231,11 +1231,16 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 )
             ) {
                 is ApiResult.Error -> {
+                    val errorMsg = if (res.isQuotaOrLimitError) {
+                        GitHubCodespacesClient.formatQuotaLimitError(res.message)
+                    } else {
+                        maskSecrets(res.message)
+                    }
                     _uiState.update {
                         it.copy(
                             isCreatingCodespace = false,
                             persistStatusMessage = "",
-                            errorBanner = maskSecrets(res.message)
+                            errorBanner = errorMsg
                         )
                     }
                 }
@@ -1251,11 +1256,7 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                         )
                     }
                     refreshCodespaces()
-                    if (created.idleTimeoutMinutes < 240) {
-                        viewModelScope.launch {
-                            GitHubCodespacesClient.updateCodespaceIdleTimeout(token, created.name, 240)
-                        }
-                    }
+                    enforceSafeIdleTimeoutIfNeeded(token, created)
                     if (autoConnect) {
                         connectToCodespace(created, forceReconnect = true)
                     }
@@ -1322,8 +1323,14 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             when (val res = GitHubCodespacesClient.startCodespace(token, codespaceName)) {
                 is ApiResult.Error -> {
-                    if (res.isNotFound) handleMissingCodespace(codespaceName)
-                    else _uiState.update { it.copy(errorBanner = res.message) }
+                    statePollJobs.remove(codespaceName)?.cancel()
+                    when {
+                        res.isNotFound -> handleMissingCodespace(codespaceName)
+                        res.isQuotaOrLimitError -> _uiState.update {
+                            it.copy(errorBanner = GitHubCodespacesClient.formatQuotaLimitError(res.message))
+                        }
+                        else -> _uiState.update { it.copy(errorBanner = res.message) }
+                    }
                 }
                 is ApiResult.Success -> {
                     _uiState.update { state ->
@@ -1334,6 +1341,7 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                             }
                         )
                     }
+                    enforceSafeIdleTimeoutIfNeeded(token, res.data)
                     if (res.data.state != CodespaceState.AVAILABLE) {
                         pollCodespaceStateUntilSettled(codespaceName, targetStop = false)
                     }
@@ -1394,6 +1402,10 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 if (poll is ApiResult.Error) {
                     if (poll.isNotFound) {
                         handleMissingCodespace(codespaceName)
+                    } else if (poll.isQuotaOrLimitError) {
+                        _uiState.update {
+                            it.copy(errorBanner = GitHubCodespacesClient.formatQuotaLimitError(poll.message))
+                        }
                     }
                     return@launch
                 }
@@ -1420,6 +1432,27 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                     if (cs.name == updated.name) updated else cs
                 }
             )
+        }
+    }
+
+    private fun enforceSafeIdleTimeoutIfNeeded(
+        token: String,
+        codespace: CodespaceInfo,
+        session: ManagedSession? = null
+    ) {
+        val targetMinutes = GitHubCodespacesClient.DEFAULT_IDLE_TIMEOUT_MINUTES
+        if (codespace.idleTimeoutMinutes <= targetMinutes) return
+        viewModelScope.launch {
+            when (val patched = GitHubCodespacesClient.updateCodespaceIdleTimeout(token, codespace.name, targetMinutes)) {
+                is ApiResult.Success -> {
+                    session?.codespace = patched.data
+                    updateCodespaceInInventory(patched.data)
+                    appendDiag("[${codespace.repoShortName}] Idle timeout lowered to ${patched.data.idleTimeoutMinutes}m (quota protection)")
+                }
+                is ApiResult.Error -> {
+                    appendDiag("[${codespace.repoShortName}] Idle timeout ${targetMinutes}m patch skipped: ${patched.message}")
+                }
+            }
         }
     }
 
@@ -1596,6 +1629,11 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                             handleMissingCodespace(codespace.name)
                             return@launch
                         }
+                        if (getRes.isQuotaOrLimitError) {
+                            statePollJobs.remove(codespace.name)?.cancel()
+                            failSessionImmediately(GitHubCodespacesClient.formatQuotaLimitError(getRes.message))
+                            return@launch
+                        }
                         if (getRes.isNetworkError || !connectivityObserver.isOnlineNow() || isOfflineErrorText(getRes.message)) {
                             failSessionImmediately(
                                 if (!connectivityObserver.isOnlineNow() || isOfflineErrorText(getRes.message)) NO_INTERNET_MESSAGE else getRes.message,
@@ -1654,6 +1692,11 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                                         handleMissingCodespace(codespace.name)
                                         return false
                                     }
+                                    if (poll.isQuotaOrLimitError) {
+                                        statePollJobs.remove(codespace.name)?.cancel()
+                                        failSessionImmediately(GitHubCodespacesClient.formatQuotaLimitError(poll.message))
+                                        return false
+                                    }
                                     if (poll.isNetworkError || !connectivityObserver.isOnlineNow() || isOfflineErrorText(poll.message)) {
                                         failSessionImmediately(
                                             if (!connectivityObserver.isOnlineNow() || isOfflineErrorText(poll.message)) NO_INTERNET_MESSAGE else poll.message,
@@ -1683,11 +1726,21 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                                     handleMissingCodespace(codespace.name)
                                     return false
                                 }
+                                if (wake.isQuotaOrLimitError) {
+                                    statePollJobs.remove(codespace.name)?.cancel()
+                                    failSessionImmediately(GitHubCodespacesClient.formatQuotaLimitError(wake.message))
+                                    return false
+                                }
                                 if (wake.isNetworkError || !connectivityObserver.isOnlineNow() || isOfflineErrorText(wake.message)) {
                                     failSessionImmediately(
                                         if (!connectivityObserver.isOnlineNow() || isOfflineErrorText(wake.message)) NO_INTERNET_MESSAGE else wake.message,
                                         offline = !connectivityObserver.isOnlineNow() || isOfflineErrorText(wake.message)
                                     )
+                                    return false
+                                }
+                                if (wake.code in listOf(401, 402, 403, 422) || wake.isRateLimited) {
+                                    statePollJobs.remove(codespace.name)?.cancel()
+                                    failSessionImmediately(maskSecrets(wake.message))
                                     return false
                                 }
                                 appendDiag("Start notice for ${codespace.name}: ${wake.message}")
@@ -1701,6 +1754,7 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                     val pollStartMs = System.currentTimeMillis()
                     var lastStartTriggerMs = if (current.state == CodespaceState.STARTING) pollStartMs else 0L
                     var stoppingLoops = 0
+                    var consecutiveStartFailures = 0
 
                     while (isActive && current.state != CodespaceState.AVAILABLE) {
                         if (!connectivityObserver.isOnlineNow()) {
@@ -1730,6 +1784,7 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                                 updateSessionStatus(session, "Starting Codespace • ${formatElapsedLabel(elapsedSec)}")
                                 when (val startRes = GitHubCodespacesClient.startCodespace(token, codespace.name)) {
                                     is ApiResult.Success -> {
+                                        consecutiveStartFailures = 0
                                         current = startRes.data
                                         session.codespace = current
                                         updateCodespaceInInventory(current)
@@ -1739,8 +1794,14 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                                         }
                                     }
                                     is ApiResult.Error -> {
+                                        consecutiveStartFailures++
                                         if (startRes.isNotFound) {
                                             handleMissingCodespace(codespace.name)
+                                            return false
+                                        }
+                                        if (startRes.isQuotaOrLimitError) {
+                                            statePollJobs.remove(codespace.name)?.cancel()
+                                            failSessionImmediately(GitHubCodespacesClient.formatQuotaLimitError(startRes.message))
                                             return false
                                         }
                                         if (startRes.isNetworkError || !connectivityObserver.isOnlineNow() || isOfflineErrorText(startRes.message)) {
@@ -1748,6 +1809,14 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                                                 if (!connectivityObserver.isOnlineNow() || isOfflineErrorText(startRes.message)) NO_INTERNET_MESSAGE else startRes.message,
                                                 offline = !connectivityObserver.isOnlineNow() || isOfflineErrorText(startRes.message)
                                             )
+                                            return false
+                                        }
+                                        if (startRes.code in listOf(401, 402, 403, 422) ||
+                                            startRes.isRateLimited ||
+                                            consecutiveStartFailures >= 3
+                                        ) {
+                                            statePollJobs.remove(codespace.name)?.cancel()
+                                            failSessionImmediately(maskSecrets(startRes.message))
                                             return false
                                         }
                                     }
@@ -1796,6 +1865,11 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                                     handleMissingCodespace(codespace.name)
                                     return false
                                 }
+                                if (poll.isQuotaOrLimitError) {
+                                    statePollJobs.remove(codespace.name)?.cancel()
+                                    failSessionImmediately(GitHubCodespacesClient.formatQuotaLimitError(poll.message))
+                                    return false
+                                }
                                 if (poll.isNetworkError || !connectivityObserver.isOnlineNow() || isOfflineErrorText(poll.message)) {
                                     failSessionImmediately(
                                         if (!connectivityObserver.isOnlineNow() || isOfflineErrorText(poll.message)) NO_INTERNET_MESSAGE else poll.message,
@@ -1803,13 +1877,27 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                                     )
                                     return false
                                 }
+                                if (poll.isRateLimited) {
+                                    statePollJobs.remove(codespace.name)?.cancel()
+                                    failSessionImmediately(maskSecrets(poll.message))
+                                    return false
+                                }
                             }
                         }
                         if (stoppingLoops > 18) {
-                            val retryStart = GitHubCodespacesClient.startCodespace(token, codespace.name)
-                            if (retryStart is ApiResult.Error && retryStart.isNotFound) {
-                                handleMissingCodespace(codespace.name)
-                                return false
+                            when (val retryStart = GitHubCodespacesClient.startCodespace(token, codespace.name)) {
+                                is ApiResult.Error -> {
+                                    if (retryStart.isNotFound) {
+                                        handleMissingCodespace(codespace.name)
+                                        return false
+                                    }
+                                    if (retryStart.isQuotaOrLimitError) {
+                                        statePollJobs.remove(codespace.name)?.cancel()
+                                        failSessionImmediately(GitHubCodespacesClient.formatQuotaLimitError(retryStart.message))
+                                        return false
+                                    }
+                                }
+                                is ApiResult.Success -> Unit
                             }
                             stoppingLoops = 0
                         }
@@ -1854,6 +1942,11 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                             failSessionImmediately(NO_INTERNET_MESSAGE, offline = true)
                             return@launch
                         }
+                        if (GitHubCodespacesClient.isQuotaLimitErrorText(errDetail)) {
+                            statePollJobs.remove(codespace.name)?.cancel()
+                            failSessionImmediately(GitHubCodespacesClient.formatQuotaLimitError(errDetail))
+                            return@launch
+                        }
                         if (errDetail.contains("127.0.0.1", ignoreCase = true) ||
                             errDetail.contains("proxy", ignoreCase = true)
                         ) {
@@ -1878,6 +1971,11 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                             is ApiResult.Error -> {
                                 if (pollRes.isNotFound) {
                                     handleMissingCodespace(codespace.name)
+                                    return@launch
+                                }
+                                if (pollRes.isQuotaOrLimitError) {
+                                    statePollJobs.remove(codespace.name)?.cancel()
+                                    failSessionImmediately(GitHubCodespacesClient.formatQuotaLimitError(pollRes.message))
                                     return@launch
                                 }
                                 if (pollRes.isNetworkError || !connectivityObserver.isOnlineNow() || isOfflineErrorText(pollRes.message)) {
@@ -1954,19 +2052,7 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 session.isConnected = true
                 session.lastError = null
                 store.saveLastActiveCodespace(current.name)
-                if (current.idleTimeoutMinutes < 240) {
-                    viewModelScope.launch {
-                        when (val patched = GitHubCodespacesClient.updateCodespaceIdleTimeout(token, current.name, 240)) {
-                            is ApiResult.Success -> {
-                                session.codespace = patched.data
-                                appendDiag("[${current.repoShortName}] Idle timeout extended to ${patched.data.idleTimeoutMinutes}m")
-                            }
-                            is ApiResult.Error -> {
-                                appendDiag("[${current.repoShortName}] Idle timeout 240m patch skipped: ${patched.message}")
-                            }
-                        }
-                    }
-                }
+                enforceSafeIdleTimeoutIfNeeded(token, current, session)
                 updateSessionStatus(session, "SSH ready — syncing credentials & workspace hooks...")
 
                 // Sync local public keys, /root access, resolve live $HOME, and deliver key/token + startup sync
@@ -2235,9 +2321,20 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 activeSession.sshBridge.disconnect()
                 tunnelManager.checkProxyHealthy()
                 val latestRes = GitHubCodespacesClient.getCodespace(token, cs.name)
-                if (latestRes is ApiResult.Error && latestRes.isNotFound) {
-                    handleMissingCodespace(cs.name)
-                    return@launch
+                if (latestRes is ApiResult.Error) {
+                    if (latestRes.isNotFound) {
+                        handleMissingCodespace(cs.name)
+                        return@launch
+                    }
+                    if (latestRes.isQuotaOrLimitError) {
+                        val msg = GitHubCodespacesClient.formatQuotaLimitError(latestRes.message)
+                        activeSession.isConnecting = false
+                        activeSession.lastError = msg
+                        activeSession.statusDetail = msg
+                        publishSessionTabs()
+                        _uiState.update { it.copy(errorBanner = msg) }
+                        return@launch
+                    }
                 }
                 var latest = (latestRes as? ApiResult.Success)?.data ?: cs
                 if (latest.state != CodespaceState.SHUTDOWN) {
@@ -2260,9 +2357,20 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                             if (latest.state == CodespaceState.SHUTDOWN) {
                                 return@repeat
                             }
-                        } else if (poll is ApiResult.Error && poll.isNotFound) {
-                            handleMissingCodespace(cs.name)
-                            return@launch
+                        } else if (poll is ApiResult.Error) {
+                            if (poll.isNotFound) {
+                                handleMissingCodespace(cs.name)
+                                return@launch
+                            }
+                            if (poll.isQuotaOrLimitError) {
+                                val msg = GitHubCodespacesClient.formatQuotaLimitError(poll.message)
+                                activeSession.isConnecting = false
+                                activeSession.lastError = msg
+                                activeSession.statusDetail = msg
+                                publishSessionTabs()
+                                _uiState.update { it.copy(errorBanner = msg) }
+                                return@launch
+                            }
                         }
                         delay(2_000L)
                     }
@@ -2273,9 +2381,25 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 if (startRes is ApiResult.Success) {
                     latest = startRes.data
                     activeSession.codespace = latest
-                } else if (startRes is ApiResult.Error && startRes.isNotFound) {
-                    handleMissingCodespace(cs.name)
-                    return@launch
+                    enforceSafeIdleTimeoutIfNeeded(token, latest, activeSession)
+                } else if (startRes is ApiResult.Error) {
+                    if (startRes.isNotFound) {
+                        handleMissingCodespace(cs.name)
+                        return@launch
+                    }
+                    if (startRes.isQuotaOrLimitError || startRes.code in listOf(401, 402, 403, 422) || startRes.isRateLimited) {
+                        val msg = if (startRes.isQuotaOrLimitError) {
+                            GitHubCodespacesClient.formatQuotaLimitError(startRes.message)
+                        } else {
+                            maskSecrets(startRes.message)
+                        }
+                        activeSession.isConnecting = false
+                        activeSession.lastError = msg
+                        activeSession.statusDetail = msg
+                        publishSessionTabs()
+                        _uiState.update { it.copy(errorBanner = msg) }
+                        return@launch
+                    }
                 }
                 refreshCodespaces()
                 delay(1_500L)
@@ -2370,8 +2494,13 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                 )
             ) {
                 is ApiResult.Error -> {
+                    val msg = if (createdRes.isQuotaOrLimitError) {
+                        GitHubCodespacesClient.formatQuotaLimitError(createdRes.message)
+                    } else {
+                        "Recreate failed: ${createdRes.message}"
+                    }
                     _uiState.update {
-                        it.copy(isCreatingCodespace = false, errorBanner = "Recreate failed: ${createdRes.message}")
+                        it.copy(isCreatingCodespace = false, errorBanner = msg)
                     }
                 }
                 is ApiResult.Success -> {
@@ -2382,11 +2511,7 @@ class CodespaceViewModel(application: Application) : AndroidViewModel(applicatio
                         it.copy(isCreatingCodespace = false, statusBanner = "Created fresh ${fresh.displayName}")
                     }
                     refreshCodespaces()
-                    if (fresh.idleTimeoutMinutes < 240) {
-                        viewModelScope.launch {
-                            GitHubCodespacesClient.updateCodespaceIdleTimeout(token, fresh.name, 240)
-                        }
-                    }
+                    enforceSafeIdleTimeoutIfNeeded(token, fresh)
                     connectToCodespace(fresh, forceReconnect = true)
                 }
             }

@@ -12,12 +12,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
 import org.bouncycastle.crypto.digests.Blake2bDigest
 import org.bouncycastle.crypto.engines.XSalsa20Engine
 import org.bouncycastle.crypto.macs.Poly1305
@@ -45,9 +49,12 @@ sealed class ApiResult<out T> {
     data class Error(
         val message: String,
         val code: Int = -1,
-        val isNetworkError: Boolean = false
+        val isNetworkError: Boolean = false,
+        val isQuotaOrLimitError: Boolean = GitHubCodespacesClient.isQuotaLimitError(code, message)
     ) : ApiResult<Nothing>() {
         val isNotFound: Boolean get() = code == 404
+        val isRateLimited: Boolean
+            get() = code == 429 || (code == 403 && message.contains("rate limit", ignoreCase = true))
     }
 }
 
@@ -91,6 +98,118 @@ object GitHubCodespacesClient {
     // GitHub CLI public OAuth app client ID (supports Device Flow without a client secret)
     private const val OAUTH_CLIENT_ID = "178c6fc778ccc68e1d6a"
     private const val OAUTH_SCOPE = "codespace repo read:org write:public_key"
+
+    const val MIN_IDLE_TIMEOUT_MINUTES = 5
+    const val MAX_IDLE_TIMEOUT_MINUTES = 240
+    const val DEFAULT_IDLE_TIMEOUT_MINUTES = 15
+    const val QUOTA_LIMIT_MESSAGE =
+        "GitHub Codespaces usage or spending limit reached. Wait for your monthly reset or update billing limits on GitHub."
+
+    private val QUOTA_LIMIT_PHRASES = listOf(
+        "spending limit",
+        "usage limit",
+        "quota exceeded",
+        "exceeded your quota",
+        "quota has been exceeded",
+        "out of quota",
+        "free quota",
+        "codespaces quota",
+        "monthly quota",
+        "core-hour",
+        "core hour",
+        "included usage",
+        "codespaces limit",
+        "reached your limit",
+        "account limit",
+        "payment required",
+        "unpaid balance",
+        "account is locked",
+        "codespaces are disabled",
+        "disabled for your account",
+        "budget exceeded",
+        "budget limit"
+    )
+
+    private val BILLING_QUALIFIERS = listOf(
+        "limit",
+        "error",
+        "locked",
+        "suspended",
+        "unpaid",
+        "disabled",
+        "issue",
+        "plan",
+        "update",
+        "past due",
+        "problem",
+        "failed",
+        "exceeded",
+        "insufficient"
+    )
+
+    fun isQuotaLimitError(code: Int, message: String?): Boolean {
+        if (code == 402) return true
+        val lower = message?.lowercase().orEmpty()
+        if (lower.isBlank()) return false
+        // Exclude transient API/secondary rate limits so they aren't confused with monthly Codespaces quota.
+        if (lower.contains("api rate limit") || lower.contains("secondary rate limit")) return false
+        if (QUOTA_LIMIT_PHRASES.any { lower.contains(it) }) return true
+        if (lower.contains("billing") && BILLING_QUALIFIERS.any { lower.contains(it) }) return true
+        return false
+    }
+
+    fun isQuotaLimitErrorText(message: String?): Boolean = isQuotaLimitError(-1, message)
+
+    fun formatQuotaLimitError(rawMessage: String?): String {
+        val cleaned = rawMessage?.trim().orEmpty()
+        if (cleaned.isBlank() ||
+            cleaned.equals("GitHub API HTTP 402", ignoreCase = true) ||
+            cleaned.equals(QUOTA_LIMIT_MESSAGE, ignoreCase = true)
+        ) {
+            return QUOTA_LIMIT_MESSAGE
+        }
+        if (cleaned.startsWith("GitHub Codespaces limit reached:", ignoreCase = true)) {
+            return cleaned
+        }
+        return "GitHub Codespaces limit reached: $cleaned. Stopping retries — wait for monthly reset or check GitHub Billing settings."
+    }
+
+    internal fun parseApiErrorMessage(body: String, code: Int): String {
+        val obj = runCatching { Json.parseToJsonElement(body).jsonObject }.getOrNull()
+        val primary = obj?.get("message")
+            ?.let { runCatching { it.jsonPrimitive.contentOrNull }.getOrNull() }
+            ?.trim()
+            .orEmpty()
+        val detail = runCatching {
+            val arr = obj?.get("errors")?.jsonArray ?: return@runCatching ""
+            buildList {
+                for (item in arr) {
+                    when (item) {
+                        is JsonObject -> {
+                            val m = item["message"]
+                                ?.let { runCatching { it.jsonPrimitive.contentOrNull }.getOrNull() }
+                                ?.trim()
+                                .orEmpty()
+                            if (m.isNotBlank()) add(m)
+                        }
+                        is JsonPrimitive -> {
+                            val m = item.contentOrNull?.trim().orEmpty()
+                            if (m.isNotBlank()) add(m)
+                        }
+                        else -> Unit
+                    }
+                }
+            }.firstOrNull().orEmpty()
+        }.getOrNull().orEmpty()
+
+        return when {
+            primary.isNotBlank() && detail.isNotBlank() && !primary.contains(detail, ignoreCase = true) ->
+                "$primary ($detail)"
+            primary.isNotBlank() -> primary
+            detail.isNotBlank() -> detail
+            else -> "GitHub API HTTP $code"
+        }
+    }
 
     suspend fun startDeviceFlow(): ApiResult<DeviceCodeResponse> = withContext(Dispatchers.IO) {
         val form = "client_id=${encode(OAUTH_CLIENT_ID)}&scope=${encode(OAUTH_SCOPE)}"
@@ -226,10 +345,7 @@ object GitHubCodespacesClient {
                 )
                 ApiResult.Success(user) to scopes
             } else {
-                val msg = runCatching { JSONObject(body).optString("message") }
-                    .getOrNull()
-                    ?.takeIf { it.isNotBlank() }
-                    ?: "GitHub API HTTP $code"
+                val msg = parseApiErrorMessage(body, code)
                 ApiResult.Error(msg, code) to scopes
             }
         } catch (e: Exception) {
@@ -421,9 +537,9 @@ object GitHubCodespacesClient {
     suspend fun updateCodespaceIdleTimeout(
         token: String,
         codespaceName: String,
-        idleTimeoutMinutes: Int = 240
+        idleTimeoutMinutes: Int = DEFAULT_IDLE_TIMEOUT_MINUTES
     ): ApiResult<CodespaceInfo> = withContext(Dispatchers.IO) {
-        val clamped = idleTimeoutMinutes.coerceIn(5, 240)
+        val clamped = idleTimeoutMinutes.coerceIn(MIN_IDLE_TIMEOUT_MINUTES, MAX_IDLE_TIMEOUT_MINUTES)
         val payload = JSONObject()
             .put("idle_timeout_minutes", clamped)
             .toString()
@@ -433,6 +549,34 @@ object GitHubCodespacesClient {
         }
     }
 
+    internal fun buildCreateCodespacePayload(
+        ref: String? = null,
+        machine: String? = null,
+        devcontainerPath: String? = null,
+        location: String? = null,
+        idleTimeoutMinutes: Int? = DEFAULT_IDLE_TIMEOUT_MINUTES,
+        includeIdleTimeout: Boolean = true
+    ): String = buildJsonObject {
+        if (!ref.isNullOrBlank()) {
+            put("ref", ref.trim())
+        }
+        if (!machine.isNullOrBlank()) {
+            put("machine", machine.trim())
+        }
+        if (!devcontainerPath.isNullOrBlank()) {
+            put("devcontainer_path", devcontainerPath.trim())
+        }
+        if (!location.isNullOrBlank()) {
+            put("location", location.trim())
+        }
+        if (includeIdleTimeout && idleTimeoutMinutes != null && idleTimeoutMinutes > 0) {
+            put(
+                "idle_timeout_minutes",
+                idleTimeoutMinutes.coerceIn(MIN_IDLE_TIMEOUT_MINUTES, MAX_IDLE_TIMEOUT_MINUTES)
+            )
+        }
+    }.toString()
+
     suspend fun createCodespace(
         token: String,
         repoFullName: String,
@@ -440,39 +584,31 @@ object GitHubCodespacesClient {
         machine: String? = null,
         devcontainerPath: String? = null,
         location: String? = null,
-        idleTimeoutMinutes: Int? = 240
+        idleTimeoutMinutes: Int? = DEFAULT_IDLE_TIMEOUT_MINUTES
     ): ApiResult<CodespaceInfo> = withContext(Dispatchers.IO) {
         val parts = repoFullName.trim().split("/")
         if (parts.size != 2 || parts[0].isBlank() || parts[1].isBlank()) {
             return@withContext ApiResult.Error("Repository must be owner/repo")
         }
-        fun buildPayload(includeIdleTimeout: Boolean): String {
-            val bodyObj = JSONObject()
-            if (!ref.isNullOrBlank()) {
-                bodyObj.put("ref", ref.trim())
-            }
-            if (!machine.isNullOrBlank()) {
-                bodyObj.put("machine", machine.trim())
-            }
-            if (!devcontainerPath.isNullOrBlank()) {
-                bodyObj.put("devcontainer_path", devcontainerPath.trim())
-            }
-            if (!location.isNullOrBlank()) {
-                bodyObj.put("location", location.trim())
-            }
-            if (includeIdleTimeout && idleTimeoutMinutes != null && idleTimeoutMinutes > 0) {
-                bodyObj.put("idle_timeout_minutes", idleTimeoutMinutes.coerceIn(5, 240))
-            }
-            return bodyObj.toString()
-        }
 
         var includeIdleTimeout = true
         var lastError: ApiResult.Error? = null
         repeat(3) { attempt ->
-            when (val res = request("POST", "/repos/${parts[0]}/${parts[1]}/codespaces", token, buildPayload(includeIdleTimeout))) {
+            val payload = buildCreateCodespacePayload(
+                ref = ref,
+                machine = machine,
+                devcontainerPath = devcontainerPath,
+                location = location,
+                idleTimeoutMinutes = idleTimeoutMinutes,
+                includeIdleTimeout = includeIdleTimeout
+            )
+            when (val res = request("POST", "/repos/${parts[0]}/${parts[1]}/codespaces", token, payload)) {
                 is ApiResult.Success -> return@withContext ApiResult.Success(parseCodespace(JSONObject(res.data)))
                 is ApiResult.Error -> {
                     lastError = res
+                    if (res.isQuotaOrLimitError || res.isRateLimited) {
+                        return@withContext res
+                    }
                     if (includeIdleTimeout && res.code == 422 &&
                         (res.message.contains("idle_timeout", ignoreCase = true) ||
                             res.message.contains("timeout", ignoreCase = true))
@@ -946,7 +1082,7 @@ object GitHubCodespacesClient {
             memoryGb = (memoryBytes / (1024L * 1024L * 1024L)).toInt().coerceAtLeast(1),
             storageGb = (storageBytes / (1024L * 1024L * 1024L)).toInt().coerceAtLeast(1),
             webUrl = obj.optString("web_url", ""),
-            idleTimeoutMinutes = obj.optInt("idle_timeout_minutes", 30),
+            idleTimeoutMinutes = obj.optInt("idle_timeout_minutes", DEFAULT_IDLE_TIMEOUT_MINUTES),
             lastUsedAt = obj.optString("last_used_at", ""),
             repoPrivate = repoObj?.optBoolean("private", true) ?: true,
             rawState = rawStateStr,
@@ -1416,10 +1552,7 @@ object GitHubCodespacesClient {
             if (code in 200..299) {
                 ApiResult.Success(body)
             } else {
-                val msg = runCatching { JSONObject(body).optString("message") }
-                    .getOrNull()
-                    ?.takeIf { it.isNotBlank() }
-                    ?: "GitHub API HTTP $code"
+                val msg = parseApiErrorMessage(body, code)
                 ApiResult.Error(redactSensitive(msg, token), code)
             }
         } catch (e: Exception) {

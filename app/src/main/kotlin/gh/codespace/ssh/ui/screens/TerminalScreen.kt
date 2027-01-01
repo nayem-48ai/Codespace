@@ -37,6 +37,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Backup
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
@@ -100,6 +101,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import gh.codespace.ssh.persistence.TerminalCommandHelper
 import gh.codespace.ssh.ssh.TerminalSnapshot
+import gh.codespace.ssh.network.GitHubCodespacesClient
 import gh.codespace.ssh.ui.theme.AmberGlow
 import gh.codespace.ssh.ui.theme.CodeSurface
 import gh.codespace.ssh.ui.theme.EmeraldMint
@@ -687,8 +689,13 @@ fun TerminalScreen(
                             }
                         } else if (!activeSession.isConnected) {
                             val isOfflineFailure = !uiState.isOnline || activeSession.lastError == "No internet connection"
+                            val isQuotaFailure = !isOfflineFailure && GitHubCodespacesClient.isQuotaLimitErrorText(activeSession.lastError)
                             Icon(
-                                imageVector = if (isOfflineFailure) Icons.Filled.WifiOff else Icons.Filled.Warning,
+                                imageVector = when {
+                                    isOfflineFailure -> Icons.Filled.WifiOff
+                                    isQuotaFailure -> Icons.Filled.Block
+                                    else -> Icons.Filled.Warning
+                                },
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.error,
                                 modifier = Modifier.size(32.dp)
@@ -696,6 +703,7 @@ fun TerminalScreen(
                             Text(
                                 text = when {
                                     isOfflineFailure -> "No internet connection"
+                                    isQuotaFailure -> "Codespaces Limit Reached"
                                     activeSession.lastError == "Connection cancelled" -> "Connection Cancelled"
                                     else -> "Connection Failed"
                                 },
@@ -728,9 +736,9 @@ fun TerminalScreen(
                                         .minimumInteractiveComponentSize()
                                         .testTag("terminal_retry_connect_button")
                                 ) {
-                                    Text("Retry Connect", maxLines = 1)
+                                    Text(if (isQuotaFailure) "Check Again" else "Retry Connect", maxLines = 1)
                                 }
-                                if (!isOfflineFailure) {
+                                if (!isOfflineFailure && !isQuotaFailure) {
                                     FilledTonalButton(
                                         onClick = { viewModel.forceProbeSshNow(activeSession.codespaceName) },
                                         modifier = Modifier.minimumInteractiveComponentSize()
@@ -822,6 +830,7 @@ fun TerminalScreen(
                 // Non-blocking status / reconnect banner when scrollback exists
                 if (activeSession != null && !isPtyRunning) {
                     val isOfflineBanner = !uiState.isOnline || activeSession.lastError == "No internet connection"
+                    val isQuotaBanner = !isOfflineBanner && GitHubCodespacesClient.isQuotaLimitErrorText(activeSession.lastError)
                     Surface(
                         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
                         border = BorderStroke(
@@ -864,16 +873,23 @@ fun TerminalScreen(
                                 }
                             } else {
                                 Icon(
-                                    imageVector = if (isOfflineBanner) Icons.Filled.WifiOff else Icons.Filled.Warning,
+                                    imageVector = when {
+                                        isOfflineBanner -> Icons.Filled.WifiOff
+                                        isQuotaBanner -> Icons.Filled.Block
+                                        else -> Icons.Filled.Warning
+                                    },
                                     contentDescription = null,
-                                    tint = if (activeSession.isConnected && !isOfflineBanner) AmberGlow else MaterialTheme.colorScheme.error,
+                                    tint = if (activeSession.isConnected && !isOfflineBanner && !isQuotaBanner) AmberGlow else MaterialTheme.colorScheme.error,
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Text(
-                                    text = if (isOfflineBanner) "No internet connection" else (activeSession.lastError ?: activeSession.statusDetail),
+                                    text = when {
+                                        isOfflineBanner -> "No internet connection"
+                                        else -> activeSession.lastError ?: activeSession.statusDetail
+                                    },
                                     fontFamily = MonoFontFamily,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (activeSession.isConnected && !isOfflineBanner) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.error,
+                                    color = if (activeSession.isConnected && !isOfflineBanner && !isQuotaBanner) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.error,
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f)
@@ -890,7 +906,11 @@ fun TerminalScreen(
                                     modifier = Modifier.testTag("terminal_banner_retry_button")
                                 ) {
                                     Text(
-                                        text = if (activeSession.isConnected) "Restart Shell" else "Retry Connect",
+                                        text = when {
+                                            activeSession.isConnected -> "Restart Shell"
+                                            isQuotaBanner -> "Check Again"
+                                            else -> "Retry Connect"
+                                        },
                                         maxLines = 1
                                     )
                                 }
