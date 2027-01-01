@@ -1,0 +1,4 @@
+# Codespace Persist Configuration (v7)
+PERSIST_REPO_PRIVATE=false
+PERSIST_INTERVAL_SEC=300
+PERSIST_MAX_LOG_FILES=5

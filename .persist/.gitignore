@@ -1,0 +1,7 @@
+# Never commit staging, locks, or unencrypted secret temp files
+.tmp/
+.lock
+*.tmp
+*.part
+raw-secrets/
+sync.log
